@@ -1,0 +1,10 @@
+managed_components/
+build/
+.vscode/
+dependencies.lock
+releases/
+.cache
+*.bin
+/*.exe
+.clangd
+.agents/

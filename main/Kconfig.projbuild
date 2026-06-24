@@ -1,0 +1,32 @@
+menu "ESP32P4 Hosted WiFi 扫描 Host"
+
+    config P4_HOSTED_C5_BOOT_RELEASE_GPIO
+        int "连接到 C5 BOOT/GPIO28 的 P4 GPIO，未接填 -1"
+        default 53
+        range -1 54
+        help
+            ESP-Hosted 正常运行时，C5 必须从 flash 启动并运行 SDIO Slave 固件。
+            如果 P4 接了 C5 BOOT/GPIO28，本程序会在初始化 SDIO 前先把它输出高电平。
+
+    config P4_HOSTED_WIFI_INIT_RETRY_MS
+        int "ESP-Hosted SDIO 初始化失败后的重试间隔，单位 ms"
+        default 3000
+        range 500 60000
+        help
+            当 C5 还没有作为 SDIO Slave 响应时，P4 等待该时间后再次初始化 Hosted 链路。
+
+    config P4_HOSTED_WIFI_SCAN_INTERVAL_MS
+        int "WiFi 扫描间隔，单位 ms"
+        default 30000
+        range 5000 600000
+        help
+            P4 Host 发起下一次 esp_wifi_remote_scan_start() 的间隔。
+
+    config P4_HOSTED_WIFI_SCAN_MAX_APS
+        int "每次最多读取的 AP 数量"
+        default 32
+        range 4 128
+        help
+            扫描完成后从 C5 读取的最大 AP 记录数量，过大可能增加内存占用。
+
+endmenu
