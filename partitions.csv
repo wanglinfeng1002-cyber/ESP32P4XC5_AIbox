@@ -1,7 +1,0 @@
-# P4 host 自身的分区表。
-# 注意：P4 app 里内嵌了 C5 的 bootloader+分区表+app，所以 factory 要足够大。
-# 默认给 3M，可按 C5 镜像大小调整（同时确保 CONFIG_ESPTOOLPY_FLASHSIZE 够大）。
-# Name,   Type, SubType, Offset,  Size
-nvs,      data, nvs,     ,        0x6000,
-phy_init, data, phy,     ,        0x1000,
-factory,  app,  factory, ,        3M,
