@@ -10,6 +10,7 @@
 #include "esp_lcd_st7703.h"
 #include "esp_lcd_touch_gt911.h"
 #include "esp_ldo_regulator.h"
+#include <freertos/FreeRTOS.h>
 #include <esp_lvgl_port.h>
 #include <driver/i2c_master.h>
 #include <esp_log.h>
@@ -40,6 +41,28 @@ private:
         i2c_master_bus_handle_t bus = nullptr;
         ESP_ERROR_CHECK(i2c_new_master_bus(&cfg, &bus));
         return bus;
+    }
+
+    void ScanCodecI2cBus() {
+        const uint8_t expected_addr_7bit = AUDIO_CODEC_ES8389_ADDR >> 1;
+        ESP_LOGI(TAG, "扫描 ES8389 I2C 总线，SDA=%d SCL=%d，期望 7-bit 地址 0x%02X（8-bit 写地址 0x%02X）",
+                 AUDIO_CODEC_I2C_SDA_PIN, AUDIO_CODEC_I2C_SCL_PIN,
+                 expected_addr_7bit, AUDIO_CODEC_ES8389_ADDR);
+        bool found_expected = false;
+        for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+            if (i2c_master_probe(codec_i2c_bus_, addr, pdMS_TO_TICKS(50)) == ESP_OK) {
+                ESP_LOGI(TAG, "Codec I2C 发现设备：7-bit=0x%02X，8-bit写=0x%02X", addr, addr << 1);
+                if (addr == expected_addr_7bit) {
+                    found_expected = true;
+                }
+            }
+        }
+        if (found_expected) {
+            ESP_LOGI(TAG, "ES8389 I2C 地址确认成功：7-bit=0x%02X", expected_addr_7bit);
+        } else {
+            ESP_LOGW(TAG, "未扫描到 ES8389 期望 7-bit 地址 0x%02X，请检查 I2C 上拉、供电和地址脚",
+                     expected_addr_7bit);
+        }
     }
 
     void InitializeDisplay() {
@@ -154,6 +177,7 @@ public:
     SilaP4C5Board() {
         codec_i2c_bus_ = CreateI2cBus(I2C_NUM_0, AUDIO_CODEC_I2C_SDA_PIN, AUDIO_CODEC_I2C_SCL_PIN);
         touch_i2c_bus_ = CreateI2cBus(I2C_NUM_1, TOUCH_I2C_SDA_PIN, TOUCH_I2C_SCL_PIN);
+        ScanCodecI2cBus();
         InitializeDisplay();
         InitializeTouch();
         GetBacklight()->RestoreBrightness();
@@ -166,7 +190,8 @@ public:
             AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS,
             AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
-            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8389_ADDR);
+            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8389_ADDR,
+            false);  // ES8389 本板不接 MCLK，使用 BCLK/LRCK 派生内部时钟
         return &audio_codec;
     }
 

@@ -10,10 +10,12 @@ Es8389AudioCodec::Es8389AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     duplex_ = true; // 是否双工
     input_reference_ = false; // 是否使用参考输入，实现回声消除
     input_channels_ = 1; // 输入通道数
+    output_channels_ = 2; // ES8389 DAC 按左右声道输出，单声道 PCM 在 Write 中复制
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
     input_gain_ = 40;
     pa_pin_ = pa_pin;
+    ConfigurePowerAmp();
     CreateDuplexChannels(mclk, bclk, ws, dout, din);
 
     // Do initialize of related interface: data_if, ctrl_if and gpio_if
@@ -41,8 +43,14 @@ Es8389AudioCodec::Es8389AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     es8389_cfg.ctrl_if = ctrl_if_;
     es8389_cfg.gpio_if = gpio_if_;
     es8389_cfg.codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH;
-    es8389_cfg.pa_pin = pa_pin;
+    es8389_cfg.pa_pin = GPIO_NUM_NC;
+    es8389_cfg.pa_reverted = false;
+    es8389_cfg.master_mode = false;
     es8389_cfg.use_mclk = use_mclk;
+    es8389_cfg.digital_mic = false;
+    es8389_cfg.invert_mclk = false;
+    es8389_cfg.invert_sclk = false;
+    es8389_cfg.no_dac_ref = false;
     es8389_cfg.hw_gain.pa_voltage = 5.0;
     es8389_cfg.hw_gain.codec_dac_voltage = 3.3;
     codec_if_ = es8389_codec_new(&es8389_cfg);
@@ -66,7 +74,8 @@ Es8389AudioCodec::Es8389AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     assert(input_dev_ != NULL);
     esp_codec_set_disable_when_closed(output_dev_, false);
     esp_codec_set_disable_when_closed(input_dev_, false);
-    ESP_LOGI(TAG, "Es8389AudioCodec initialized");
+    ESP_LOGI(TAG, "ES8389 codec 初始化完成：从模式，%s MCLK，输出=%d 声道，输入=%d 声道",
+             use_mclk ? "使用" : "不使用", output_channels_, input_channels_);
 }
 
 Es8389AudioCodec::~Es8389AudioCodec() {
@@ -79,6 +88,22 @@ Es8389AudioCodec::~Es8389AudioCodec() {
     audio_codec_delete_ctrl_if(ctrl_if_);
     audio_codec_delete_gpio_if(gpio_if_);
     audio_codec_delete_data_if(data_if_);
+}
+
+void Es8389AudioCodec::ConfigurePowerAmp() {
+    if (pa_pin_ == GPIO_NUM_NC) {
+        return;
+    }
+    gpio_config_t cfg = {
+        .pin_bit_mask = 1ULL << pa_pin_,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&cfg));
+    ESP_ERROR_CHECK(gpio_set_level(pa_pin_, 0));
+    ESP_LOGI(TAG, "PA_CTRL GPIO%d 已配置为输出并默认拉低", pa_pin_);
 }
 
 void Es8389AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din) {
@@ -134,7 +159,8 @@ void Es8389AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
     ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
     ESP_ERROR_CHECK(i2s_channel_enable(rx_handle_));
-    ESP_LOGI(TAG, "Duplex channels created");
+    ESP_LOGI(TAG, "ES8389 双工 I2S 通道已创建：MCLK=%d BCLK=%d WS=%d DOUT=%d DIN=%d，采样率=%d",
+             mclk, bclk, ws, dout, din, output_sample_rate_);
 }
 
 void Es8389AudioCodec::SetOutputVolume(int volume) {
@@ -169,10 +195,10 @@ void Es8389AudioCodec::EnableOutput(bool enable) {
         return;
     }
     if (enable) {
-        // Play 16bit 1 channel
+        // Xiaozhi 解码输出为单声道，Write 中复制为 ES8389 DAC 使用的双声道数据。
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
-            .channel = 1,
+            .channel = (uint8_t)output_channels_,
             .channel_mask = 0,
             .sample_rate = (uint32_t)output_sample_rate_,
             .mclk_multiple = 0,
@@ -182,11 +208,13 @@ void Es8389AudioCodec::EnableOutput(bool enable) {
         if (pa_pin_ != GPIO_NUM_NC) {
             gpio_set_level(pa_pin_, 1);
         }
+        ESP_LOGI(TAG, "ES8389 输出已打开：%d Hz，%d 声道，PA_CTRL 已拉高", output_sample_rate_, output_channels_);
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
         if (pa_pin_ != GPIO_NUM_NC) {
             gpio_set_level(pa_pin_, 0);
         }
+        ESP_LOGI(TAG, "ES8389 输出已关闭，PA_CTRL 已拉低");
     }
     AudioCodec::EnableOutput(enable);
 }
@@ -199,8 +227,18 @@ int Es8389AudioCodec::Read(int16_t* dest, int samples) {
 }
 
 int Es8389AudioCodec::Write(const int16_t* data, int samples) {
-    if (output_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+    if (output_enabled_ && output_dev_ != nullptr && data != nullptr) {
+        if (output_channels_ == 2) {
+            output_stereo_buffer_.resize(samples * 2);
+            for (int i = 0; i < samples; i++) {
+                output_stereo_buffer_[i * 2] = data[i];
+                output_stereo_buffer_[i * 2 + 1] = data[i];
+            }
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, output_stereo_buffer_.data(),
+                                                              output_stereo_buffer_.size() * sizeof(int16_t)));
+        } else {
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+        }
     }
     return samples;
 }
