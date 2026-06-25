@@ -13,6 +13,9 @@ AfeAudioProcessor::AfeAudioProcessor()
 void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) {
     codec_ = codec;
     frame_samples_ = frame_duration_ms * 16000 / 1000;
+#if CONFIG_USE_DEVICE_AEC
+    device_aec_enabled_ = true;
+#endif
 
     // Pre-allocate output buffer capacity
     output_buffer_.reserve(frame_samples_);
@@ -39,8 +42,15 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
     
     afe_config_t* afe_config = afe_config_init(input_format.c_str(), NULL, AFE_TYPE_VC, AFE_MODE_HIGH_PERF);
     afe_config->aec_mode = AEC_MODE_VOIP_HIGH_PERF;
+#if CONFIG_USE_DEVICE_AEC
+    afe_config->vad_mode = VAD_MODE_2;
+    afe_config->vad_min_speech_ms = 128;
+    afe_config->vad_min_noise_ms = 300;
+    afe_config->vad_delay_ms = 128;
+#else
     afe_config->vad_mode = VAD_MODE_0;
     afe_config->vad_min_noise_ms = 100;
+#endif
     if (vad_model_name != nullptr) {
         afe_config->vad_model_name = vad_model_name;
     }
@@ -58,7 +68,7 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
 
 #ifdef CONFIG_USE_DEVICE_AEC
     afe_config->aec_init = true;
-    afe_config->vad_init = false;
+    afe_config->vad_init = true;
 #else
     afe_config->aec_init = false;
     afe_config->vad_init = true;
@@ -66,6 +76,9 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
 
     afe_iface_ = esp_afe_handle_from_config(afe_config);
     afe_data_ = afe_iface_->create_from_config(afe_config);
+    ESP_LOGI(TAG, "AFE 初始化完成：输入格式=%s，设备端AEC=%s，VAD=%s",
+             input_format.c_str(), afe_config->aec_init ? "开启" : "关闭",
+             afe_config->vad_init ? "开启" : "关闭");
     
     xTaskCreate([](void* arg) {
         auto this_ = (AfeAudioProcessor*)arg;
@@ -117,6 +130,7 @@ void AfeAudioProcessor::Stop() {
     if (afe_data_ != nullptr) {
         afe_iface_->reset_buffer(afe_data_);
     }
+    is_speaking_ = false;
     input_buffer_.clear();
 }
 
@@ -165,9 +179,19 @@ void AfeAudioProcessor::AudioProcessorTask() {
 
         if (output_callback_) {
             size_t samples = res->data_size / sizeof(int16_t);
+            bool mute_output = false;
+#if CONFIG_USE_DEVICE_AEC
+            // 设备端 AEC 的残留回声仍可能被云端 ASR 识别为用户说话。
+            // AFE VAD 跟在 AEC 后面，非近端语音帧发静音，保留实时链路节奏。
+            mute_output = device_aec_enabled_ && res->vad_state != VAD_SPEECH;
+#endif
             
             // Add data to buffer
-            output_buffer_.insert(output_buffer_.end(), res->data, res->data + samples);
+            if (mute_output) {
+                output_buffer_.insert(output_buffer_.end(), samples, 0);
+            } else {
+                output_buffer_.insert(output_buffer_.end(), res->data, res->data + samples);
+            }
             
             // Output complete frames when buffer has enough data
             while (output_buffer_.size() >= frame_samples_) {
@@ -187,10 +211,11 @@ void AfeAudioProcessor::AudioProcessorTask() {
 }
 
 void AfeAudioProcessor::EnableDeviceAec(bool enable) {
+    device_aec_enabled_ = enable;
     if (enable) {
 #if CONFIG_USE_DEVICE_AEC
-        afe_iface_->disable_vad(afe_data_);
         afe_iface_->enable_aec(afe_data_);
+        afe_iface_->enable_vad(afe_data_);
 #else
         ESP_LOGE(TAG, "Device AEC is not supported");
 #endif

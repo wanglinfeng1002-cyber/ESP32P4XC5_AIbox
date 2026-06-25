@@ -236,7 +236,9 @@ int Es8389AudioCodec::Read(int16_t* dest, int samples) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
         if ((input_log_count_++ % 100) == 0 && dest != nullptr && samples > 0) {
             int32_t peak = 0;
+            int32_t ref_peak = 0;
             int64_t sum = 0;
+            int64_t ref_sum = 0;
             int mic_samples = 0;
             for (int i = 0; i < samples; i += input_channels_) {
                 int32_t v = dest[i];
@@ -245,10 +247,25 @@ int Es8389AudioCodec::Read(int16_t* dest, int samples) {
                     peak = abs_v;
                 }
                 sum += v;
+                if (input_reference_ && i + 1 < samples) {
+                    int32_t ref = dest[i + 1];
+                    int32_t abs_ref = ref >= 0 ? ref : -ref;
+                    if (abs_ref > ref_peak) {
+                        ref_peak = abs_ref;
+                    }
+                    ref_sum += ref;
+                }
                 mic_samples++;
             }
-            ESP_LOGI(TAG, "ES8389 麦克风输入：samples=%d channels=%d peak=%" PRId32 " dc=%" PRId32,
-                     mic_samples, input_channels_, peak, static_cast<int32_t>(sum / mic_samples));
+            if (input_reference_) {
+                ESP_LOGI(TAG, "ES8389 麦克风输入：samples=%d channels=%d mic_peak=%" PRId32 " mic_dc=%" PRId32
+                         " ref_peak=%" PRId32 " ref_dc=%" PRId32,
+                         mic_samples, input_channels_, peak, static_cast<int32_t>(sum / mic_samples),
+                         ref_peak, static_cast<int32_t>(ref_sum / mic_samples));
+            } else {
+                ESP_LOGI(TAG, "ES8389 麦克风输入：samples=%d channels=%d peak=%" PRId32 " dc=%" PRId32,
+                         mic_samples, input_channels_, peak, static_cast<int32_t>(sum / mic_samples));
+            }
         }
     }
     return samples;
