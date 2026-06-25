@@ -191,7 +191,8 @@ public:
             AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS,
             AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
             AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8389_ADDR,
-            false);  // ES8389 本板不接 MCLK，使用 BCLK/LRCK 派生内部时钟
+            false,   // ES8389 本板不接 MCLK，使用 BCLK/LRCK 派生内部时钟
+            true);   // 打开 DAC 回放参考通道，供 Xiaozhi 设备端 AEC 使用
         return &audio_codec;
     }
 

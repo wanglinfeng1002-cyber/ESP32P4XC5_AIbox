@@ -7,10 +7,10 @@ static const char TAG[] = "Es8389AudioCodec";
 
 Es8389AudioCodec::Es8389AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port, int input_sample_rate, int output_sample_rate,
     gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
-    gpio_num_t pa_pin, uint8_t es8389_addr, bool use_mclk) {
+    gpio_num_t pa_pin, uint8_t es8389_addr, bool use_mclk, bool input_reference) {
     duplex_ = true; // 是否双工
-    input_reference_ = false; // 是否使用参考输入，实现回声消除
-    input_channels_ = 1; // 输入通道数
+    input_reference_ = input_reference; // 是否使用参考输入，实现回声消除
+    input_channels_ = input_reference_ ? 2 : 1; // 输入通道数
     output_channels_ = 2; // ES8389 DAC 按左右声道输出，单声道 PCM 在 Write 中复制
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
@@ -51,7 +51,7 @@ Es8389AudioCodec::Es8389AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     es8389_cfg.digital_mic = false;
     es8389_cfg.invert_mclk = false;
     es8389_cfg.invert_sclk = false;
-    es8389_cfg.no_dac_ref = false;
+    es8389_cfg.no_dac_ref = false; // 录双声道时右声道填入 DAC 回放参考，供 AEC 使用
     es8389_cfg.hw_gain.pa_voltage = 5.0;
     es8389_cfg.hw_gain.codec_dac_voltage = 3.3;
     codec_if_ = es8389_codec_new(&es8389_cfg);
@@ -75,8 +75,8 @@ Es8389AudioCodec::Es8389AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     assert(input_dev_ != NULL);
     esp_codec_set_disable_when_closed(output_dev_, false);
     esp_codec_set_disable_when_closed(input_dev_, false);
-    ESP_LOGI(TAG, "ES8389 codec 初始化完成：从模式，%s MCLK，输出=%d 声道，输入=%d 声道",
-             use_mclk ? "使用" : "不使用", output_channels_, input_channels_);
+    ESP_LOGI(TAG, "ES8389 codec 初始化完成：从模式，%s MCLK，输出=%d 声道，输入=%d 声道，AEC参考=%s",
+             use_mclk ? "使用" : "不使用", output_channels_, input_channels_, input_reference_ ? "开启" : "关闭");
 }
 
 Es8389AudioCodec::~Es8389AudioCodec() {
@@ -177,15 +177,23 @@ void Es8389AudioCodec::EnableInput(bool enable) {
     if (enable) {
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
-            .channel = 1,
-            .channel_mask = 0,
+            .channel = (uint8_t)input_channels_,
+            .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0),
             .sample_rate = (uint32_t)input_sample_rate_,
             .mclk_multiple = 0,
         };
+        if (input_reference_) {
+            fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
+        }
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(input_dev_, input_gain_));
+        if (input_reference_) {
+            ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
+        } else {
+            ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(input_dev_, input_gain_));
+        }
         input_log_count_ = 0;
-        ESP_LOGI(TAG, "ES8389 输入已打开：%d Hz，%d 声道，增益=%.1f", input_sample_rate_, input_channels_, input_gain_);
+        ESP_LOGI(TAG, "ES8389 输入已打开：%d Hz，%d 声道，增益=%.1f，AEC参考=%s",
+                 input_sample_rate_, input_channels_, input_gain_, input_reference_ ? "开启" : "关闭");
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
         ESP_LOGI(TAG, "ES8389 输入已关闭");
@@ -229,16 +237,18 @@ int Es8389AudioCodec::Read(int16_t* dest, int samples) {
         if ((input_log_count_++ % 100) == 0 && dest != nullptr && samples > 0) {
             int32_t peak = 0;
             int64_t sum = 0;
-            for (int i = 0; i < samples; i++) {
+            int mic_samples = 0;
+            for (int i = 0; i < samples; i += input_channels_) {
                 int32_t v = dest[i];
                 int32_t abs_v = v >= 0 ? v : -v;
                 if (abs_v > peak) {
                     peak = abs_v;
                 }
                 sum += v;
+                mic_samples++;
             }
-            ESP_LOGI(TAG, "ES8389 麦克风输入：samples=%d peak=%" PRId32 " dc=%" PRId32,
-                     samples, peak, static_cast<int32_t>(sum / samples));
+            ESP_LOGI(TAG, "ES8389 麦克风输入：samples=%d channels=%d peak=%" PRId32 " dc=%" PRId32,
+                     mic_samples, input_channels_, peak, static_cast<int32_t>(sum / mic_samples));
         }
     }
     return samples;
