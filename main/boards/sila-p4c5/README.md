@@ -5,6 +5,7 @@
 - Codec：ES8389，I2C 控制地址为 7-bit `0x10`，驱动配置使用 Espressif 组件要求的 8-bit 写地址 `0x20`。
 - I2S：P4 作为主机输出 BCLK/LRCK，ES8389 工作在从模式。
 - MCLK：本板 ES8389 不接外部 MCLK，驱动设置 `use_mclk=false`，由 ES8389 使用 BCLK/LRCK 派生内部时钟。
+- 采样率：输入和输出统一使用 `16000 Hz`。ES8389 组件在无 MCLK 模式下会按 BCLK/LRCK 配内部系数，当前已验证 16k 链路稳定。
 - 输出：Xiaozhi 解码出的单声道 PCM 在 ES8389 驱动中复制为左右双声道，再送入 DAC。
 - PA：`PA_CTRL` 由板级驱动直接配置和拉高/拉低，codec 组件内部不再接管 PA GPIO。
 

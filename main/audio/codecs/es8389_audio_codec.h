@@ -22,6 +22,7 @@ private:
     gpio_num_t pa_pin_ = GPIO_NUM_NC;
     std::mutex data_if_mutex_;
     std::vector<int16_t> output_stereo_buffer_;
+    uint32_t input_log_count_ = 0;
 
     void CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din);
     void ConfigurePowerAmp();

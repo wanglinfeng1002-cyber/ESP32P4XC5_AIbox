@@ -1,6 +1,7 @@
 #include "es8389_audio_codec.h"
 
 #include <esp_log.h>
+#include <inttypes.h>
 
 static const char TAG[] = "Es8389AudioCodec";
 
@@ -183,8 +184,11 @@ void Es8389AudioCodec::EnableInput(bool enable) {
         };
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
         ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(input_dev_, input_gain_));
+        input_log_count_ = 0;
+        ESP_LOGI(TAG, "ES8389 输入已打开：%d Hz，%d 声道，增益=%.1f", input_sample_rate_, input_channels_, input_gain_);
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
+        ESP_LOGI(TAG, "ES8389 输入已关闭");
     }
     AudioCodec::EnableInput(enable);
 }
@@ -222,6 +226,20 @@ void Es8389AudioCodec::EnableOutput(bool enable) {
 int Es8389AudioCodec::Read(int16_t* dest, int samples) {
     if (input_enabled_) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
+        if ((input_log_count_++ % 100) == 0 && dest != nullptr && samples > 0) {
+            int32_t peak = 0;
+            int64_t sum = 0;
+            for (int i = 0; i < samples; i++) {
+                int32_t v = dest[i];
+                int32_t abs_v = v >= 0 ? v : -v;
+                if (abs_v > peak) {
+                    peak = abs_v;
+                }
+                sum += v;
+            }
+            ESP_LOGI(TAG, "ES8389 麦克风输入：samples=%d peak=%" PRId32 " dc=%" PRId32,
+                     samples, peak, static_cast<int32_t>(sum / samples));
+        }
     }
     return samples;
 }

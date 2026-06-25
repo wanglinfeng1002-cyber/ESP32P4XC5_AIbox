@@ -6,8 +6,8 @@
 // ============================================================================
 // 音频 ES8389（codec I2C0 + I2S）
 // ============================================================================
-#define AUDIO_INPUT_SAMPLE_RATE   24000
-#define AUDIO_OUTPUT_SAMPLE_RATE  24000
+#define AUDIO_INPUT_SAMPLE_RATE   16000
+#define AUDIO_OUTPUT_SAMPLE_RATE  16000
 
 #define AUDIO_I2S_GPIO_MCLK       GPIO_NUM_NC   // ES8389 使用 BCLK/LRCK 派生时钟，本板不接 MCLK
 #define AUDIO_I2S_GPIO_BCLK       GPIO_NUM_12   // I2S_BCK
