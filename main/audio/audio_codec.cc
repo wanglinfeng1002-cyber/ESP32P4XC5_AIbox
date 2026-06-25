@@ -8,6 +8,8 @@
 
 #define TAG "AudioCodec"
 
+static constexpr int kDefaultOutputVolume = 70;
+
 AudioCodec::AudioCodec() {
 }
 
@@ -27,14 +29,18 @@ bool AudioCodec::InputData(std::vector<int16_t>& data) {
 }
 
 void AudioCodec::Start() {
+#if CONFIG_BOARD_TYPE_SILA_P4C5
+    output_volume_ = kDefaultOutputVolume;
+#else
     Settings settings("audio", false);
-    output_volume_ = settings.GetInt("output_volume", output_volume_);
+    output_volume_ = settings.GetInt("output_volume", kDefaultOutputVolume);
+#endif
     if (output_volume_ <= 0) {
-        ESP_LOGW(TAG, "Output volume value (%d) is too small, setting to default (10)", output_volume_);
-        output_volume_ = 10;
+        ESP_LOGW(TAG, "输出音量值过小：%d，恢复为默认值 %d", output_volume_, kDefaultOutputVolume);
+        output_volume_ = kDefaultOutputVolume;
     }
 
-    ESP_LOGI(TAG, "Audio codec started");
+    ESP_LOGI(TAG, "音频 Codec 已启动，初始输出音量=%d%%", output_volume_);
 }
 
 void AudioCodec::SetOutputVolume(int volume) {
