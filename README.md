@@ -1,42 +1,104 @@
-# ESP32-P4 ST7703 MIPI-DSI 屏幕 + LVGL（mipi_lcd 分支）
+# ESP32-P4 ST7703 + OV2710 视频直显 Demo
 
-ESP32-P4 驱动 720×720 ST7703 MIPI-DSI 屏幕，用 LVGL 显示 `lv_demo_widgets`，并支持 GT911 触摸。
+本分支用于验证 Sila P4+C5 AIbox 的 720×720 ST7703 MIPI-DSI 屏幕与 OV2710 MIPI-CSI 摄像头视频流。当前主路径已经从 LVGL image 刷新改为摄像头直显：
+
+```text
+OV2710 MIPI CSI -> esp_video -> PPA 中心裁切 720x720 -> ST7703 DSI framebuffer
+```
+
+这样可以避开“相机帧 -> LVGL image -> LVGL 渲染 -> DSI”的多级拷贝路径，刷新性能更接近 ESP-IDF 官方 `camera/mipi_isp_dsi` 与 `ppa/ppa_dsi` 示例。
 
 ## 组成
 
 | 文件 | 作用 |
 | :--- | :--- |
-| `main/st7703_lcd.c/.h` | MIPI DSI 总线 + ST7703 面板 + 背光初始化 |
-| `main/lvgl_demo.c/.h` | LVGL + esp_lvgl_port 接入 DSI 显示 + GT911 触摸 + `lv_demo_widgets` |
-| `main/main.c` | 入口：初始化屏幕 → 启动 LVGL demo |
+| `main/main.c` | 入口；初始化 AXP2101、ST7703、OV2710，并执行 PPA 到 DSI framebuffer 的视频直显 |
+| `main/app_video.c/.h` | 基于 `esp_video` / V4L2 的 OV2710 打开、格式设置、缓冲申请、取帧和帧率日志 |
+| `main/st7703_lcd.c/.h` | MIPI DSI 总线、ST7703 面板、背光和双 framebuffer 初始化 |
+| `main/boards/sila-p4c5/pmu_axp2101.cc/.h` | AXP2101 初始化；开启 ALDO2/ALDO3/ALDO4 摄像头相关电源 |
+| `main/lvgl_demo.c/.h` | 保留的 LVGL + GT911 接入代码，便于后续叠加触摸 UI；当前视频热路径不经过 LVGL |
+| `components/XPowersLib` | AXP2101 驱动依赖 |
 
-依赖：`waveshare/esp_lcd_st7703`、`lvgl/lvgl ~9.4`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_lcd_touch_gt911`。
+## 当前视频路径
 
-## 引脚（本板 AIbox）
+当前 OV2710 使用 `1280x720 RAW10 25fps` 传感器模式，`esp_video` 输出 RGB565。由于屏幕是 720×720，主程序使用 PPA SRM 做中心裁切：
+
+- 输入：OV2710 RGB565 帧。
+- 裁切：从 1280×720 中心裁出 720×720。
+- 输出：优先写入 ST7703 DPI panel 自带双 framebuffer。
+- 显示：调用 `esp_lcd_panel_draw_bitmap()` 切换/刷新 DSI framebuffer。
+
+启动后重点观察日志：
+
+```text
+DSI 双 framebuffer 已接入视频直刷
+PPA 中心裁切直显就绪：... panel_fb=是
+摄像头预览帧率：xx.x fps
+```
+
+如果 `panel_fb=是`，表示 PPA 输出直接落在 DSI framebuffer 上，显示路径没有额外 LVGL 渲染拷贝。
+
+## 引脚与电源
 
 | 信号 | P4 GPIO |
 | :--- | :--- |
 | LCD_RST | IO26 |
-| LCD_BL（背光，高=亮） | IO30 |
-| TP_SCL | IO29 |
-| TP_SDA | IO28 |
-| TP_INT | IO27 |
-| TP_RST | 无（NC） |
+| LCD_BL（高电平点亮） | IO30 |
+| OV2710 SCCB SCL | IO8 |
+| OV2710 SCCB SDA | IO7 |
+| AXP2101 / GT911 I2C SCL | IO29 |
+| AXP2101 / GT911 I2C SDA | IO28 |
+| GT911 INT | IO27 |
+| GT911 RST | 无（NC） |
 
-MIPI DSI 数据/时钟为 P4 专用 DSI PHY 引脚（非普通 GPIO）。屏幕参数：2-lane / 480Mbps，DPI 46MHz / RGB565 / 双帧缓冲（PSRAM）。
+MIPI DSI 与 MIPI CSI 数据/时钟使用 ESP32-P4 专用 PHY 引脚，不是普通 GPIO。
 
-## 构建与烧录
+AXP2101 上电配置：
+
+| 电源 | 电压 |
+| :--- | :--- |
+| ALDO2 | 1.8V |
+| ALDO3 | 1.5V |
+| ALDO4 | 3.3V |
+
+## 关键配置
+
+主要配置在 `sdkconfig.defaults`：
+
+- ESP32-P4 v1.x：`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`
+- PSRAM：HEX / 200MHz，用于 DSI framebuffer 和摄像头缓冲。
+- Flash：16MB。
+- 分区表：`partitions.csv`，factory 分区 8MB。
+- 摄像头：`CONFIG_CAMERA_OV2710=y`
+- OV2710 模式：`CONFIG_CAMERA_OV2710_MIPI_RAW10_1280X720_25FPS=y`
+- SCCB：I2C0，SDA=IO7，SCL=IO8。
+- 视频输出：RGB565。
+- 帧率日志：`CONFIG_EXAMPLE_ENABLE_PRINT_FPS_RATE_VALUE=y`
+
+## 构建
 
 ```powershell
 cd E:\ESP32P4\ESP32P4C5_AIbox
-cmd /c "call `"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat`" && idf.py set-target esp32p4 && idf.py -p <串口> flash monitor"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$env:IDF_TOOLS_PATH = 'C:\Espressif'
+$env:IDF_PYTHON_ENV_PATH = 'C:\Espressif\python_env\idf5.5_py3.11_env'
+cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 ```
 
-## 关键配置（sdkconfig.defaults）
+构建成功标志：
 
-- **PSRAM**：`SPIRAM_MODE_HEX` + `SPEED_200M`（MIPI 帧缓冲必需；若开机 PSRAM 初始化失败可降速）
-- **分区**：`partitions.csv`，factory = 3M（LVGL 固件 >1MB）
-- **LVGL**：RGB565、堆内存分配、`LV_USE_DEMO_WIDGETS`
+```text
+Project build complete.
+```
 
-> 日志默认走 USB-JTAG（删 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` 可回到 UART 控制台）。
-> ESP-Hosted WiFi 相关代码在 `main`/`p4-hosted-wifi-scan` 分支，本分支已移除。
+烧录可使用构建输出中的 `idf.py -p <串口> flash monitor`，或使用 `build/flash_args`。
+
+## 优化依据
+
+当前实现对齐 ESP-IDF 官方示例的思路：
+
+- `examples/peripherals/camera/mipi_isp_dsi`：相机/ISP 输出直接绑定显示 framebuffer。
+- `examples/peripherals/ppa/ppa_dsi`：PPA 处理后直接调用 `esp_lcd_panel_draw_bitmap()` 输出到 DSI。
+
+因此本工程避免在视频热路径中使用 LVGL image 控件。后续如果需要触摸按钮、状态栏或拍照 UI，建议把 LVGL 作为低频 UI 层，视频画面仍保持 DSI framebuffer 直显。

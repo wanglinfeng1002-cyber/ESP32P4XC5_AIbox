@@ -1,6 +1,11 @@
 idf_component_register(
-    SRCS "st7703_lcd.c" "lvgl_demo.c" "main.c"
-    INCLUDE_DIRS "."
+    SRCS "st7703_lcd.c"
+         "lvgl_demo.c"
+         "app_video.c"
+         "main.c"
+         "boards/sila-p4c5/pmu_axp2101.cc"
+    INCLUDE_DIRS "." "boards/sila-p4c5"
     PRIV_REQUIRES esp_lcd esp_lcd_st7703 esp_hw_support esp_psram esp_driver_gpio
                   lvgl esp_lvgl_port esp_lcd_touch esp_lcd_touch_gt911 esp_driver_i2c
+                  esp_video esp_timer esp_system XPowersLib esp_driver_ppa esp_mm
 )

@@ -1,5 +1,5 @@
-# P4 屏幕(LVGL)固件分区表。LVGL+demo 固件 >1MB，factory 放大到 3M。
+# P4 屏幕 + OV2710 视频流固件分区表。esp_video/ISP 组件较大，factory 放大到 8M。
 # Name,   Type, SubType, Offset,  Size
-nvs,      data, nvs,     ,        0x6000,
-phy_init, data, phy,     ,        0x1000,
-factory,  app,  factory, ,        3M,
+nvs,      data, nvs,     0x9000,  0x6000,
+phy_init, data, phy,     0xf000,  0x1000,
+factory,  app,  factory, ,        8M,

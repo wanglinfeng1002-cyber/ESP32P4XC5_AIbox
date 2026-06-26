@@ -1,7 +1,8 @@
 // -*- coding: utf-8 -*-
-// LVGL 接入 ST7703 MIPI 屏 + GT911 触摸，并显示 lv_demo_widgets。
+// LVGL 接入 ST7703 MIPI 屏 + GT911 触摸，并作为 OV2710 预览画布。
 #pragma once
 
+#include "driver/i2c_master.h"
 #include "esp_err.h"
 #include "esp_lcd_types.h"
 
@@ -9,9 +10,11 @@
 extern "C" {
 #endif
 
-// 用已初始化好的面板/命令口启动 LVGL（含 GT911 触摸，触摸失败不影响显示），
-// 并加载 lv_demo_widgets。LVGL 自身的刷新由 esp_lvgl_port 后台任务负责。
-esp_err_t lvgl_demo_start(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_t io);
+// 用已初始化好的面板/命令口启动 LVGL。GT911 与 AXP2101 共用 I2C1，
+// 摄像头 OV2710 SCCB 仍由 esp_video 使用 I2C0/IO7/IO8 初始化。
+esp_err_t lvgl_demo_start(esp_lcd_panel_handle_t panel,
+                          esp_lcd_panel_io_handle_t io,
+                          i2c_master_bus_handle_t touch_i2c_bus);
 
 #ifdef __cplusplus
 }

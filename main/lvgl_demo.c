@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// LVGL(9.x) + esp_lvgl_port 接入 ST7703 MIPI 屏 + GT911 触摸，显示 lv_demo_widgets。
+// LVGL(9.x) + esp_lvgl_port 接入 ST7703 MIPI 屏 + GT911 触摸，作为 OV2710 预览画布。
 
 #include "lvgl_demo.h"
 
@@ -9,14 +9,13 @@
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
-#include "demos/lv_demos.h"
 
 #include "st7703_lcd.h"
 
 static const char *TAG = "lvgl_demo";
 
 // ====== GT911 触摸引脚（新原理图）======
-#define TP_I2C_PORT  I2C_NUM_0
+#define TP_I2C_PORT  I2C_NUM_1
 #define TP_PIN_SDA   GPIO_NUM_28   // TP_SDA
 #define TP_PIN_SCL   GPIO_NUM_29   // TP_SCL
 #define TP_PIN_INT   GPIO_NUM_27   // TP_INT
@@ -24,19 +23,10 @@ static const char *TAG = "lvgl_demo";
 #define TP_I2C_HZ    400000
 
 // 初始化 GT911，成功返回触摸句柄，失败返回 NULL（不致命）。
-static esp_lcd_touch_handle_t touch_init(void)
+static esp_lcd_touch_handle_t touch_init(i2c_master_bus_handle_t bus)
 {
-    i2c_master_bus_config_t i2c_cfg = {
-        .i2c_port = TP_I2C_PORT,
-        .sda_io_num = TP_PIN_SDA,
-        .scl_io_num = TP_PIN_SCL,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags = { .enable_internal_pullup = 1 },
-    };
-    i2c_master_bus_handle_t bus = NULL;
-    if (i2c_new_master_bus(&i2c_cfg, &bus) != ESP_OK) {
-        ESP_LOGW(TAG, "触摸 I2C 总线创建失败");
+    if (bus == NULL) {
+        ESP_LOGW(TAG, "触摸 I2C 总线为空，跳过 GT911 初始化");
         return NULL;
     }
 
@@ -72,7 +62,9 @@ static esp_lcd_touch_handle_t touch_init(void)
     return touch;
 }
 
-esp_err_t lvgl_demo_start(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_t io)
+esp_err_t lvgl_demo_start(esp_lcd_panel_handle_t panel,
+                          esp_lcd_panel_io_handle_t io,
+                          i2c_master_bus_handle_t touch_i2c_bus)
 {
     ESP_LOGI(TAG, "初始化 LVGL 库");
     lv_init();
@@ -83,21 +75,30 @@ esp_err_t lvgl_demo_start(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_
         return ESP_FAIL;
     }
 
-    // 接入 MIPI DSI 显示
+    // 接入 MIPI DSI 显示。
+    // 关键性能点：直刷(direct_mode) + 防撕裂(avoid_tearing)。此时 esp_lvgl_port 直接拿
+    // MIPI-DSI 面板自带的两块全屏帧缓冲(num_fbs=2)做 LVGL 绘制缓冲，按绝对坐标只重绘脏区，
+    // 再用 vsync 在两块 FB 间切换——没有分块、没有额外拷贝、不撕裂。
+    // 旧配置是 50 行的部分缓冲 + 单缓冲，整屏要分 ~15 次渲染刷新，这正是画面卡顿的根因。
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io,
         .panel_handle = panel,
         .control_handle = NULL,
-        .buffer_size = (uint32_t)(ST7703_LCD_H_RES * 50),
-        .double_buffer = false,
+        .buffer_size = (uint32_t)(ST7703_LCD_H_RES * ST7703_LCD_V_RES), // direct_mode 要求全屏缓冲
+        .double_buffer = true,
         .hres = ST7703_LCD_H_RES,
         .vres = ST7703_LCD_V_RES,
         .monochrome = false,
         .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
-        .flags = { .buff_dma = true, .buff_spiram = false, .sw_rotate = true },
+        .flags = {
+            .buff_dma = false,      // avoid_tearing 下直接用面板 FB，不再另行分配
+            .buff_spiram = false,
+            .sw_rotate = false,     // 无旋转，关掉软件旋转慢路径
+            .direct_mode = true,    // 直刷：渲染到全屏 FB、绝对坐标
+        },
     };
     const lvgl_port_display_dsi_cfg_t dpi_cfg = {
-        .flags = { .avoid_tearing = false },
+        .flags = { .avoid_tearing = true },
     };
     lv_display_t *disp = lvgl_port_add_disp_dsi(&disp_cfg, &dpi_cfg);
     if (disp == NULL) {
@@ -106,7 +107,7 @@ esp_err_t lvgl_demo_start(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_
     }
 
     // 触摸（非致命）
-    esp_lcd_touch_handle_t touch = touch_init();
+    esp_lcd_touch_handle_t touch = touch_init(touch_i2c_bus);
     if (touch) {
         const lvgl_port_touch_cfg_t touch_cfg = {
             .disp = disp,
@@ -119,11 +120,12 @@ esp_err_t lvgl_demo_start(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_
         }
     }
 
-    // 加载 widgets demo（LVGL API 调用需加锁）
     if (lvgl_port_lock(0)) {
-        lv_demo_widgets();
+        lv_obj_t *screen = lv_screen_active();
+        lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
         lvgl_port_unlock();
-        ESP_LOGI(TAG, "lv_demo_widgets 已加载");
+        ESP_LOGI(TAG, "LVGL 摄像头预览画布已创建");
     } else {
         ESP_LOGE(TAG, "lvgl_port_lock 失败");
         return ESP_FAIL;
