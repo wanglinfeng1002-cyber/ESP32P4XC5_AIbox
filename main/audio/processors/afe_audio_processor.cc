@@ -1,9 +1,47 @@
 #include "afe_audio_processor.h"
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #define PROCESSOR_RUNNING 0x01
 
 #define TAG "AfeAudioProcessor"
+
+namespace {
+
+inline bool ProcessorDiagnosticsEnabled() {
+    return esp_log_level_get(TAG) >= ESP_LOG_DEBUG;
+}
+
+// 轻量计时累加器：按窗口聚合打印 avg/max，用于逐步定位 AEC 管线瓶颈。
+// 仅在 DEBUG 级别下被调用，生产路径零开销。
+struct TimingStat {
+    int64_t count = 0;
+    int64_t total_us = 0;
+    int64_t max_us = 0;
+    void Add(int64_t us) {
+        count++;
+        total_us += us;
+        if (us > max_us) {
+            max_us = us;
+        }
+    }
+    void LogAndReset(const char* name, int64_t window, const char* extra_label, int extra) {
+        if (count < window) {
+            return;
+        }
+        // 注意：newlib nano 格式化不支持 %lld（64-bit），统一转成 long 用 %ld，避免 printf 崩溃。
+        ESP_LOGD(TAG, "%s 耗时：avg=%ldus max=%ldus / %ld 次（%s=%d）",
+                 name, (long)(total_us / count), (long)max_us, (long)count, extra_label, extra);
+        count = 0;
+        total_us = 0;
+        max_us = 0;
+    }
+};
+
+// Feed/fetch 大致每 10ms 一次，200 次约 2 秒打印一行。
+constexpr int64_t kProcessorTimingWindow = 200;
+
+}  // namespace
 
 AfeAudioProcessor::AfeAudioProcessor()
     : afe_data_(nullptr) {
@@ -101,11 +139,26 @@ void AfeAudioProcessor::Feed(std::vector<int16_t>&& data) {
     if (!IsRunning()) {
         return;
     }
+    const bool diag = ProcessorDiagnosticsEnabled();
+    const int64_t t0 = diag ? esp_timer_get_time() : 0;
+
     input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
     size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * codec_->input_channels();
-    while (input_buffer_.size() >= chunk_size) {
-        afe_iface_->feed(afe_data_, input_buffer_.data());
-        input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
+    // 用偏移量推进消费，最后一次性 erase，避免每个 chunk 都从 vector 头部做 O(n) 搬移。
+    size_t consumed = 0;
+    while (input_buffer_.size() - consumed >= chunk_size) {
+        afe_iface_->feed(afe_data_, input_buffer_.data() + consumed);
+        consumed += chunk_size;
+    }
+    if (consumed > 0) {
+        input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + consumed);
+    }
+
+    if (diag) {
+        // 积压（input_buffer_ 残留样本）持续增长说明 AFE 消费跟不上采集，是实时性瓶颈信号。
+        static TimingStat s_feed_stat;
+        s_feed_stat.Add(esp_timer_get_time() - t0);
+        s_feed_stat.LogAndReset("AFE feed", kProcessorTimingWindow, "积压样本", (int)input_buffer_.size());
     }
 }
 
@@ -145,7 +198,10 @@ void AfeAudioProcessor::AudioProcessorTask() {
     while (true) {
         xEventGroupWaitBits(event_group_, PROCESSOR_RUNNING, pdFALSE, pdTRUE, portMAX_DELAY);
 
+        const bool diag = ProcessorDiagnosticsEnabled();
+        const int64_t t_fetch0 = diag ? esp_timer_get_time() : 0;
         auto res = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
+        const int64_t t_fetch1 = diag ? esp_timer_get_time() : 0;
         if ((xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING) == 0) {
             continue;
         }
@@ -155,6 +211,15 @@ void AfeAudioProcessor::AudioProcessorTask() {
             }
             continue;
         }
+
+        // fetch(含等待) 反映 AEC+NS 吞吐：若 feed 充足则 ≈ 算法计算耗时；
+        // post-fetch 是 VAD 回调 + 输出缓冲整理的纯 CPU 耗时。
+        if (diag) {
+            static TimingStat s_fetch_stat;
+            s_fetch_stat.Add(t_fetch1 - t_fetch0);
+            s_fetch_stat.LogAndReset("AFE fetch(含等待)", kProcessorTimingWindow, "输出样本", (int)(res->data_size / sizeof(int16_t)));
+        }
+        const int64_t t_proc0 = diag ? esp_timer_get_time() : 0;
 
         // VAD state change
         if (vad_state_change_callback_) {
@@ -186,6 +251,12 @@ void AfeAudioProcessor::AudioProcessorTask() {
                     output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
                 }
             }
+        }
+
+        if (diag) {
+            static TimingStat s_proc_stat;
+            s_proc_stat.Add(esp_timer_get_time() - t_proc0);
+            s_proc_stat.LogAndReset("AFE post-fetch", kProcessorTimingWindow, "输出积压", (int)output_buffer_.size());
         }
     }
 }

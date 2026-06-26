@@ -46,4 +46,24 @@
 #define TOUCH_I2C_SCL_PIN         GPIO_NUM_29   // TP_SCL
 #define TOUCH_INT_GPIO            GPIO_NUM_27   // TP_INT（无 TP_RST）
 
+// ============================================================================
+// 电源管理 AXP2101（与触摸共用 I2C1，总线地址 0x34）
+// ============================================================================
+#define PMU_I2C_ADDR              0x34
+#define PMU_I2C_FREQ_HZ           400000
+#define PMU_IRQ_PIN               GPIO_NUM_6    // AXP_IRQ，低电平有效
+#define PMU_ALDO2_MV              1800          // C1V8
+#define PMU_ALDO3_MV              1500          // C1V5
+#define PMU_ALDO4_MV              3300          // C3V3
+
+// ============================================================================
+// SD 卡（SDMMC 4 线）
+// ============================================================================
+#define SDMMC_CLK_PIN             43            // SDMMC_SCK
+#define SDMMC_CMD_PIN             44            // SDMMC_CMD
+#define SDMMC_D0_PIN              39            // SDMMC_D0
+#define SDMMC_D1_PIN              40            // SDMMC_D1
+#define SDMMC_D2_PIN              41            // SDMMC_D2
+#define SDMMC_D3_PIN              42            // SDMMC_D3
+
 #endif // _BOARD_CONFIG_H_

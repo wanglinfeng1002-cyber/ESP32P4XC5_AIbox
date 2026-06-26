@@ -1,9 +1,11 @@
 // Sila ESP32-P4 + ESP32-C5 板：ST7703 720x720 MIPI 屏 + GT911 触摸 + ES8389 音频 + C5 ESP-Hosted WiFi
-#include "audio/codecs/es8389_audio_codec.h"   // 先于 config.h，提供 ES8389_CODEC_DEFAULT_ADDR
+#include "slia_audio_es8389/es8389_audio_codec.h"
 #include "wifi_board.h"
 #include "display/lcd_display.h"
 #include "application.h"
 #include "config.h"
+#include "pmu_axp2101.h"
+#include "sd_scanner.h"
 
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_ops.h"
@@ -45,23 +47,32 @@ private:
 
     void ScanCodecI2cBus() {
         const uint8_t expected_addr_7bit = AUDIO_CODEC_ES8389_ADDR >> 1;
-        ESP_LOGI(TAG, "扫描 ES8389 I2C 总线，SDA=%d SCL=%d，期望 7-bit 地址 0x%02X（8-bit 写地址 0x%02X）",
-                 AUDIO_CODEC_I2C_SDA_PIN, AUDIO_CODEC_I2C_SCL_PIN,
-                 expected_addr_7bit, AUDIO_CODEC_ES8389_ADDR);
-        bool found_expected = false;
+        // 正常路径：只探测期望地址，省去全总线扫描的启动耗时
+        if (i2c_master_probe(codec_i2c_bus_, expected_addr_7bit, pdMS_TO_TICKS(50)) == ESP_OK) {
+            ESP_LOGI(TAG, "ES8389 I2C 地址确认成功：7-bit=0x%02X（8-bit写=0x%02X）",
+                     expected_addr_7bit, AUDIO_CODEC_ES8389_ADDR);
+            return;
+        }
+
+        // 期望地址无应答时才做一次全总线扫描，帮助定位接线/地址问题
+        ESP_LOGW(TAG, "ES8389 期望 7-bit 地址 0x%02X 无应答，开始全总线扫描诊断（SDA=%d SCL=%d）",
+                 expected_addr_7bit, AUDIO_CODEC_I2C_SDA_PIN, AUDIO_CODEC_I2C_SCL_PIN);
+        bool found_any = false;
         for (uint8_t addr = 0x08; addr < 0x78; addr++) {
             if (i2c_master_probe(codec_i2c_bus_, addr, pdMS_TO_TICKS(50)) == ESP_OK) {
+                found_any = true;
                 ESP_LOGI(TAG, "Codec I2C 发现设备：7-bit=0x%02X，8-bit写=0x%02X", addr, addr << 1);
-                if (addr == expected_addr_7bit) {
-                    found_expected = true;
-                }
             }
         }
-        if (found_expected) {
-            ESP_LOGI(TAG, "ES8389 I2C 地址确认成功：7-bit=0x%02X", expected_addr_7bit);
-        } else {
-            ESP_LOGW(TAG, "未扫描到 ES8389 期望 7-bit 地址 0x%02X，请检查 I2C 上拉、供电和地址脚",
-                     expected_addr_7bit);
+        ESP_LOGW(TAG, "ES8389 I2C 扫描失败：期望7-bit地址=0x%02X，总线%s其他设备，请检查I2C上拉、供电和地址脚",
+                 expected_addr_7bit, found_any ? "存在" : "无任何");
+    }
+
+    void InitializePmu() {
+        ESP_LOGI(TAG, "初始化 AXP2101 PMU，IRQ=GPIO%d", PMU_IRQ_PIN);
+        esp_err_t ret = pmu_axp2101_init(touch_i2c_bus_);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "AXP2101 PMU 初始化失败：原因=%s，继续启动系统", esp_err_to_name(ret));
         }
     }
 
@@ -152,12 +163,14 @@ private:
             .flags = { .disable_control_phase = 1 },
             .scl_speed_hz = 400000,
         };
-        if (esp_lcd_new_panel_io_i2c(touch_i2c_bus_, &tp_io_cfg, &tp_io) != ESP_OK) {
-            ESP_LOGW(TAG, "触摸 I2C IO 创建失败");
+        esp_err_t ret = esp_lcd_new_panel_io_i2c(touch_i2c_bus_, &tp_io_cfg, &tp_io);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "GT911 触摸初始化失败：动作=创建I2C IO，原因=%s", esp_err_to_name(ret));
             return;
         }
-        if (esp_lcd_touch_new_i2c_gt911(tp_io, &tp_cfg, &touch_) != ESP_OK) {
-            ESP_LOGW(TAG, "GT911 初始化失败");
+        ret = esp_lcd_touch_new_i2c_gt911(tp_io, &tp_cfg, &touch_);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "GT911 触摸初始化失败：动作=创建触摸设备，原因=%s", esp_err_to_name(ret));
             touch_ = nullptr;
             return;
         }
@@ -167,9 +180,17 @@ private:
             .handle = touch_,
         };
         if (lvgl_port_add_touch(&touch_cfg) == nullptr) {
-            ESP_LOGW(TAG, "触摸注册到 LVGL 失败");
+            ESP_LOGW(TAG, "GT911 触摸初始化失败：动作=注册到LVGL，原因=返回空句柄");
         } else {
             ESP_LOGI(TAG, "GT911 触摸已接入 LVGL");
+        }
+    }
+
+    void InitializeSdCard() {
+        ESP_LOGI(TAG, "初始化 SDMMC SD 卡扫描器");
+        esp_err_t ret = sd_scanner_init_and_scan();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "SD 卡初始化或扫描失败：原因=%s，继续启动系统", esp_err_to_name(ret));
         }
     }
 
@@ -178,8 +199,10 @@ public:
         codec_i2c_bus_ = CreateI2cBus(I2C_NUM_0, AUDIO_CODEC_I2C_SDA_PIN, AUDIO_CODEC_I2C_SCL_PIN);
         touch_i2c_bus_ = CreateI2cBus(I2C_NUM_1, TOUCH_I2C_SDA_PIN, TOUCH_I2C_SCL_PIN);
         ScanCodecI2cBus();
+        InitializePmu();
         InitializeDisplay();
         InitializeTouch();
+        InitializeSdCard();
         GetBacklight()->RestoreBrightness();
         ESP_LOGI(TAG, "SilaP4C5 板级初始化完成");
     }

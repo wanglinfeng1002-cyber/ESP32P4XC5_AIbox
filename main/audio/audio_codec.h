@@ -3,13 +3,13 @@
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
+#include <driver/gpio.h>
 #include <driver/i2s_std.h>
 
+#include <atomic>
 #include <vector>
 #include <string>
 #include <functional>
-
-#include "board.h"
 
 #define AUDIO_CODEC_DMA_DESC_NUM 6
 #define AUDIO_CODEC_DMA_FRAME_NUM 240
@@ -36,8 +36,8 @@ public:
     inline int output_channels() const { return output_channels_; }
     inline int output_volume() const { return output_volume_; }
     inline float input_gain() const { return input_gain_; }
-    inline bool input_enabled() const { return input_enabled_; }
-    inline bool output_enabled() const { return output_enabled_; }
+    inline bool input_enabled() const { return input_enabled_.load(std::memory_order_relaxed); }
+    inline bool output_enabled() const { return output_enabled_.load(std::memory_order_relaxed); }
 
 protected:
     i2s_chan_handle_t tx_handle_ = nullptr;
@@ -45,8 +45,8 @@ protected:
 
     bool duplex_ = false;
     bool input_reference_ = false;
-    bool input_enabled_ = false;
-    bool output_enabled_ = false;
+    std::atomic<bool> input_enabled_{false};
+    std::atomic<bool> output_enabled_{false};
     int input_sample_rate_ = 0;
     int output_sample_rate_ = 0;
     int input_channels_ = 1;

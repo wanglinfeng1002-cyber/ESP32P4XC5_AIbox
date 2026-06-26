@@ -1,5 +1,9 @@
 tmp/
-components/
+components/*
+!components/slia_audio_es8389/
+!components/slia_audio_es8389/**
+!components/XPowersLib/
+!components/XPowersLib/**
 managed_components/
 build/
 dist/

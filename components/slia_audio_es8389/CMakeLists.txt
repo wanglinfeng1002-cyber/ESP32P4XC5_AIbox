@@ -1,0 +1,17 @@
+idf_component_register(
+    SRCS
+        "es8389_audio_codec.cc"
+    INCLUDE_DIRS
+        "include"
+    PRIV_INCLUDE_DIRS
+        "${PROJECT_DIR}/main/audio"
+    REQUIRES
+        driver
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_i2s
+        esp_codec_dev
+    PRIV_REQUIRES
+        esp_timer
+        heap
+)
