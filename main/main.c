@@ -19,6 +19,9 @@
 #include "pmu_axp2101.h"
 #include "sdkconfig.h"
 #include "st7703_lcd.h"
+#if CONFIG_APP_USB_SCREEN_MODE
+#include "usb_screen.h"
+#endif
 
 #include <inttypes.h>
 #include <stdbool.h>
@@ -26,6 +29,8 @@
 #include <string.h>
 
 static const char *TAG = "Ov2710Preview";
+
+#if !CONFIG_APP_USB_SCREEN_MODE
 
 #define CAM_FB_COUNT CONFIG_EXAMPLE_CAM_BUF_COUNT
 
@@ -48,6 +53,9 @@ static float s_ppa_scale_x = 1.0f;
 static float s_ppa_scale_y = 1.0f;
 static int s_scaler_state = 0;          // 0=未初始化 1=就绪 2=失败放弃
 
+#endif // !CONFIG_APP_USB_SCREEN_MODE
+
+// I2C1 总线：AXP2101 电源管理（两种模式共用，副屏也需要给面板/背光相关电源域上电）
 static i2c_master_bus_handle_t create_touch_pmu_i2c_bus(void)
 {
     i2c_master_bus_config_t i2c_cfg = {
@@ -70,6 +78,8 @@ static i2c_master_bus_handle_t create_touch_pmu_i2c_bus(void)
              TOUCH_I2C_SDA_PIN, TOUCH_I2C_SCL_PIN);
     return bus;
 }
+
+#if !CONFIG_APP_USB_SCREEN_MODE
 
 static esp_err_t prepare_draw_buffers(void)
 {
@@ -251,9 +261,15 @@ static esp_err_t start_ov2710_preview(void)
     return ESP_OK;
 }
 
+#endif // !CONFIG_APP_USB_SCREEN_MODE
+
 void app_main(void)
 {
+#if CONFIG_APP_USB_SCREEN_MODE
+    ESP_LOGI(TAG, "ESP32-P4 ST7703 + USB 扩展副屏启动");
+#else
     ESP_LOGI(TAG, "ESP32-P4 ST7703 + OV2710 视频直显启动");
+#endif
 
     i2c_master_bus_handle_t touch_pmu_i2c_bus = create_touch_pmu_i2c_bus();
     if (touch_pmu_i2c_bus == NULL) {
@@ -262,9 +278,9 @@ void app_main(void)
 
     esp_err_t ret = pmu_axp2101_init(touch_pmu_i2c_bus);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "AXP2101 初始化失败：原因=%s，摄像头可能无法正常工作", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "AXP2101 初始化失败：原因=%s，外设电源可能异常", esp_err_to_name(ret));
     } else {
-        ESP_LOGI(TAG, "AXP2101 已开启摄像头相关电源：ALDO2=%dmV ALDO3=%dmV ALDO4=%dmV",
+        ESP_LOGI(TAG, "AXP2101 已开启外设电源：ALDO2=%dmV ALDO3=%dmV ALDO4=%dmV",
                  PMU_ALDO2_MV, PMU_ALDO3_MV, PMU_ALDO4_MV);
     }
 
@@ -275,6 +291,15 @@ void app_main(void)
         return;
     }
     (void)io;
+
+#if CONFIG_APP_USB_SCREEN_MODE
+    ret = usb_screen_start(panel);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "USB 副屏启动失败：原因=%s", esp_err_to_name(ret));
+    } else {
+        ESP_LOGI(TAG, "USB 副屏已启动，PC 安装 IDD 驱动后即可作为扩展显示器");
+    }
+#else
     s_lcd_panel = panel;
 
     ret = start_ov2710_preview();
@@ -283,4 +308,5 @@ void app_main(void)
     } else {
         ESP_LOGI(TAG, "OV2710 视频预览已启动");
     }
+#endif
 }

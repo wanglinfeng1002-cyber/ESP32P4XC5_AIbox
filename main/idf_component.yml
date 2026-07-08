@@ -8,5 +8,7 @@ dependencies:
   # OV2710 MIPI CSI 视频流
   espressif/esp_video: "==1.3.1"
   espressif/esp32-camera: "^2.1.4"
+  # USB 副屏（显示-only）：TinyUSB Vendor Bulk 设备
+  espressif/tinyusb: "*"
   idf:
     version: ">=5.5.0"

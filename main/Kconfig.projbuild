@@ -1,3 +1,66 @@
+menu "Application Mode"
+
+    config APP_USB_SCREEN_MODE
+        bool "Run as USB extend screen (display-only)"
+        default y
+        help
+            使能后开机把本机作为 Windows USB 扩展显示器（副屏），
+            走 TinyUSB Vendor Bulk + 硬件 JPEG 解码 + ST7703 直显。
+            关闭则运行原有的 OV2710 摄像头预览。二者共用 USB HS 口，不能同时开。
+
+endmenu
+
+menu "USB Extend Screen Configuration"
+
+    config TUSB_VID
+        hex "USB Device VID"
+        default 0x303A
+    config TUSB_PID
+        hex "USB Device PID (display-only=0x2987)"
+        default 0x2987
+        help
+            显示-only 设备用 0x2987；驱动 INF 里 DeviceName 需与之匹配。
+    config TUSB_MANUFACTURER
+        string "USB Device Manufacturer"
+        default "Espressif"
+    config TUSB_PRODUCT
+        string "USB Product Name"
+        default "ESP Extend Screen"
+
+    config TINYUSB_RHPORT_HS
+        bool "Use High-Speed USB PHY"
+        default y
+        help
+            ESP32-P4 使用 OTG2.0 HS PHY（480Mbps）。副屏带宽依赖 HS，保持开启。
+
+    config USB_EXTEND_SCREEN_HEIGHT
+        int "Screen height (drives vendor string R<H>x<W>)"
+        default 600
+    config USB_EXTEND_SCREEN_WIDTH
+        int "Screen width"
+        default 1024
+    config USB_EXTEND_SCREEN_JPEG_QUALITY
+        int "JPEG quality (1-10, higher=better)"
+        default 6
+        range 1 10
+    config USB_EXTEND_SCREEN_MAX_FPS
+        int "Max FPS"
+        default 60
+        range 1 60
+    config USB_EXTEND_SCREEN_FRAME_LIMIT_B
+        int "Max single-frame JPEG size (bytes)"
+        default 600000
+
+    config USB_TASK_PRIORITY
+        int "TinyUSB task priority"
+        default 6
+        range 1 15
+    config VENDOR_TASK_PRIORITY
+        int "Vendor receive task priority"
+        default 5
+        range 1 15
+endmenu
+
 menu "Camera Preview Configuration"
 
     config EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
