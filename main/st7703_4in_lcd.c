@@ -2,7 +2,7 @@
 // ST7703 720x720 MIPI-DSI 屏（4 寸）+ GT911 触摸，自包含为一份 lcd_panel_desc_t。
 // 面板时序/DSI 参数移植自 E:\ESP32P4\esp32p4_4in_st7703_mipi，原样保留。
 
-#include "st7703_lcd.h"
+#include "st7703_4in_lcd.h"
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -209,7 +209,7 @@ static void st7703_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins
 // ------------------------------------------------------------------
 // 面板描述
 // ------------------------------------------------------------------
-const lcd_panel_desc_t lcd_panel_st7703 = {
+const lcd_panel_desc_t lcd_panel_st7703_4in = {
     .name = "ST7703 4in",
     .h_res = ST7703_LCD_H_RES,
     .v_res = ST7703_LCD_V_RES,

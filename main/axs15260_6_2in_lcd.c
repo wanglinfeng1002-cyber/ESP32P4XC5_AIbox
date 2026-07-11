@@ -2,7 +2,7 @@
 // AXS15260 452x1280 MIPI-DSI 屏（6.2 寸）+ 内置触摸，自包含为一份 lcd_panel_desc_t。
 // 面板时序/初始化命令由组件 esp_lcd_axs15260 提供；引脚由 main.c 传入。
 
-#include "axs15260_lcd.h"
+#include "axs15260_6_2in_lcd.h"
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -181,7 +181,7 @@ static void axs15260_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pi
 // ------------------------------------------------------------------
 // 面板描述
 // ------------------------------------------------------------------
-const lcd_panel_desc_t lcd_panel_axs15260 = {
+const lcd_panel_desc_t lcd_panel_axs15260_6_2in = {
     .name = "AXS15260 6.2in",
     .h_res = AXS15260_LCD_HOR_RES,
     .v_res = AXS15260_LCD_VER_RES,

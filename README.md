@@ -9,15 +9,17 @@ ESP32-P4 驱动 720×720 ST7703（4 寸）和 452×1280 AXS15260（6.2 寸）两
 | 文件 | 作用 |
 | :--- | :--- |
 | `main/lcd_panel.h` | 面板抽象 `lcd_panel_desc_t` + 各屏 `extern` 声明 |
-| `main/st7703_lcd.c/.h` | ST7703 面板初始化 + GT911 触摸，填 `lcd_panel_st7703` |
-| `main/axs15260_lcd.c/.h` | AXS15260 面板初始化 + 内置触摸，填 `lcd_panel_axs15260` |
+| `main/st7703_4in_lcd.c/.h` | 4 寸 ST7703 面板初始化 + GT911 触摸，填 `lcd_panel_st7703_4in` |
+| `main/axs15260_6_2in_lcd.c/.h` | 6.2 寸 AXS15260 面板初始化 + 内置触摸，填 `lcd_panel_axs15260_6_2in` |
+| `main/st7701_2_76in_lcd.c/.h` | 2.76 寸 ST7701 面板初始化 + CST826 触摸，填 `lcd_panel_st7701_2_76in` |
+| `main/st7701_2_1in_lcd.c/.h` | 2.1 寸 ST7701 面板初始化（无触摸），填 `lcd_panel_st7701_2_1in` |
 | `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`（零 `#if`） |
 | `main/lcd_panel_select.h` | 用 `#define LCD_PANEL_ACTIVE lcd_panel_xxx` 选当前屏 |
 | `main/main.c` | 统一配置 6 个 IO → `pd->lcd_init` → `lvgl_start` |
 
 ### 换屏 / 加新屏
 
-- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703` 或 `lcd_panel_axs15260`，重新编译。
+- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in`，重新编译。
 - **加新屏**：① 写一个 `xxx_lcd.c`（实现 `lcd_init`/`touch_attach`，填一份 `lcd_panel_desc_t`）；② 在 `main/lcd_panel.h` 加一行 `extern`；③ 在 `lcd_panel_select.h` 指向它。**其他文件一律不动。**
 
 依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_lcd_touch_gt911`。LVGL 由 `esp_lvgl_port` 后台任务驱动。
