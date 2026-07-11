@@ -1,0 +1,67 @@
+// -*- coding: utf-8 -*-
+// 🖥️ 面板抽象：把"一块屏" = 显示接入参数 + 上电初始化 + 触摸挂载，统一成一个
+//    描述结构体 lcd_panel_desc_t。每块屏在自己的 .c 里填一份并 export。
+//
+// 新增一块屏只需三步（其余代码零改动）：
+//   1) 写一个 xxx_lcd.c：实现 lcd_init / touch_attach，填一份 lcd_panel_desc_t；
+//   2) 在本文件末尾加一行 extern 声明；
+//   3) 在 lcd_panel_select.h 把 LCD_PANEL_ACTIVE 指向它。
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "driver/gpio.h"
+#include "esp_err.h"
+#include "esp_lcd_types.h"
+#include "lvgl.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// 触摸 I2C 4 脚（LCD 的 RST/BL 由 main.c 直接传给面板 lcd_init，不在此列）
+typedef struct {
+    gpio_num_t sda;
+    gpio_num_t scl;
+    gpio_num_t irq;
+    gpio_num_t rst;   // 无则填 GPIO_NUM_NC
+} lcd_touch_pins_t;
+
+// 一块屏的完整描述
+typedef struct {
+    const char *name;                 // 日志用名字
+    uint32_t h_res;                   // 物理水平分辨率
+    uint32_t v_res;                   // 物理垂直分辨率
+
+    // ---- LVGL 显示接入参数（对应 lvgl_port_display_cfg_t）----
+    lv_color_format_t color_format;   // 必须与面板 DPI 输入一致（RGB565/RGB888）
+    uint32_t buffer_px;               // LVGL 绘制缓冲像素数
+    bool double_buffer;
+    bool buff_dma;                    // 仅 RGB565 可用
+    bool buff_spiram;
+    bool sw_rotate;
+    bool direct_mode;
+    bool avoid_tearing;
+    lv_display_rotation_t init_rotation;  // 初始旋转（横屏用 LV_DISPLAY_ROTATION_90）
+    uint32_t task_stack;              // lvgl_port 任务栈（图表 printf 吃栈，≥16K 稳）
+
+    // ---- 面板上电 + 初始化：配好 RST/BL，建好 DSI 面板 ----
+    // 返回：*panel 绘制面板(DPI)、*ctrl 控制面板(可与 panel 相同)、*io 命令口
+    esp_err_t (*lcd_init)(gpio_num_t rst, gpio_num_t bl,
+                          esp_lcd_panel_handle_t *panel,
+                          esp_lcd_panel_handle_t *ctrl,
+                          esp_lcd_panel_io_handle_t *io);
+
+    // ---- 触摸：创建并挂到 LVGL（非致命，失败仅无触摸）。无触摸填 NULL ----
+    void (*touch_attach)(lv_display_t *disp, const lcd_touch_pins_t *pins,
+                         uint32_t h_res, uint32_t v_res);
+} lcd_panel_desc_t;
+
+// 各屏在自己的 .c 里定义并导出
+extern const lcd_panel_desc_t lcd_panel_st7703;     // 4   寸 720x720  RGB565 GT911
+extern const lcd_panel_desc_t lcd_panel_axs15260;   // 6.2 寸 452x1280 RGB888 内置触摸
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,200 @@
+// -*- coding: utf-8 -*-
+// AXS15260 452x1280 MIPI-DSI 屏（6.2 寸）+ 内置触摸，自包含为一份 lcd_panel_desc_t。
+// 面板时序/初始化命令由组件 esp_lcd_axs15260 提供；引脚由 main.c 传入。
+
+#include "axs15260_lcd.h"
+
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
+#include "esp_check.h"
+#include "esp_lcd_axs15260.h"
+#include "esp_lcd_mipi_dsi.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_touch_axs15260.h"
+#include "esp_ldo_regulator.h"
+#include "esp_log.h"
+#include "esp_lvgl_port.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "lvgl.h"
+
+#include "lcd_panel.h"
+
+static const char *TAG = "axs15260_lcd";
+
+// ============ MIPI DSI PHY 供电（内部 LDO，与 4 寸一致）============
+#define MIPI_DSI_PHY_PWR_LDO_CHAN       3
+#define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
+
+// ============ 触摸 I2C 端口 ============
+#define TP_I2C_PORT  I2C_NUM_0
+
+static esp_ldo_channel_handle_t s_phy_ldo = NULL;
+static axs15260_touch_handle_t s_axs_touch = NULL;
+
+// ------------------------------------------------------------------
+// 面板上电 + 初始化
+// ------------------------------------------------------------------
+static esp_err_t axs15260_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
+                                   esp_lcd_panel_handle_t *out_panel,
+                                   esp_lcd_panel_handle_t *out_ctrl,
+                                   esp_lcd_panel_io_handle_t *out_io)
+{
+    ESP_RETURN_ON_FALSE(out_panel, ESP_ERR_INVALID_ARG, TAG, "out_panel 为空");
+
+    // 0. 背光脚配置为输出，先关掉（面板初始化完再开，避免花屏）
+    gpio_config_t bl_cfg = {
+        .pin_bit_mask = 1ULL << pin_bl,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&bl_cfg), TAG, "背光脚配置失败");
+    gpio_set_level(pin_bl, 0);
+
+    // 1. 启用 DSI PHY 电源（内部 LDO）
+    esp_ldo_channel_config_t ldo_cfg = {
+        .chan_id = MIPI_DSI_PHY_PWR_LDO_CHAN,
+        .voltage_mv = MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV,
+    };
+    ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &s_phy_ldo), TAG, "申请 DSI PHY LDO 失败");
+    ESP_LOGI(TAG, "⚡ MIPI DSI PHY 电源已启用（LDO ch%d, %dmV）",
+             MIPI_DSI_PHY_PWR_LDO_CHAN, MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV);
+
+    // 2. 复位面板（AXS15260 上电时序：低 10ms → 高 170ms）
+    gpio_config_t rst_cfg = {
+        .pin_bit_mask = 1ULL << pin_rst,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&rst_cfg), TAG, "复位脚配置失败");
+    gpio_set_level(pin_rst, 0);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(pin_rst, 1);
+    vTaskDelay(pdMS_TO_TICKS(170));
+
+    // 3. 新建 MIPI DSI 总线（2 lane, 1000Mbps，来自组件预设宏）
+    esp_lcd_dsi_bus_handle_t dsi_bus = NULL;
+    esp_lcd_dsi_bus_config_t bus_config = AXS15260_PANEL_BUS_DSI_2CH_CONFIG();
+    ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &dsi_bus), TAG, "新建 DSI 总线失败");
+
+    // 4. DBI 命令接口（用于发送 AXS15260 初始化命令）
+    esp_lcd_panel_io_handle_t io = NULL;
+    esp_lcd_dbi_io_config_t dbi_config = AXS15260_PANEL_IO_DBI_CONFIG();
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_config, &io), TAG, "新建 DBI IO 失败");
+
+    // 5. DPI 视频时序（452x1280 60Hz, RGB888，全链路 24bpp）
+    esp_lcd_dpi_panel_config_t dpi_config =
+        AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB888);
+    dpi_config.num_fbs = 2;
+    dpi_config.in_color_format = LCD_COLOR_FMT_RGB888;
+    dpi_config.out_color_format = LCD_COLOR_FMT_RGB888;
+
+    // 6. 创建 AXS15260 面板
+    axs15260_vendor_config_t vendor_config = {
+        .mipi_config = {
+            .dsi_bus = dsi_bus,
+            .dpi_config = &dpi_config,
+            .lane_num = AXS15260_MIPI_LANES,
+        },
+        .flags = { .use_mipi_interface = 1 },
+    };
+    const esp_lcd_panel_dev_config_t lcd_dev_config = {
+        .reset_gpio_num = pin_rst,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = 24,
+        .vendor_config = (void *)&vendor_config,
+    };
+    esp_lcd_panel_handle_t panel = NULL;
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_axs15260(io, &lcd_dev_config, &panel), TAG, "新建 AXS15260 面板失败");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "面板初始化失败");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "开显示失败");
+
+    // 7. 开背光
+    gpio_set_level(pin_bl, 1);
+
+    // 8. 对外返回底层 DPI 面板句柄：lvgl_port_add_disp_dsi 需要真正的 DPI 面板
+    //    来注册色彩传输完成回调；若返回 vendor 包装句柄会解引用空指针崩溃。
+    esp_lcd_panel_handle_t dpi_panel = esp_lcd_axs15260_get_dpi_panel(panel);
+    *out_panel = dpi_panel ? dpi_panel : panel;
+    if (out_ctrl) {
+        *out_ctrl = panel;   // 控制面板用 vendor 包装（swap/mirror 等命令走它）
+    }
+    if (out_io) {
+        *out_io = io;
+    }
+    ESP_LOGI(TAG, "✅ AXS15260 MIPI LCD 初始化完成（%dx%d, RGB888）",
+             AXS15260_LCD_HOR_RES, AXS15260_LCD_VER_RES);
+    return ESP_OK;
+}
+
+// ------------------------------------------------------------------
+// 内置触摸（自定义 API，手工挂 LVGL indev）
+// ------------------------------------------------------------------
+// LVGL 读回调：从 AXS15260 读一个触摸点喂给 LVGL（在 lvgl_port 任务里被调用）
+static void axs_indev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    axs15260_touch_data_t td = {0};
+    if (s_axs_touch && axs15260_touch_read(s_axs_touch, &td) == ESP_OK && td.point_num > 0) {
+        data->point.x = td.points[0].x;
+        data->point.y = td.points[0].y;
+        data->state = LV_INDEV_STATE_PRESSED;
+    } else {
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
+}
+
+static void axs15260_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
+                                  uint32_t h_res, uint32_t v_res)
+{
+    axs15260_touch_config_t cfg = {
+        .i2c_sda = pins->sda,
+        .i2c_scl = pins->scl,
+        .rst_gpio = pins->rst,
+        .int_gpio = pins->irq,
+        .i2c_port = TP_I2C_PORT,
+        .i2c_freq_hz = AXS15260_TOUCH_I2C_FREQ_HZ,
+        .x_max = h_res,
+        .y_max = v_res,
+        .flags = { .swap_xy = 0, .mirror_x = 0, .mirror_y = 0 },
+    };
+    if (axs15260_touch_new(&cfg, &s_axs_touch) != ESP_OK) {
+        ESP_LOGW(TAG, "⚠️ AXS15260 触摸初始化失败（检查 SDA=%d/SCL=%d/INT=%d 及地址 0x3B）",
+                 pins->sda, pins->scl, pins->irq);
+        return;
+    }
+    // LVGL indev 创建也需在 lvgl_port 锁内（与渲染任务共享 LVGL 状态）
+    if (lvgl_port_lock(0)) {
+        lv_indev_t *indev = lv_indev_create();
+        lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_read_cb(indev, axs_indev_read_cb);
+        lv_indev_set_display(indev, disp);
+        lvgl_port_unlock();
+    }
+    ESP_LOGI(TAG, "✅ AXS15260 触摸已挂到 LVGL");
+}
+
+// ------------------------------------------------------------------
+// 面板描述
+// ------------------------------------------------------------------
+const lcd_panel_desc_t lcd_panel_axs15260 = {
+    .name = "AXS15260 6.2in",
+    .h_res = AXS15260_LCD_HOR_RES,
+    .v_res = AXS15260_LCD_VER_RES,
+    .color_format = LV_COLOR_FORMAT_RGB888,
+    .buffer_px = AXS15260_LCD_HOR_RES * AXS15260_LCD_VER_RES / 4,
+    .double_buffer = true,
+    .buff_dma = false,
+    .buff_spiram = true,
+    .sw_rotate = true,
+    .direct_mode = false,
+    .avoid_tearing = false,
+    .init_rotation = LV_DISPLAY_ROTATION_90,
+    .task_stack = 16384,
+    .lcd_init = axs15260_lcd_init,
+    .touch_attach = axs15260_touch_attach,
+};

@@ -1,25 +1,25 @@
 // -*- coding: utf-8 -*-
-// ST7703 720x720 MIPI-DSI 屏幕驱动实现。
-// 移植自 E:\ESP32P4\esp32p4_4in_st7703_mipi 的 InitializeLCD()，
-// 面板时序/DSI 参数原样保留，仅把 GPIO 改成本板(AIbox)新引脚定义。
+// ST7703 720x720 MIPI-DSI 屏（4 寸）+ GT911 触摸，自包含为一份 lcd_panel_desc_t。
+// 面板时序/DSI 参数移植自 E:\ESP32P4\esp32p4_4in_st7703_mipi，原样保留。
 
 #include "st7703_lcd.h"
 
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "esp_check.h"
 #include "esp_lcd_mipi_dsi.h"
+#include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_st7703.h"
+#include "esp_lcd_touch_gt911.h"
 #include "esp_ldo_regulator.h"
 #include "esp_log.h"
+#include "esp_lvgl_port.h"
+#include "lvgl.h"
+
+#include "lcd_panel.h"
 
 static const char *TAG = "st7703_lcd";
-
-// ============ 本板(AIbox)引脚（依据新原理图）============
-#define PIN_LCD_RST   GPIO_NUM_26   // LCD_RST
-#define PIN_LCD_BL    GPIO_NUM_30   // LCD_BL（背光，高=亮）
-// 触摸（GT911，I2C）引脚——本步先驱动显示，触摸留作下一步：
-//   TP_SCL = GPIO_NUM_29, TP_SDA = GPIO_NUM_28, TP_INT = GPIO_NUM_27, TP_RST = 无(NC)
 
 // ============ 面板/ MIPI DSI 参数（与参考工程一致）============
 #define LCD_BIT_PER_PIXEL               16
@@ -29,27 +29,32 @@ static const char *TAG = "st7703_lcd";
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
 #define DPI_CLK_FREQ_MHZ                46
 
+// ============ 触摸 I2C 参数 ============
+#define TP_I2C_PORT  I2C_NUM_0
+#define TP_I2C_HZ    400000
+
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
 
-void st7703_lcd_set_backlight(bool on)
-{
-    gpio_set_level(PIN_LCD_BL, on ? 1 : 0);
-}
-
-esp_err_t st7703_lcd_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_io_handle_t *out_io)
+// ------------------------------------------------------------------
+// 面板上电 + 初始化
+// ------------------------------------------------------------------
+static esp_err_t st7703_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
+                                 esp_lcd_panel_handle_t *out_panel,
+                                 esp_lcd_panel_handle_t *out_ctrl,
+                                 esp_lcd_panel_io_handle_t *out_io)
 {
     ESP_RETURN_ON_FALSE(out_panel, ESP_ERR_INVALID_ARG, TAG, "out_panel 为空");
 
     // 0. 背光脚配置为输出，先关掉（面板初始化完再开，避免花屏）
     gpio_config_t bl_cfg = {
-        .pin_bit_mask = 1ULL << PIN_LCD_BL,
+        .pin_bit_mask = 1ULL << pin_bl,
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&bl_cfg), TAG, "背光脚配置失败");
-    gpio_set_level(PIN_LCD_BL, 0);
+    gpio_set_level(pin_bl, 0);
 
     // 1. 启用 DSI PHY 电源（内部 LDO）
     esp_ldo_channel_config_t ldo_cfg = {
@@ -104,7 +109,7 @@ esp_err_t st7703_lcd_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_io_ha
         .flags = { .use_mipi_interface = 1 },
     };
     const esp_lcd_panel_dev_config_t lcd_dev_config = {
-        .reset_gpio_num = PIN_LCD_RST,
+        .reset_gpio_num = pin_rst,
         .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
         .bits_per_pixel = LCD_BIT_PER_PIXEL,
         .vendor_config = (void *)&vendor_config,
@@ -116,12 +121,108 @@ esp_err_t st7703_lcd_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_io_ha
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "开显示失败");
 
     // 6. 开背光
-    gpio_set_level(PIN_LCD_BL, 1);
+    gpio_set_level(pin_bl, 1);
 
+    // ST7703 无独立 vendor 包装，绘制面板即控制面板
     *out_panel = panel;
+    if (out_ctrl) {
+        *out_ctrl = panel;
+    }
     if (out_io) {
         *out_io = io;
     }
     ESP_LOGI(TAG, "ST7703 MIPI LCD 初始化完成（%dx%d, RGB565）", ST7703_LCD_H_RES, ST7703_LCD_V_RES);
     return ESP_OK;
 }
+
+// ------------------------------------------------------------------
+// GT911 触摸（标准 esp_lcd_touch，走 lvgl_port_add_touch）
+// ------------------------------------------------------------------
+static esp_lcd_touch_handle_t gt911_init(const lcd_touch_pins_t *pins,
+                                         uint32_t h_res, uint32_t v_res)
+{
+    i2c_master_bus_config_t i2c_cfg = {
+        .i2c_port = TP_I2C_PORT,
+        .sda_io_num = pins->sda,
+        .scl_io_num = pins->scl,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags = { .enable_internal_pullup = 1 },
+    };
+    i2c_master_bus_handle_t bus = NULL;
+    if (i2c_new_master_bus(&i2c_cfg, &bus) != ESP_OK) {
+        ESP_LOGW(TAG, "⚠️ 触摸 I2C 总线创建失败");
+        return NULL;
+    }
+
+    esp_lcd_panel_io_handle_t tp_io = NULL;
+    esp_lcd_panel_io_i2c_config_t tp_io_cfg = {
+        .dev_addr = ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS,
+        .control_phase_bytes = 1,
+        .dc_bit_offset = 0,
+        .lcd_cmd_bits = 16,
+        .lcd_param_bits = 0,
+        .flags = { .disable_control_phase = 1 },
+        .scl_speed_hz = TP_I2C_HZ,
+    };
+    if (esp_lcd_new_panel_io_i2c(bus, &tp_io_cfg, &tp_io) != ESP_OK) {
+        ESP_LOGW(TAG, "⚠️ 触摸 I2C panel IO 创建失败");
+        return NULL;
+    }
+
+    esp_lcd_touch_config_t tcfg = {
+        .x_max = h_res,
+        .y_max = v_res,
+        .rst_gpio_num = pins->rst,
+        .int_gpio_num = pins->irq,
+        .levels = { .reset = 0, .interrupt = 0 },
+        .flags = { .swap_xy = 0, .mirror_x = 0, .mirror_y = 0 },
+    };
+    esp_lcd_touch_handle_t touch = NULL;
+    if (esp_lcd_touch_new_i2c_gt911(tp_io, &tcfg, &touch) != ESP_OK) {
+        ESP_LOGW(TAG, "⚠️ GT911 初始化失败（检查 TP_SCL=%d/TP_SDA=%d/TP_INT=%d 及地址）",
+                 pins->scl, pins->sda, pins->irq);
+        return NULL;
+    }
+    ESP_LOGI(TAG, "✅ GT911 触摸初始化成功");
+    return touch;
+}
+
+static void st7703_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
+                                uint32_t h_res, uint32_t v_res)
+{
+    esp_lcd_touch_handle_t touch = gt911_init(pins, h_res, v_res);
+    if (!touch) {
+        return;
+    }
+    const lvgl_port_touch_cfg_t touch_cfg = {
+        .disp = disp,
+        .handle = touch,
+    };
+    if (lvgl_port_add_touch(&touch_cfg) == NULL) {
+        ESP_LOGW(TAG, "⚠️ 触摸注册到 LVGL 失败");
+    } else {
+        ESP_LOGI(TAG, "✅ 触摸已注册到 LVGL");
+    }
+}
+
+// ------------------------------------------------------------------
+// 面板描述
+// ------------------------------------------------------------------
+const lcd_panel_desc_t lcd_panel_st7703 = {
+    .name = "ST7703 4in",
+    .h_res = ST7703_LCD_H_RES,
+    .v_res = ST7703_LCD_V_RES,
+    .color_format = LV_COLOR_FORMAT_RGB565,
+    .buffer_px = ST7703_LCD_H_RES * 50,
+    .double_buffer = false,
+    .buff_dma = true,
+    .buff_spiram = false,
+    .sw_rotate = true,
+    .direct_mode = false,
+    .avoid_tearing = false,
+    .init_rotation = LV_DISPLAY_ROTATION_0,
+    .task_stack = 16384,
+    .lcd_init = st7703_lcd_init,
+    .touch_attach = st7703_touch_attach,
+};
