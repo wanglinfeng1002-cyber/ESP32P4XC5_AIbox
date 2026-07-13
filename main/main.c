@@ -14,35 +14,46 @@ static const char *TAG = "p4_lcd";
 
 // ============================================================
 // 🔌 屏幕 + 触摸全部 6 个 IO 统一在这里配置（依据 AIbox 新原理图）
-//    两种屏（4 寸 ST7703 / 6.2 寸 AXS15260）共用同一组引脚。
+//    各屏共用同一组引脚。
 // ============================================================
-#define PIN_LCD_RST   GPIO_NUM_26   // LCD 复位
+#define PIN_LCD_RST   GPIO_NUM_26   // LCD 与触摸共用复位
 #define PIN_LCD_BL    GPIO_NUM_30   // LCD 背光（高=亮）
 #define PIN_TP_SDA    GPIO_NUM_28   // 触摸 I2C SDA
 #define PIN_TP_SCL    GPIO_NUM_29   // 触摸 I2C SCL
 #define PIN_TP_INT    GPIO_NUM_27   // 触摸中断
-#define PIN_TP_RST    GPIO_NUM_NC   // 触摸复位（新原理图未接）
+#define PIN_TP_RST    PIN_LCD_RST   // 触摸复位与 LCD 共用 GPIO26
 
 void app_main(void)
 {
     const lcd_panel_desc_t *pd = &LCD_PANEL_ACTIVE;
     ESP_LOGI(TAG, "🚀 ESP32-P4 %s MIPI LCD + LVGL 启动", pd->name);
 
-    // 1. 面板上电 + 初始化（RST/BL 引脚在此传入）
-    esp_lcd_panel_handle_t panel = NULL, control_panel = NULL;
-    esp_lcd_panel_io_handle_t io = NULL;
-    if (pd->lcd_init(PIN_LCD_RST, PIN_LCD_BL, &panel, &control_panel, &io) != ESP_OK) {
-        ESP_LOGE(TAG, "❌ 屏幕初始化失败");
-        return;
-    }
-
-    // 2. 启动 LVGL（含触摸，触摸引脚在此传入）
     const lcd_touch_pins_t tp_pins = {
         .sda = PIN_TP_SDA,
         .scl = PIN_TP_SCL,
         .irq = PIN_TP_INT,
         .rst = PIN_TP_RST,
     };
+
+    // 1. 面板上电 + 初始化；GPIO26 会同时复位 LCD 与触摸控制器
+    esp_lcd_panel_handle_t panel = NULL, control_panel = NULL;
+    esp_lcd_panel_io_handle_t io = NULL;
+    if (pd->lcd_init(PIN_LCD_RST, PIN_LCD_BL, &tp_pins,
+                     &panel, &control_panel, &io) != ESP_OK) {
+        ESP_LOGE(TAG, "❌ 屏幕初始化失败");
+        return;
+    }
+
+    // 2. 面板流程未提前创建触摸时，在 LVGL 启动前执行兜底创建
+    if (pd->touch_prepare) {
+        const esp_err_t touch_ret = pd->touch_prepare(&tp_pins, pd->h_res, pd->v_res);
+        if (touch_ret != ESP_OK) {
+            ESP_LOGW(TAG, "⚠️ LCD 初始化后触摸创建失败：%s，继续启动显示",
+                     esp_err_to_name(touch_ret));
+        }
+    }
+
+    // 3. 启动 LVGL，并把已创建的触摸设备挂到输入设备
     if (lvgl_start(pd, panel, control_panel, io, &tp_pins) != ESP_OK) {
         ESP_LOGE(TAG, "❌ LVGL 启动失败");
         return;

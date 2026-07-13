@@ -39,10 +39,12 @@ static esp_ldo_channel_handle_t s_phy_ldo = NULL;
 // 面板上电 + 初始化
 // ------------------------------------------------------------------
 static esp_err_t st7703_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
+                                 const lcd_touch_pins_t *touch_pins,
                                  esp_lcd_panel_handle_t *out_panel,
                                  esp_lcd_panel_handle_t *out_ctrl,
                                  esp_lcd_panel_io_handle_t *out_io)
 {
+    (void)touch_pins;
     ESP_RETURN_ON_FALSE(out_panel, ESP_ERR_INVALID_ARG, TAG, "out_panel 为空");
 
     // 0. 背光脚配置为输出，先关掉（面板初始化完再开，避免花屏）

@@ -1,0 +1,10 @@
+# 🖥️ ESP LCD GX610 组件配置
+# SPDX-FileCopyrightText: 2025
+# SPDX-License-Identifier: Apache-2.0
+
+version: "1.0.0"
+description: "GX610 MIPI-DSI LCD driver component (140x1920, 2 Lane)"
+
+dependencies:
+  idf:
+    version: ">=5.3"

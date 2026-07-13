@@ -3,7 +3,7 @@
 //    描述结构体 lcd_panel_desc_t。每块屏在自己的 .c 里填一份并 export。
 //
 // 新增一块屏只需三步（其余代码零改动）：
-//   1) 写一个 xxx_lcd.c：实现 lcd_init / touch_attach，填一份 lcd_panel_desc_t；
+//   1) 写一个 xxx_lcd.c：实现 lcd_init / touch_attach，按需实现 touch_prepare；
 //   2) 在本文件末尾加一行 extern 声明；
 //   3) 在 lcd_panel_select.h 把 LCD_PANEL_ACTIVE 指向它。
 #pragma once
@@ -46,12 +46,17 @@ typedef struct {
     lv_display_rotation_t init_rotation;  // 初始旋转（横屏用 LV_DISPLAY_ROTATION_90）
     uint32_t task_stack;              // lvgl_port 任务栈（图表 printf 吃栈，≥16K 稳）
 
-    // ---- 面板上电 + 初始化：配好 RST/BL，建好 DSI 面板 ----
+    // ---- 面板上电 + 初始化：配好 RST/BL，必要时协调共享复位后的触摸时序，再建 DSI 面板 ----
     // 返回：*panel 绘制面板(DPI)、*ctrl 控制面板(可与 panel 相同)、*io 命令口
     esp_err_t (*lcd_init)(gpio_num_t rst, gpio_num_t bl,
+                          const lcd_touch_pins_t *touch_pins,
                           esp_lcd_panel_handle_t *panel,
                           esp_lcd_panel_handle_t *ctrl,
                           esp_lcd_panel_io_handle_t *io);
+
+    // ---- 可选触摸预初始化：可由面板在共享复位后立即调用，主流程会在 LVGL 前兜底调用。无需则填 NULL ----
+    esp_err_t (*touch_prepare)(const lcd_touch_pins_t *pins,
+                               uint32_t h_res, uint32_t v_res);
 
     // ---- 触摸：创建并挂到 LVGL（非致命，失败仅无触摸）。无触摸填 NULL ----
     void (*touch_attach)(lv_display_t *disp, const lcd_touch_pins_t *pins,
@@ -63,6 +68,7 @@ extern const lcd_panel_desc_t lcd_panel_st7703_4in;     // 4    寸 720x720  RGB
 extern const lcd_panel_desc_t lcd_panel_axs15260_6_2in; // 6.2  寸 452x1280 RGB888 内置触摸
 extern const lcd_panel_desc_t lcd_panel_st7701_2_76in;  // 2.76 寸 480x480  RGB565 CST826
 extern const lcd_panel_desc_t lcd_panel_st7701_2_1in;   // 2.1  寸 480x480  RGB565 无触摸
+extern const lcd_panel_desc_t lcd_panel_gx610_12in;     // 12 寸 140x1920 RGB565 内置触摸（横屏旋转90°）
 
 #ifdef __cplusplus
 }

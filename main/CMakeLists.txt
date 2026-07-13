@@ -1,6 +1,6 @@
 idf_component_register(
-    SRCS "st7703_4in_lcd.c" "axs15260_6_2in_lcd.c" "st7701_2_76in_lcd.c" "st7701_2_1in_lcd.c" "lvgl_demo.c" "main.c"
+    SRCS "gx610_12in_lcd.c" "st7703_4in_lcd.c" "axs15260_6_2in_lcd.c" "st7701_2_76in_lcd.c" "st7701_2_1in_lcd.c" "lvgl_demo.c" "main.c"
     INCLUDE_DIRS "."
-    PRIV_REQUIRES esp_lcd esp_lcd_st7703 esp_lcd_axs15260 esp_lcd_st7701 esp_hw_support esp_psram esp_driver_gpio
+    PRIV_REQUIRES esp_lcd esp_lcd_st7703 esp_lcd_axs15260 esp_lcd_st7701 esp_lcd_gx610 esp_hw_support esp_psram esp_driver_gpio
                   lvgl esp_lvgl_port esp_lcd_touch esp_lcd_touch_gt911 esp_lcd_touch_cst826 esp_driver_i2c
 )

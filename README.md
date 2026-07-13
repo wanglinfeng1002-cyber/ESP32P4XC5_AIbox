@@ -1,6 +1,6 @@
 # ESP32-P4 MIPI-DSI 屏幕 + LVGL
 
-ESP32-P4 驱动 720×720 ST7703（4 寸）和 452×1280 AXS15260（6.2 寸）两种 MIPI-DSI 屏，用 LVGL 显示 `lv_demo_widgets`，两种屏共用同一 DSI 接口与同一组引脚，编译期二选一。
+ESP32-P4 驱动 ST7703、AXS15260、ST7701 和 GX610 等 MIPI-DSI 屏，用 LVGL 显示 `lv_demo_widgets`。各屏共用同一 DSI 接口与 AIbox 控制引脚，编译期选择一块屏。
 
 ## 架构：面板描述表
 
@@ -13,36 +13,39 @@ ESP32-P4 驱动 720×720 ST7703（4 寸）和 452×1280 AXS15260（6.2 寸）两
 | `main/axs15260_6_2in_lcd.c/.h` | 6.2 寸 AXS15260 面板初始化 + 内置触摸，填 `lcd_panel_axs15260_6_2in` |
 | `main/st7701_2_76in_lcd.c/.h` | 2.76 寸 ST7701 面板初始化 + CST826 触摸，填 `lcd_panel_st7701_2_76in` |
 | `main/st7701_2_1in_lcd.c/.h` | 2.1 寸 ST7701 面板初始化（无触摸），填 `lcd_panel_st7701_2_1in` |
+| `main/gx610_12in_lcd.c/.h` | 12 寸 GX610 面板初始化 + TW31xx 触摸，填 `lcd_panel_gx610_12in` |
 | `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`（零 `#if`） |
 | `main/lcd_panel_select.h` | 用 `#define LCD_PANEL_ACTIVE lcd_panel_xxx` 选当前屏 |
-| `main/main.c` | 统一配置 6 个 IO → `pd->lcd_init` → `lvgl_start` |
+| `main/main.c` | 统一配置 6 个信号 → `pd->lcd_init` → 可选 `touch_prepare` → `lvgl_start` |
 
 ### 换屏 / 加新屏
 
-- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in`，重新编译。
+- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in`，重新编译。
 - **加新屏**：① 写一个 `xxx_lcd.c`（实现 `lcd_init`/`touch_attach`，填一份 `lcd_panel_desc_t`）；② 在 `main/lcd_panel.h` 加一行 `extern`；③ 在 `lcd_panel_select.h` 指向它。**其他文件一律不动。**
 
-依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_lcd_touch_gt911`。LVGL 由 `esp_lvgl_port` 后台任务驱动。
+依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、本地 `components/esp_lcd_gx610`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7` 和各屏触摸组件。LVGL 由 `esp_lvgl_port` 后台任务驱动。
 
-## 引脚（本板 AIbox，两屏共用，统一在 `main.c` 配置）
+## 引脚（本板 AIbox，各屏共用，统一在 `main.c` 配置）
 
 | 信号 | P4 GPIO |
 | :--- | :--- |
-| LCD_RST | IO26 |
+| LCD_RST / TP_RST | IO26（LCD 与触摸共用复位） |
 | LCD_BL（背光，高=亮） | IO30 |
 | TP_SDA | IO28 |
 | TP_SCL | IO29 |
 | TP_INT | IO27 |
-| TP_RST | 无（NC） |
 
 MIPI DSI 数据/时钟为 P4 专用 DSI PHY 引脚（非普通 GPIO）。
 
-| | ST7703（4 寸） | AXS15260（6.2 寸） |
-| :--- | :--- | :--- |
-| 分辨率 | 720×720 | 452×1280（横屏旋转 90° → 1280×452） |
-| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 1000Mbps，DPI 48MHz |
-| 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 |
-| LVGL 缓冲 | 局部缓冲 `h×50`，DMA 缓冲 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 |
+GX610 的 TW31xx 触摸在 GPIO28/29 上使用 100kHz I2C；当前板卡独立扫描实测 0x0C 为触摸、0x34 为 AXP2101。驱动启动时直接执行范例的 `1..126` 全地址扫描，再确认 0x0C/0x14，并按厂家 `tpIntPullEnable=0` 把 GPIO27 配成无内部上下拉、低有效下降沿的 INT。
+GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放共享复位后等待 10ms，立即创建触摸 I2C/INT 并处理首次事件，再继续约 630ms 的 LCD 命令初始化，避免 PON 短脉冲在 GPIO27 注册前丢失；触摸驱动不会再次配置或翻转共享复位脚。驱动初始化时读取一次有效事件头并写 DONE 重新武装事件通道，随后立即启动实时任务。捕获 GPIO27 下降沿后等待 2ms，再读取 `0x0000`、校验 CRC 并写 DONE；同时按厂家 `_tpChkIntActive()` 检查 INTN 实际低电平作为漏中断兜底。INTN 为高时不访问事件寄存器，因为实测空闲轮询会使 TW3118 读窗口失步。LVGL 只读取缓存坐标。
+
+| | ST7703（4 寸） | AXS15260（6.2 寸） | GX610（12 寸） |
+| :--- | :--- | :--- | :--- |
+| 分辨率 | 720×720 | 452×1280（横屏旋转 90° → 1280×452） | 140×1920（横屏旋转 90° → 1920×140） |
+| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz |
+| 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 |
+| LVGL 缓冲 | 局部缓冲 `h×50`，DMA 缓冲 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 |
 
 > AXS15260 软件旋转模式下禁止直接用 DPI framebuffer + `avoid_tearing`（行宽变化会越界花屏）；LVGL 接入同时保留 DPI 数据面板与 vendor 控制面板。
 
