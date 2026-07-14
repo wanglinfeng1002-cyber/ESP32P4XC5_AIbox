@@ -216,7 +216,9 @@ static esp_lcd_touch_handle_t cst826_init(const lcd_touch_pins_t *pins,
     esp_lcd_touch_config_t tcfg = {
         .x_max = h_res,
         .y_max = v_res,
-        .rst_gpio_num = pins->rst,
+        // ⚠️ 触摸复位与 LCD 共用 GPIO26，CST826 驱动会对 rst 打复位脉冲；
+        //    面板初始化后再脉冲会把 LCD 复位成黑屏——必须传 NC。
+        .rst_gpio_num = GPIO_NUM_NC,
         .int_gpio_num = GPIO_NUM_NC,
         .levels = { .reset = 0, .interrupt = 0 },
         .flags = { .swap_xy = 0, .mirror_x = 0, .mirror_y = 0 },

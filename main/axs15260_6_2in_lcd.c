@@ -156,7 +156,10 @@ static void axs15260_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pi
     axs15260_touch_config_t cfg = {
         .i2c_sda = pins->sda,
         .i2c_scl = pins->scl,
-        .rst_gpio = pins->rst,
+        // ⚠️ 触摸复位与 LCD 共用 GPIO26，且本驱动在 touch_new 里会打复位脉冲。
+        //    面板初始化完成后再脉冲会把 LCD 一起复位成黑屏——必须传 NC，
+        //    共享复位已由 lcd_init 完成（触摸随 LCD 一同复位过了）。
+        .rst_gpio = GPIO_NUM_NC,
         .int_gpio = pins->irq,
         .i2c_port = TP_I2C_PORT,
         .i2c_freq_hz = AXS15260_TOUCH_I2C_FREQ_HZ,
