@@ -39,9 +39,9 @@ static const char *TAG = "gx610_touch";
 #define TW31XX_I2C_PROBE_TIMEOUT_MS 1000
 #define TW31XX_READY_TIMEOUT_MS     6000
 #define TW31XX_READY_POLL_MS        100
-#define TW31XX_WORKER_WAIT_MS        2
-#define TW31XX_EVENT_SETTLE_MS       2
+#define TW31XX_WORKER_WAIT_MS        1
 #define TW31XX_INT_DIAG_TIMEOUT_MS 3000
+#define TW31XX_DIAG_MAX_EVENTS       10
 #define TW31XX_WORKER_STACK_SIZE  4096
 #define TW31XX_WORKER_PRIORITY       5
 #define TW31XX_WORKER_STOP_MS     1000
@@ -74,6 +74,7 @@ struct gx610_touch_dev {
     volatile uint32_t irq_count;
     uint32_t handled_irq_count;
     uint32_t crc_failure_count;
+    uint32_t diag_event_count;
     TickType_t last_crc_warning_tick;
     struct {
         uint8_t swap_xy: 1;
@@ -119,6 +120,41 @@ static uint16_t tw31xx_crc16(const uint8_t *data, size_t len)
         }
     }
     return (uint16_t)((crc << 8) | (crc >> 8));
+}
+
+static void tw31xx_log_diag_packet(uint32_t index, const char *name,
+                                   const uint8_t *data, size_t len)
+{
+    char hex[GX610_TOUCH_BUF_SIZE * 3] = {0};
+    size_t offset = 0;
+
+    for (size_t i = 0; i < len && offset < sizeof(hex); ++i) {
+        const int written = snprintf(&hex[offset], sizeof(hex) - offset,
+                                     "%s%02X", i == 0 ? "" : " ", data[i]);
+        if (written <= 0 || (size_t)written >= sizeof(hex) - offset) {
+            break;
+        }
+        offset += (size_t)written;
+    }
+
+    ESP_LOGI(TAG, "📊 诊断帧%lu %s（%u字节）：%s",
+             (unsigned long)index, name, (unsigned int)len, hex);
+}
+
+static void tw31xx_log_diag_crc(uint32_t index, const char *name,
+                                const uint8_t *data, size_t len)
+{
+    if (len < TW31XX_CRC_SIZE) {
+        return;
+    }
+
+    const uint16_t received = get_le16(&data[len - TW31XX_CRC_SIZE]);
+    const uint16_t calculated = tw31xx_crc16(data, len - TW31XX_CRC_SIZE);
+    const char *match = received == calculated ? "厂家序匹配" :
+                        received == swap_u16(calculated) ? "反向序匹配" : "不匹配";
+    ESP_LOGI(TAG,
+             "🧪 诊断帧%lu %s CRC：收到=0x%04X，计算=0x%04X，结果=%s",
+             (unsigned long)index, name, received, calculated, match);
 }
 
 static void IRAM_ATTR touch_isr(void *arg)
@@ -348,29 +384,6 @@ static esp_err_t tw31xx_done(gx610_touch_handle_t handle)
     return ret;
 }
 
-/*
- * 板卡没有独立复位脚，上电事件可能早于 GPIO27 注册。初始化时读取一次
- * 当前事件头并按厂家流程写 DONE，重新武装后续硬件中断。
- */
-static esp_err_t tw31xx_arm_event_channel(gx610_touch_handle_t handle)
-{
-    uint8_t header[TW31XX_EVENT_HEADER_SIZE] = {0};
-    ESP_RETURN_ON_ERROR(
-        tw31xx_read_crc(handle, TW31XX_REG_EVENT, header, sizeof(header),
-                        TW31XX_I2C_RETRY_COUNT, true),
-        TAG, "❌ 读取 TW31xx 初始事件头失败");
-
-    const uint16_t event = get_le16(&header[0]);
-    const uint16_t address = get_le16(&header[2]);
-    const uint16_t length = get_le16(&header[4]);
-    ESP_RETURN_ON_ERROR(tw31xx_done(handle), TAG,
-                        "❌ 重新武装 TW31xx 事件通道失败");
-    ESP_LOGI(TAG,
-             "✅ TW31xx 事件通道已武装（事件=%u，地址=0x%04X，长度=%u，已写 DONE）",
-             event, address, length);
-    return ESP_OK;
-}
-
 esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
                           gx610_touch_handle_t *handle)
 {
@@ -555,13 +568,20 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
                           "❌ 启用触摸内部中断失败");
         ESP_LOGI(TAG, "✅ 触摸地址确认后配置 INT=GPIO%d（无内部上下拉，低有效下降沿）",
                  dev->int_gpio);
-        ESP_LOGI(TAG, "✅ TW31xx 短脉冲中断捕获已启用");
+        ESP_LOGI(TAG, "✅ TW31xx 下降沿中断捕获已启用");
+        const int initial_int_level = gpio_get_level(dev->int_gpio);
         ESP_LOGI(TAG, "🔍 TW31xx INT 初始电平：GPIO%d=%d", dev->int_gpio,
-                 gpio_get_level(dev->int_gpio));
+                  initial_int_level);
+        if (initial_int_level == 0) {
+            dev->int_low_latched = true;
+            dev->int_level_fallback_pending = true;
+            ESP_LOGW(TAG, "⚠️ GPIO%d 启动时已为低电平，事件任务启动后立即读取 0x0000",
+                     dev->int_gpio);
+        } else {
+            ESP_LOGI(TAG, "✅ GPIO%d 为高电平，仅监测 INT，不访问事件寄存器 0x0000",
+                     dev->int_gpio);
+        }
     }
-
-    ESP_GOTO_ON_ERROR(tw31xx_arm_event_channel(dev), fail, TAG,
-                      "❌ 初始化 TW31xx 事件通道失败");
 
     dev->flags.inited = 1;
     const BaseType_t task_ret = xTaskCreate(
@@ -681,8 +701,8 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
         return ESP_OK;
     }
     if (!handle->first_irq_logged && irq_signaled) {
-        ESP_LOGI(TAG, "📌 已捕获首个 TW31xx INT 短脉冲，计数=%lu",
-                 (unsigned long)pending_irq_count);
+        ESP_LOGI(TAG, "📌 已捕获首个 TW31xx INT 下降沿，计数=%lu",
+                  (unsigned long)pending_irq_count);
         handle->first_irq_logged = true;
     }
     if (!handle->first_level_fallback_logged && level_signaled) {
@@ -691,15 +711,14 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
         handle->first_level_fallback_logged = true;
     }
 
-    /* 厂家实时线程为 2 ms 调度周期；等待控制器完成事件头更新。 */
-    vTaskDelay(pdMS_TO_TICKS(TW31XX_EVENT_SETTLE_MS));
-
     if (xSemaphoreTake(handle->lock, pdMS_TO_TICKS(100)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
 
     uint8_t header[TW31XX_EVENT_HEADER_SIZE] = {0};
     uint8_t payload[GX610_TOUCH_BUF_SIZE] = {0};
+    bool diag_log = false;
+    uint32_t diag_index = 0;
     esp_err_t ret = tw31xx_read_crc(
         handle, TW31XX_REG_EVENT, header, sizeof(header),
         TW31XX_I2C_RETRY_COUNT, true);
@@ -711,6 +730,16 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
     const uint16_t event = get_le16(&header[0]);
     const uint16_t address = get_le16(&header[2]);
     const uint16_t length = get_le16(&header[4]);
+    if (handle->diag_event_count < TW31XX_DIAG_MAX_EVENTS) {
+        diag_index = ++handle->diag_event_count;
+        diag_log = true;
+        tw31xx_log_diag_packet(diag_index, "事件头", header, sizeof(header));
+        tw31xx_log_diag_crc(diag_index, "事件头", header, sizeof(header));
+        ESP_LOGI(TAG,
+                 "🧪 诊断帧%lu 事件：Event=%u，Address=0x%04X，Length=%u，GPIO%d=%d",
+                 (unsigned long)diag_index, event, address, length,
+                 handle->int_gpio, gpio_get_level(handle->int_gpio));
+    }
 
     if (event == TW31XX_EVENT_PON) {
         ESP_LOGI(TAG, "✅ 已接收 TW31xx PON 事件（地址=0x%04X，长度=%u）",
@@ -727,6 +756,10 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
         }
 
         if (ret == ESP_OK) {
+            if (diag_log) {
+                tw31xx_log_diag_packet(diag_index, "触摸载荷", payload, length);
+                tw31xx_log_diag_crc(diag_index, "触摸载荷", payload, length);
+            }
             *touch_event_updated = true;
             const uint32_t screen_info = get_le32(&payload[0]);
             uint8_t point_num = (screen_info >> 25) & 0x1F;
@@ -743,13 +776,21 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
                 const uint32_t raw = get_le32(&payload[TW31XX_TOUCH_INFO_SIZE +
                                                        i * TW31XX_POINT_SIZE]);
                 const bool pressed = (raw >> 31) != 0;
+                const uint16_t raw_x = (raw >> 13) & 0x1FFF;
+                const uint16_t raw_y = raw & 0x1FFF;
+                const uint8_t id = (raw >> 26) & 0x1F;
+                if (diag_log) {
+                    ESP_LOGI(TAG,
+                             "🖱️ 诊断帧%lu 点%u：Raw=0x%08lX，X=%u，Y=%u，ID=%u，Stat=%u",
+                             (unsigned long)diag_index, i,
+                             (unsigned long)raw, raw_x, raw_y, id, pressed ? 1 : 0);
+                }
                 if (!pressed) {
                     continue;
                 }
 
-                uint16_t x = (raw >> 13) & 0x1FFF;
-                uint16_t y = raw & 0x1FFF;
-                const uint8_t id = (raw >> 26) & 0x1F;
+                uint16_t x = raw_x;
+                uint16_t y = raw_y;
                 if (!handle->first_point_logged) {
                     ESP_LOGI(TAG, "📌 首个原始触摸点：X=%u，Y=%u，ID=%u", x, y, id);
                     handle->first_point_logged = true;
@@ -790,6 +831,14 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
 finish:
     if (should_done) {
         const esp_err_t done_ret = tw31xx_done(handle);
+        if (diag_log && done_ret == ESP_OK) {
+            ESP_LOGI(TAG, "✅ 诊断帧%lu DONE：已写 0x10FF=0x01",
+                     (unsigned long)diag_index);
+            if (diag_index == TW31XX_DIAG_MAX_EVENTS) {
+                ESP_LOGI(TAG, "✅ 已完成前 %d 帧诊断输出，后续事件继续处理但不再打印原始包",
+                         TW31XX_DIAG_MAX_EVENTS);
+            }
+        }
         if (ret == ESP_OK) {
             ret = done_ret;
         }
@@ -804,8 +853,8 @@ finish:
 }
 
 /*
- * 厂家 _tpProbeHandler 独立线程按约 2 ms 周期处理控制器事件，再通过共享
- * 样本向上层提供坐标。这里使用任务通知响应 INTN 下降沿，并按厂家
+ * 使用任务通知立即响应 INTN 下降沿，并以 1 ms 周期检查 INTN 低电平，
+ * 再通过共享样本向上层提供坐标。这里按厂家
  * _tpChkIntActive() 检查实际低电平作为漏中断兜底。INTN 为高时绝不访问
  * 事件寄存器，防止空闲轮询破坏事件读窗口。
  */
@@ -814,7 +863,8 @@ static void tw31xx_event_task(void *arg)
     gx610_touch_handle_t handle = (gx610_touch_handle_t)arg;
     const TickType_t start_tick = xTaskGetTickCount();
     bool no_irq_logged = false;
-    ESP_LOGI(TAG, "✅ TW31xx 实时事件任务已启动（GPIO%d 下降沿唤醒）",
+    ESP_LOGI(TAG,
+             "✅ TW31xx 实时事件任务已启动（GPIO%d 下降沿立即唤醒，1 ms 低电平监测）",
              handle->int_gpio);
 
     while (!handle->worker_stop) {
