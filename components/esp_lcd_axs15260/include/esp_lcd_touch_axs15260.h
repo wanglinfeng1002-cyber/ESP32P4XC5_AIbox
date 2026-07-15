@@ -1,3 +1,4 @@
+// -*- coding: utf-8 -*-
 /**
  * @file esp_lcd_touch_axs15260.h
  * @brief 👆 AXS15260 触摸屏驱动头文件
@@ -147,6 +148,8 @@ esp_err_t axs15260_touch_reset(axs15260_touch_handle_t handle);
  * @param[out] data 触摸数据
  * @return
  *      - ESP_OK: ✅ 成功
+ *      - ESP_ERR_NOT_FOUND: 当前中断没有新触摸事件
+ *      - ESP_ERR_INVALID_RESPONSE: 收到非法触摸帧，已丢弃
  *      - ESP_ERR_INVALID_ARG: ❌ 参数无效
  *      - ESP_ERR_TIMEOUT: ⏱️ 超时
  */

@@ -134,19 +134,66 @@ static esp_err_t axs15260_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 }
 
 // ------------------------------------------------------------------
-// 内置触摸（自定义 API，手工挂 LVGL indev）
+// 内置触摸：INT 事件模式（移植自范例 esp32p4_6.2in_axs15260d 修复版）
+// ⚠️ AXS15260 空闲时读 I2C 会让芯片内部寄存器指针漫游，返回确定性乱帧
+//    （"状态字段异常"刷屏的根源）。因此 LVGL indev 用 EVENT 模式只读缓存，
+//    仅在触摸 INT 事件后由专门任务读 I2C 并推送给 LVGL。
 // ------------------------------------------------------------------
-// LVGL 读回调：从 AXS15260 读一个触摸点喂给 LVGL（在 lvgl_port 任务里被调用）
+#define TOUCH_TASK_STACK_SIZE 4096
+#define TOUCH_TASK_PRIORITY   5
+
+static lv_indev_t *s_indev = NULL;
+static TaskHandle_t s_touch_task = NULL;
+static int16_t s_last_x = 0;
+static int16_t s_last_y = 0;
+static lv_indev_state_t s_touch_state = LV_INDEV_STATE_RELEASED;
+
+// LVGL 读回调：只返回缓存状态，绝不直接访问 I2C
 static void axs_indev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
-    axs15260_touch_data_t td = {0};
-    if (s_axs_touch && axs15260_touch_read(s_axs_touch, &td) == ESP_OK && td.point_num > 0) {
-        data->point.x = td.points[0].x;
-        data->point.y = td.points[0].y;
-        data->state = LV_INDEV_STATE_PRESSED;
-    } else {
-        data->state = LV_INDEV_STATE_RELEASED;
+    data->point.x = s_last_x;
+    data->point.y = s_last_y;
+    data->state = s_touch_state;
+}
+
+// 驱动 INT 回调（ISR 上下文）：唤醒触摸任务
+static void IRAM_ATTR axs_touch_isr_cb(axs15260_touch_handle_t handle, void *user_data)
+{
+    (void)handle;
+    (void)user_data;
+    if (s_touch_task) {
+        BaseType_t task_woken = pdFALSE;
+        vTaskNotifyGiveFromISR(s_touch_task, &task_woken);
+        portYIELD_FROM_ISR(task_woken);
+    }
+}
+
+// 触摸任务：INT 事件到来才读 I2C，更新缓存并推送 LVGL
+static void axs_touch_task(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "✅ 触摸中断任务已启动");
+    while (true) {
+        ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
+        do {
+            axs15260_touch_data_t td = {0};
+            esp_err_t ret = axs15260_touch_read(s_axs_touch, &td);
+            if (ret != ESP_OK || td.point_num == 0) {
+                continue;
+            }
+            const axs15260_touch_point_t *point = &td.points[0];
+            s_last_x = point->x;
+            s_last_y = point->y;
+            s_touch_state = point->event == AXS15260_TOUCH_EVT_UP
+                                ? LV_INDEV_STATE_RELEASED
+                                : LV_INDEV_STATE_PRESSED;
+            // EVENT 模式下由我们主动触发 LVGL 读取缓存
+            if (s_indev && lvgl_port_lock(0)) {
+                lv_indev_read(s_indev);
+                lvgl_port_unlock();
+            }
+        } while (ulTaskNotifyTake(pdFALSE, 0) > 0);
     }
 }
 
@@ -172,15 +219,30 @@ static void axs15260_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pi
                  pins->sda, pins->scl, pins->irq);
         return;
     }
+
+    if (xTaskCreate(axs_touch_task, "axs_touch", TOUCH_TASK_STACK_SIZE, NULL,
+                    TOUCH_TASK_PRIORITY, &s_touch_task) != pdPASS) {
+        ESP_LOGW(TAG, "⚠️ 创建触摸中断任务失败");
+        axs15260_touch_del(s_axs_touch);
+        s_axs_touch = NULL;
+        return;
+    }
+
     // LVGL indev 创建也需在 lvgl_port 锁内（与渲染任务共享 LVGL 状态）
     if (lvgl_port_lock(0)) {
-        lv_indev_t *indev = lv_indev_create();
-        lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
-        lv_indev_set_read_cb(indev, axs_indev_read_cb);
-        lv_indev_set_display(indev, disp);
+        s_indev = lv_indev_create();
+        lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_read_cb(s_indev, axs_indev_read_cb);
+        lv_indev_set_mode(s_indev, LV_INDEV_MODE_EVENT);
+        lv_indev_set_display(s_indev, disp);
         lvgl_port_unlock();
     }
-    ESP_LOGI(TAG, "✅ AXS15260 触摸已挂到 LVGL");
+
+    if (axs15260_touch_register_cb(s_axs_touch, axs_touch_isr_cb, NULL) != ESP_OK) {
+        ESP_LOGW(TAG, "⚠️ 注册触摸 INT 回调失败");
+        return;
+    }
+    ESP_LOGI(TAG, "✅ AXS15260 触摸已按 INT 事件模式挂到 LVGL");
 }
 
 // ------------------------------------------------------------------
