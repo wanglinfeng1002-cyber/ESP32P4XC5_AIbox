@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
-// 通用 LVGL 接入层：所有屏相关差异从 lcd_panel_desc_t 读取，本文件零 #if。
+// 通用 LVGL 接入层：所有屏相关差异从 lcd_panel_desc_t 读取，本文件无面板相关 #if。
 // 触摸实现由各屏自带（desc->touch_attach），本文件不关心具体触摸型号。
+// 唯一的编译期开关是 LVGL_DEMO_BENCHMARK（与面板无关，见 lvgl_demo.h）。
 #include "lvgl_demo.h"
 
 #include "esp_check.h"
@@ -20,8 +21,11 @@ esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
     ESP_RETURN_ON_FALSE(pd, ESP_ERR_INVALID_ARG, TAG, "panel_desc 为空");
     ESP_LOGI(TAG, "🔧 初始化 LVGL（%s %lux%lu）", pd->name,
              (unsigned long)pd->h_res, (unsigned long)pd->v_res);
-    lv_init();
 
+    // ⚠️ 不要在这里调 lv_init()：esp_lvgl_port 会在自己的 taskLVGL 里调用它，
+    //    并用任务通知阻塞 lvgl_port_init() 直到初始化完成（超时 5s）。这里抢先调
+    //    只会让 port 里那次变成空操作并打印 "lv_init: already initialized" 警告，
+    //    还把 LVGL 的初始化上下文挪到了 app_main 任务。
     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
     // lv_demo_widgets 图表画坐标轴标签走 newlib 浮点 printf（吃栈极凶），
     // 默认 7168 栈会在图表渲染时溢出（Stack protection fault），由描述表指定。
@@ -74,11 +78,29 @@ esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
         pd->touch_attach(disp, tp_pins, pd->h_res, pd->v_res);
     }
 
-    // 加载 widgets demo（LVGL API 调用需加锁）
+    // 打印本次跑分对应的缓冲配置：跑分数据必须能对应到具体配置才有意义
+    ESP_LOGI(TAG,
+             "📊 基准配置 | 缓冲 %lu px ×%d | %s | dma=%d spiram=%d | direct=%d 避撕裂=%d | 旋转 %d° sw_rotate=%d PPA=%s",
+             (unsigned long)pd->buffer_px, pd->double_buffer ? 2 : 1,
+             pd->color_format == LV_COLOR_FORMAT_RGB888 ? "RGB888" : "RGB565",
+             pd->buff_dma, pd->buff_spiram, pd->direct_mode, pd->avoid_tearing,
+             pd->init_rotation * 90, pd->sw_rotate,
+#if CONFIG_LVGL_PORT_ENABLE_PPA
+             pd->sw_rotate && pd->init_rotation != LV_DISPLAY_ROTATION_0 ? "硬件旋转" : "已启用但本屏不旋转"
+#else
+             "未启用(CPU 软旋转)"
+#endif
+            );
+
+    // 加载 demo（LVGL API 调用需加锁）
     if (lvgl_port_lock(0)) {
+#if LVGL_DEMO_BENCHMARK
+        lv_demo_benchmark();
+#else
         lv_demo_widgets();
+#endif
         lvgl_port_unlock();
-        ESP_LOGI(TAG, "✅ lv_demo_widgets 已加载");
+        ESP_LOGI(TAG, "✅ %s 已加载", LVGL_DEMO_BENCHMARK ? "lv_demo_benchmark" : "lv_demo_widgets");
     } else {
         ESP_LOGE(TAG, "❌ lvgl_port_lock 失败");
         return ESP_FAIL;

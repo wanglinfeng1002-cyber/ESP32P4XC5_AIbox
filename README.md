@@ -72,11 +72,38 @@ cmd /c "call `"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat`" && idf.py set
 - **`CONFIG_FREERTOS_HZ=1000`**、`CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096` —— 与已验证范例对齐。
 - **PSRAM**：`SPIRAM_MODE_HEX` + `SPEED_200M` + `XIP_FROM_PSRAM`；**Cache**：256KB / 128B line；`COMPILER_OPTIMIZATION_PERF`。
 - **LVGL**：原生色深 16 位，各屏在显示设备层显式指定 RGB565/RGB888；`LV_USE_DEMO_WIDGETS`。
+- **PPA / 基准测试**：`LVGL_PORT_ENABLE_PPA`、`LV_USE_DEMO_BENCHMARK`、`LV_USE_SYSMON` + `LV_USE_PERF_MONITOR`，见下文两节。
 
-### 代码侧两个必备约束
+> ⚠️ **改 `sdkconfig.defaults` 不会影响已存在的 `sdkconfig`**——IDF 只在首次生成时读取默认值。改完必须确认目标项在 `sdkconfig` 里的实际取值（`grep CONFIG_XXX sdkconfig`），否则就是空改：构建照样通过，配置一项没生效。本工程 `sdkconfig` 已入库，两个文件都要同步改。
+
+### 代码侧三个必备约束
 
 - **LVGL 任务栈 ≥ 16KB**（`lvgl_start` 里 `port_cfg.task_stack = pd->task_stack`）：`lv_demo_widgets` 的图表画坐标轴标签走 newlib 浮点 printf 吃栈，默认 7168 会栈溢出。
 - **所有 LVGL API 必须在 `lvgl_port_lock()` 内调用**（`set_rotation` / indev 创建 / `lv_demo_widgets`）：否则与 esp_lvgl_port 渲染任务竞态，命中 `lv_inv_area` 的 `rendering_in_progress` 断言 → 死锁（白屏 / 看门狗）。
+- **不要自己调 `lv_init()`**：`esp_lvgl_port` 会在它自己的 `taskLVGL` 里调用，并用任务通知阻塞 `lvgl_port_init()` 直到初始化完成（超时 5s）。抢先调只会让 port 那次变成空操作并打印 `lv_init: already initialized` 警告，还把初始化上下文挪到了 app_main 任务。`lvgl_port_init()` 返回后 LVGL 即已就绪，可直接用。
+
+## 🚀 PPA 硬件旋转
+
+`CONFIG_LVGL_PORT_ENABLE_PPA=y`：`esp_lvgl_port` 在 **`sw_rotate` 且旋转角 > 0** 时，改用 P4 的 PPA 外设做旋转，替代 CPU 逐像素软旋转；色彩格式按 RGB565 / RGB888 自动选择，两种我们都在用。
+
+- **受益的屏**：AXS15260（6.2 寸）、GX610（12 寸）——只有这两块是 90° 旋转。
+- **不受益**：JD9365 / FL7703 / ST7701 不旋转；ST7703 虽然 `sw_rotate = true` 但旋转角为 0，只会白占一块 PPA 缓冲。
+- **内存**：开启后 `esp_lvgl_port` 不再分配 CPU 旋转用的 `draw_buffs[2]`，改由 PPA 自己的缓冲承担，占用基本持平。
+- 官方文档建议配合 `LV_DRAW_SW_DRAW_UNIT_CNT=1`，本工程仍保持 `2`，孰优需实测。
+
+## 📊 缓冲基准测试
+
+改 `main/lvgl_demo.h` 的 `LVGL_DEMO_BENCHMARK` 为 `1` 重新编译，即用 `lv_demo_benchmark` 替代 `lv_demo_widgets` 跑固定场景分数。
+
+启动时串口会打印一行**基准配置**，把跑分对应到具体缓冲参数：
+
+```text
+I lvgl: 📊 基准配置 | 缓冲 245760 px ×2 | RGB565 | dma=0 spiram=1 | direct=0 避撕裂=0 | 旋转 90° sw_rotate=1 PPA=硬件旋转
+```
+
+调参对比：改 `lcd_panel_desc_t` 的 `buffer_px` / `double_buffer` / `buff_spiram` / `direct_mode` / `sw_rotate`，或开关 `CONFIG_LVGL_PORT_ENABLE_PPA`，重新编译烧录对比。**每次只改一个变量，且固定同一块屏、同一份 demo**，否则数据不可比。
+
+> `CONFIG_LV_USE_PERF_MONITOR=y` 会在屏幕右下角常驻 FPS/CPU 悬浮层——**跑日常 widgets demo 时也会显示**，不需要就把它和 `LV_USE_SYSMON` 关掉。`CONFIG_LV_USE_DEMO_BENCHMARK=y` 会让固件固定增大约 70KB（当前分区仍余 72%），不跑基准可关闭。
 
 > 日志默认走 USB-JTAG（删 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` 可回到 UART 控制台）。
 > ESP-Hosted WiFi 相关代码在 `main`/`p4-hosted-wifi-scan` 分支，本分支已移除。

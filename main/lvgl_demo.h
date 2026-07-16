@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// 通用 LVGL 启动：按面板描述表接入 esp_lvgl_port 显示 + 触摸，加载 lv_demo_widgets。
+// 通用 LVGL 启动：按面板描述表接入 esp_lvgl_port 显示 + 触摸，加载 LVGL demo。
 // 与具体屏型号无关，所有差异从 lcd_panel_desc_t 读取。
 #pragma once
 
@@ -10,6 +10,18 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+// ====== 📊 缓冲基准测试开关（改为 1 后重新编译）======
+// 1 = 跑 lv_demo_benchmark（固定场景跑分，用于横向对比缓冲配置 / PPA 开关）
+// 0 = 跑 lv_demo_widgets（日常默认界面）
+//
+// 调参对比方法：改 lcd_panel_desc_t 里的 buffer_px / double_buffer / buff_spiram /
+// direct_mode / sw_rotate，或开关 CONFIG_LVGL_PORT_ENABLE_PPA，重新编译烧录，
+// 对比串口打印的「基准配置」行 + 屏幕右下角 FPS/CPU 悬浮层（LV_USE_PERF_MONITOR）。
+// 注意：跑分对比必须固定同一块屏、同一份 demo，只改一个变量。
+#ifndef LVGL_DEMO_BENCHMARK
+#define LVGL_DEMO_BENCHMARK  0
 #endif
 
 // 用面板描述 + 已建好的面板句柄启动 LVGL（含触摸，触摸失败不影响显示），
