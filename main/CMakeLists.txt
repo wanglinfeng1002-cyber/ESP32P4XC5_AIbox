@@ -203,6 +203,17 @@ elseif(CONFIG_BOARD_TYPE_SILA_P4C5)
     set(BUILTIN_TEXT_FONT font_puhui_basic_30_4)
     set(BUILTIN_ICON_FONT font_awesome_30_4)
     set(DEFAULT_EMOJI_COLLECTION twemoji_64)
+elseif(CONFIG_BOARD_TYPE_SILA_P4C5_2_8IN)
+    set(BOARD_TYPE "sila-p4c5-2.8in")
+    set(BUILTIN_TEXT_FONT font_puhui_basic_20_4)
+    set(BUILTIN_ICON_FONT font_awesome_20_4)
+    set(DEFAULT_EMOJI_COLLECTION twemoji_64)
+    # 新圆屏板与 4 寸板共用同一套 AXP2101、SDMMC 硬件连接和实现。
+    list(APPEND SOURCES
+        "boards/sila-p4c5/pmu_axp2101.cc"
+        "boards/sila-p4c5/sd_scanner.c"
+    )
+    list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/sila-p4c5)
 elseif(CONFIG_BOARD_TYPE_M5STACK_ATOM_S3_ECHO_BASE)
     set(BOARD_TYPE "atoms3-echo-base")
     set(BUILTIN_TEXT_FONT font_puhui_basic_16_4)
@@ -962,7 +973,6 @@ if(CONFIG_BOARD_TYPE_ESP_VOCAT)
         espressif__touch_button_sensor
     )
 endif()
-
 idf_component_register(SRCS ${SOURCES}
                     EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
                     INCLUDE_DIRS ${INCLUDE_DIRS}

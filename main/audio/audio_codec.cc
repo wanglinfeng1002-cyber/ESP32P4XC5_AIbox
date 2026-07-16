@@ -29,7 +29,7 @@ bool AudioCodec::InputData(std::vector<int16_t>& data) {
 }
 
 void AudioCodec::Start() {
-#if CONFIG_BOARD_TYPE_SILA_P4C5
+#if CONFIG_BOARD_TYPE_SILA_P4C5 || CONFIG_BOARD_TYPE_SILA_P4C5_2_8IN
     output_volume_ = kDefaultOutputVolume;
 #else
     Settings settings("audio", false);
