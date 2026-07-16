@@ -16,9 +16,9 @@
 
 // ====== 在这里选择当前使用的屏幕 ======
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365_10_1in
-#define LCD_PANEL_ACTIVE   lcd_panel_fl7703_4in
+// #define LCD_PANEL_ACTIVE   lcd_panel_fl7703_4in
 // #define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_1in
-// #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_76in
+#define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_76in
 // #define LCD_PANEL_ACTIVE   lcd_panel_axs15260_6_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in
