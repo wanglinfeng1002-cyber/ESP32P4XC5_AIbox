@@ -7,6 +7,7 @@
 #include "wifi_board.h"
 #include "display/lcd_display.h"
 #include "config.h"
+#include "emotion_video_player.h"
 #include "pmu_axp2101.h"
 #include "sd_scanner.h"
 #include "settings.h"
@@ -15,11 +16,192 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_touch_cst826.h"
 #include "esp_lvgl_port.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "driver/i2c_master.h"
 
+#include <cstring>
+
 #define TAG "SilaP4C52_8In"
+
+class SdMjpegDisplay final : public MipiLcdDisplay {
+private:
+    emotion_video_handle_t emotion_player_ = nullptr;
+    lv_obj_t *video_canvas_ = nullptr;
+
+    void CreateVideoCanvas() {
+        if (video_canvas_ != nullptr) {
+            return;
+        }
+        if (!Lock(200)) {
+            ESP_LOGE(TAG, "创建表情画布失败：原因=无法获取 LVGL 锁");
+            return;
+        }
+
+        video_canvas_ = lv_canvas_create(lv_screen_active());
+        if (video_canvas_ == nullptr) {
+            ESP_LOGE(TAG, "创建表情画布失败：原因=LVGL 返回空对象");
+            Unlock();
+            return;
+        }
+
+        constexpr size_t kBufferSize = DISPLAY_WIDTH * DISPLAY_HEIGHT * 2;
+        void *canvas_buffer = heap_caps_aligned_calloc(
+            64, 1, kBufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (canvas_buffer == nullptr) {
+            ESP_LOGE(TAG, "创建表情画布失败：原因=PSRAM 不足，需要=%u 字节",
+                     static_cast<unsigned>(kBufferSize));
+            lv_obj_delete(video_canvas_);
+            video_canvas_ = nullptr;
+            Unlock();
+            return;
+        }
+
+        lv_canvas_set_buffer(video_canvas_, canvas_buffer,
+                             DISPLAY_WIDTH, DISPLAY_HEIGHT, LV_COLOR_FORMAT_RGB565);
+        lv_obj_set_size(video_canvas_, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+        lv_obj_center(video_canvas_);
+        lv_obj_clear_flag(video_canvas_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(video_canvas_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_border_width(video_canvas_, 0, 0);
+        lv_obj_set_style_pad_all(video_canvas_, 0, 0);
+
+        // 保持视频在背景之上、状态栏和对话层之下。
+        lv_obj_move_to_index(video_canvas_, 1);
+        lv_obj_set_user_data(video_canvas_, canvas_buffer);
+        lv_obj_add_event_cb(video_canvas_, [](lv_event_t *event) {
+            lv_obj_t *canvas = lv_event_get_target_obj(event);
+            void *buffer = lv_obj_get_user_data(canvas);
+            if (buffer != nullptr) {
+                heap_caps_free(buffer);
+            }
+        }, LV_EVENT_DELETE, nullptr);
+
+        Unlock();
+        ESP_LOGI(TAG, "480x480 RGB565 表情视频画布创建完成");
+    }
+
+    bool InitializeEmotionPlayer() {
+        if (emotion_player_ != nullptr) {
+            return true;
+        }
+        if (video_canvas_ == nullptr || !sd_scanner_is_mounted()) {
+            ESP_LOGW(TAG, "表情播放器暂未初始化：画布=%s SD卡=%s",
+                     video_canvas_ != nullptr ? "就绪" : "未就绪",
+                     sd_scanner_is_mounted() ? "已挂载" : "未挂载");
+            return false;
+        }
+
+        const emotion_video_config_t config = {
+            .output_format = ESP_VIDEO_CODEC_PIXEL_FMT_RGB565_LE,
+            .frame_rate = 24,
+            .canvas_width = DISPLAY_WIDTH,
+            .canvas_height = DISPLAY_HEIGHT,
+        };
+        esp_err_t ret = emotion_video_player_init(&config, &emotion_player_);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "初始化 SD 表情播放器失败：原因=%s", esp_err_to_name(ret));
+            emotion_player_ = nullptr;
+            return false;
+        }
+
+        ret = emotion_video_player_register_frame_callback(
+            emotion_player_, EmotionFrameCallback, this);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "注册表情帧回调失败：原因=%s", esp_err_to_name(ret));
+            emotion_video_player_deinit(emotion_player_);
+            emotion_player_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    static void EmotionFrameCallback(emotion_video_handle_t handle,
+                                     uint8_t *frame_data,
+                                     uint32_t frame_size,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     void *user_data) {
+        (void)handle;
+        auto *display = static_cast<SdMjpegDisplay *>(user_data);
+        if (display == nullptr || display->video_canvas_ == nullptr || frame_data == nullptr) {
+            return;
+        }
+
+        constexpr uint32_t kExpectedSize = DISPLAY_WIDTH * DISPLAY_HEIGHT * 2;
+        if (width != DISPLAY_WIDTH || height != DISPLAY_HEIGHT || frame_size < kExpectedSize) {
+            ESP_LOGW(TAG, "表情帧尺寸不匹配：实际=%ux%u/%u，期望=%dx%d/%u",
+                     static_cast<unsigned>(width), static_cast<unsigned>(height),
+                     static_cast<unsigned>(frame_size), DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                     static_cast<unsigned>(kExpectedSize));
+            return;
+        }
+
+        if (!display->Lock(5)) {
+            return;
+        }
+        const lv_image_dsc_t *image = lv_canvas_get_image(display->video_canvas_);
+        if (image != nullptr && image->data != nullptr) {
+            std::memcpy(const_cast<uint8_t *>(image->data), frame_data, kExpectedSize);
+            lv_obj_remove_flag(display->video_canvas_, LV_OBJ_FLAG_HIDDEN);
+            if (display->emoji_box_ != nullptr) {
+                lv_obj_add_flag(display->emoji_box_, LV_OBJ_FLAG_HIDDEN);
+            }
+            lv_obj_invalidate(display->video_canvas_);
+        }
+        display->Unlock();
+    }
+
+public:
+    SdMjpegDisplay(esp_lcd_panel_io_handle_t panel_io,
+                   esp_lcd_panel_handle_t panel,
+                   int width,
+                   int height,
+                   int offset_x,
+                   int offset_y,
+                   bool mirror_x,
+                   bool mirror_y,
+                   bool swap_xy)
+        : MipiLcdDisplay(panel_io, panel, width, height, offset_x, offset_y,
+                         mirror_x, mirror_y, swap_xy) {}
+
+    ~SdMjpegDisplay() override {
+        if (emotion_player_ != nullptr) {
+            emotion_video_player_deinit(emotion_player_);
+            emotion_player_ = nullptr;
+        }
+    }
+
+    void SetupUI() override {
+        MipiLcdDisplay::SetupUI();
+        CreateVideoCanvas();
+        InitializeEmotionPlayer();
+    }
+
+    void SetEmotion(const char *emotion) override {
+        if (emotion == nullptr) {
+            return;
+        }
+        if (!InitializeEmotionPlayer()) {
+            MipiLcdDisplay::SetEmotion(emotion);
+            return;
+        }
+
+        const char *mapped_emotion = emotion;
+        if (std::strcmp(emotion, "neutral") == 0 &&
+            Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+            mapped_emotion = "standby";
+        }
+
+        const esp_err_t ret = emotion_video_player_play_emotion(emotion_player_, mapped_emotion);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "播放 SD 表情失败：表情=%s 原因=%s，回退内置表情",
+                     mapped_emotion, esp_err_to_name(ret));
+            MipiLcdDisplay::SetEmotion(emotion);
+        }
+    }
+};
 
 class SilaP4C52_8InBoard : public WifiBoard {
 private:
@@ -67,8 +249,8 @@ private:
     }
 
     void InitializePmu() {
-        ESP_LOGI(TAG, "初始化 AXP2101 PMU：IRQ=GPIO%d", PMU_IRQ_PIN);
-        const esp_err_t ret = pmu_axp2101_init(touch_i2c_bus_);
+        ESP_LOGI(TAG, "使用 2.8 寸板专用驱动初始化 AXP2101");
+        const esp_err_t ret = axp2101_init(touch_i2c_bus_);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "AXP2101 初始化失败：原因=%s，继续启动系统", esp_err_to_name(ret));
         }
@@ -80,10 +262,10 @@ private:
         esp_lcd_panel_handle_t panel = nullptr;
         ESP_ERROR_CHECK(sila_st7701_2_8in_create(&panel_io, &panel));
 
-        display_ = new MipiLcdDisplay(panel_io, panel,
-                                      DISPLAY_WIDTH, DISPLAY_HEIGHT,
-                                      DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
-                                      DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        display_ = new SdMjpegDisplay(panel_io, panel,
+                                     DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                     DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
+                                     DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
         ESP_LOGI(TAG, "ST7701 已接入 LVGL：分辨率=%dx%d", DISPLAY_WIDTH, DISPLAY_HEIGHT);
     }
 

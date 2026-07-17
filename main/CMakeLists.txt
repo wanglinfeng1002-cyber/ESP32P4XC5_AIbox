@@ -208,9 +208,9 @@ elseif(CONFIG_BOARD_TYPE_SILA_P4C5_2_8IN)
     set(BUILTIN_TEXT_FONT font_puhui_basic_20_4)
     set(BUILTIN_ICON_FONT font_awesome_20_4)
     set(DEFAULT_EMOJI_COLLECTION twemoji_64)
-    # 新圆屏板与 4 寸板共用同一套 AXP2101、SDMMC 硬件连接和实现。
+    # 新圆屏板使用板型目录内的 AXP2101 .cpp 实现，并复用 4 寸板的 SDMMC 实现。
     list(APPEND SOURCES
-        "boards/sila-p4c5/pmu_axp2101.cc"
+        "boards/sila-p4c5-2.8in/pmu_axp2101.cpp"
         "boards/sila-p4c5/sd_scanner.c"
     )
     list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/sila-p4c5)

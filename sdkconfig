@@ -3100,6 +3100,28 @@ CONFIG_ESP_VIDEO_ENABLE_SWAP_BYTE_RISCV=y
 # end of Espressif Video Configuration
 
 #
+# Video Codec Configuration
+#
+
+#
+# Video Decoder Configuration
+#
+CONFIG_VIDEO_DECODER_SW_H264_SUPPORT=y
+CONFIG_VIDEO_DECODER_SW_MJPEG_SUPPORT=y
+CONFIG_VIDEO_DECODER_HW_MJPEG_SUPPORT=y
+# end of Video Decoder Configuration
+
+#
+# Video Encoder Configuration
+#
+CONFIG_VIDEO_ENCODER_HW_H264_SUPPORT=y
+CONFIG_VIDEO_ENCODER_SW_H264_SUPPORT=y
+CONFIG_VIDEO_ENCODER_HW_MJPEG_SUPPORT=y
+CONFIG_VIDEO_ENCODER_SW_MJPEG_SUPPORT=y
+# end of Video Encoder Configuration
+# end of Video Codec Configuration
+
+#
 # Wi-Fi Remote
 #
 CONFIG_ESP_WIFI_REMOTE_ENABLED=y

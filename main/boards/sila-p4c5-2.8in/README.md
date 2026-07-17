@@ -1,6 +1,6 @@
 # Sila P4C5 2.8 寸圆屏板级说明
 
-本板型从 `sila-p4c5` 派生，保留 ESP32-P4 + ESP32-C5 Hosted Wi-Fi、ES8389、AXP2101 和 SDMMC，只替换显示与触摸部分。板型名为 `sila-p4c5-2.8in`，不会覆盖原 4 寸板配置。
+本板型从 `sila-p4c5` 派生，保留 ESP32-P4 + ESP32-C5 Hosted Wi-Fi、ES8389、AXP2101 和 SDMMC，并替换显示与触摸部分。板型名为 `sila-p4c5-2.8in`，不会覆盖原 4 寸板配置。
 
 ## 显示与触摸
 
@@ -17,9 +17,17 @@
 
 - 音频、电源和 SD 卡连接与 `sila-p4c5` 相同。
 - BOOT 按键：GPIO35，低电平有效；启动阶段单击会写入强制配网标记并重启，重启后直接进入配网，避免 AP/STA 并发初始化；正常运行时单击切换对话状态。
-- AXP2101 初始化以后使能 `ALDO2=1.8V`、`ALDO3=1.5V`、`ALDO4=3.3V`。
+- AXP2101：使用当前板型目录内的 `pmu_axp2101.cpp`，复用触摸 I2C1 总线进行初始化；当前实现开启 DCDC1、关闭 DCDC3/ALDO2/ALDO4，并配置充电、ADC、燃料计和周期状态监控。
 - ESP32-P4 内部 LDO 通道 3 为 MIPI DSI PHY 提供 `2.5V`。
 - SDMMC：CLK=43、CMD=44、D0=39、D1=40、D2=41、D3=42。
+
+## SD 卡表情视频
+
+- 目录：`/sdcard/mjpeg`；文件为 AVI 容器内的 MJPG 视频，当前素材参数为 `480x480`、`24fps`、`yuvj420p`。
+- 基础映射：`standby`、`neutral`、`happy`、`sad`、`angry`、`loving` 分别播放同名 `.mjpeg` 文件。
+- 待机状态收到 `neutral` 时改播 `standby.mjpeg`；连接和倾听状态继续播放 `neutral.mjpeg`。
+- 服务器扩展情绪会归并到六个基础视频，例如 `laughing -> happy`、`crying -> sad`、`embarrassed -> angry`、`surprised -> loving`。
+- 六个文件在播放器初始化时加载到 PSRAM，播放期间不反复读取 SD 卡；解码输出为 RGB565，并复制到 480x480 LVGL 画布。
 
 ## 构建
 
