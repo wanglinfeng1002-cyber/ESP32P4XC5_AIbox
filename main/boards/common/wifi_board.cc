@@ -82,6 +82,13 @@ void WifiBoard::StartNetwork() {
         }
     });
 
+    Settings wifi_settings("wifi");
+    if (wifi_settings.GetBool("force_config", false)) {
+        ESP_LOGI(TAG, "检测到强制配网标记，启动后直接进入配网模式");
+        StartWifiConfigMode();
+        return;
+    }
+
     // Try to connect or enter config mode
     TryWifiConnect();
 }
@@ -131,6 +138,10 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
         case NetworkEvent::WifiConfigModeExit:
             ESP_LOGI(TAG, "WiFi config mode exited");
             in_config_mode_ = false;
+            {
+                Settings wifi_settings("wifi", true);
+                wifi_settings.SetBool("force_config", false);
+            }
             // Try to connect with the new credentials
             TryWifiConnect();
             break;

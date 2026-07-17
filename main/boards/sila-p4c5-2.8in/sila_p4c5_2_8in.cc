@@ -2,11 +2,14 @@
 // Sila ESP32-P4 + ESP32-C5 2.8 寸圆屏板：ST7701 + CST826 + ES8389 + AXP2101。
 
 #include "slia_audio_es8389/es8389_audio_codec.h"
+#include "application.h"
+#include "button.h"
 #include "wifi_board.h"
 #include "display/lcd_display.h"
 #include "config.h"
 #include "pmu_axp2101.h"
 #include "sd_scanner.h"
+#include "settings.h"
 #include "st7701_2_8in_display.h"
 
 #include "esp_lcd_panel_io.h"
@@ -24,6 +27,7 @@ private:
     i2c_master_bus_handle_t touch_i2c_bus_ = nullptr;
     LcdDisplay *display_ = nullptr;
     esp_lcd_touch_handle_t touch_ = nullptr;
+    Button boot_button_;
 
     i2c_master_bus_handle_t CreateI2cBus(i2c_port_t port, gpio_num_t sda, gpio_num_t scl) {
         i2c_master_bus_config_t config = {
@@ -131,8 +135,27 @@ private:
         }
     }
 
+    void InitializeButtons() {
+        boot_button_.OnClick([this]() {
+            auto &app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                ESP_LOGI(TAG, "BOOT 按键单击：写入强制配网标记并重启");
+                {
+                    Settings wifi_settings("wifi", true);
+                    wifi_settings.SetBool("force_config", true);
+                }
+                app.Reboot();
+                return;
+            }
+
+            ESP_LOGI(TAG, "BOOT 按键单击：切换对话状态");
+            app.ToggleChatState();
+        });
+        ESP_LOGI(TAG, "BOOT 按键已启用：GPIO%d，低电平有效", BOOT_BUTTON_GPIO);
+    }
+
 public:
-    SilaP4C52_8InBoard() {
+    SilaP4C52_8InBoard() : boot_button_(BOOT_BUTTON_GPIO) {
         codec_i2c_bus_ = CreateI2cBus(I2C_NUM_0, AUDIO_CODEC_I2C_SDA_PIN, AUDIO_CODEC_I2C_SCL_PIN);
         touch_i2c_bus_ = CreateI2cBus(I2C_NUM_1, TOUCH_I2C_SDA_PIN, TOUCH_I2C_SCL_PIN);
         ScanCodecI2cBus();
@@ -140,6 +163,7 @@ public:
         InitializeDisplay();
         InitializeTouch();
         InitializeSdCard();
+        InitializeButtons();
         GetBacklight()->RestoreBrightness();
         ESP_LOGI(TAG, "Sila P4C5 2.8 寸圆屏板级初始化完成");
     }
