@@ -24,10 +24,10 @@
 ## SD 卡表情视频
 
 - 目录：`/sdcard/mjpeg`；文件为 AVI 容器内的 MJPG 视频，当前素材参数为 `480x480`、`24fps`、`yuvj420p`。
-- 基础映射：`standby`、`neutral`、`happy`、`sad`、`angry`、`loving` 分别播放同名 `.mjpeg` 文件。
-- 待机状态收到 `neutral` 时改播 `standby.mjpeg`；连接和倾听状态继续播放 `neutral.mjpeg`。
-- 服务器扩展情绪会归并到六个基础视频，例如 `laughing -> happy`、`crying -> sad`、`embarrassed -> angry`、`surprised -> loving`。
-- 六个文件在播放器初始化时加载到 PSRAM，播放期间不反复读取 SD 卡；解码输出为 RGB565，并复制到 480x480 LVGL 画布。
+- 基础文件：`standby.mjpeg`、`dialogue.mjpeg`、`happy.mjpeg`、`angry.mjpeg`、`surprised.mjpeg`。
+- 待机状态收到 `neutral` 时播放 `standby.mjpeg`；连接、倾听和普通对话状态播放 `dialogue.mjpeg`。
+- 服务器扩展情绪会归并到五个基础视频，例如 `laughing -> happy`、`sad -> angry`、`shocked -> surprised`；未知标签回退到 `dialogue`。
+- 五个文件在播放器初始化时加载到 PSRAM，播放期间不反复读取 SD 卡；解码输出为 RGB565，并复制到 480x480 LVGL 画布。
 
 ## 构建
 

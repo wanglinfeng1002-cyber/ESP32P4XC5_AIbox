@@ -25,7 +25,7 @@
 #include "sd_scanner.h"
 
 #define TAG "圆屏表情播放器"
-#define EMOTION_COUNT 6
+#define EMOTION_COUNT 5
 #define MJPEG_PATH_MAX 96
 #define MAX_JPEG_FRAME_SIZE (1024 * 1024)
 
@@ -48,26 +48,26 @@ typedef struct {
 
 static const emotion_definition_t s_emotions[EMOTION_COUNT] = {
     {"standby", "standby.mjpeg"},
-    {"neutral", "neutral.mjpeg"},
+    {"dialogue", "dialogue.mjpeg"},
     {"happy", "happy.mjpeg"},
-    {"sad", "sad.mjpeg"},
     {"angry", "angry.mjpeg"},
-    {"loving", "loving.mjpeg"},
+    {"surprised", "surprised.mjpeg"},
 };
 
 static const emotion_alias_t s_aliases[] = {
     {"idle", "standby"}, {"waiting", "standby"}, {"ready", "standby"},
     {"alert", "standby"}, {"wake_up", "standby"},
-    {"listening", "neutral"}, {"thinking", "neutral"}, {"confused", "neutral"},
-    {"gear", "neutral"}, {"config", "neutral"}, {"settings", "neutral"},
+    {"neutral", "dialogue"}, {"listening", "dialogue"},
+    {"thinking", "dialogue"}, {"confused", "dialogue"},
+    {"gear", "dialogue"}, {"config", "dialogue"}, {"settings", "dialogue"},
+    {"silly", "dialogue"}, {"sleepy", "dialogue"},
     {"laughing", "happy"}, {"funny", "happy"}, {"excited", "happy"},
     {"confident", "happy"}, {"delicious", "happy"}, {"dancing", "happy"},
-    {"playing_music", "happy"},
-    {"crying", "sad"}, {"silly", "sad"}, {"sleepy", "sad"},
-    {"embarrassed", "angry"},
-    {"surprised", "loving"}, {"shocked", "loving"}, {"winking", "loving"},
-    {"cool", "loving"}, {"relaxed", "loving"}, {"kissy", "loving"},
-    {"music", "loving"}, {"alarm", "loving"},
+    {"playing_music", "happy"}, {"loving", "happy"}, {"winking", "happy"},
+    {"cool", "happy"}, {"relaxed", "happy"}, {"kissy", "happy"},
+    {"music", "happy"},
+    {"sad", "angry"}, {"crying", "angry"}, {"embarrassed", "angry"},
+    {"shocked", "surprised"}, {"alarm", "surprised"},
 };
 
 struct emotion_video_player_t {
@@ -97,7 +97,7 @@ struct emotion_video_player_t {
 static const char *resolve_emotion_name(const char *name)
 {
     if (name == NULL || name[0] == '\0') {
-        return "neutral";
+        return "dialogue";
     }
 
     for (size_t i = 0; i < EMOTION_COUNT; ++i) {
@@ -112,7 +112,7 @@ static const char *resolve_emotion_name(const char *name)
         }
     }
 
-    return "neutral";
+    return "dialogue";
 }
 
 static int find_emotion_index(const char *name)
