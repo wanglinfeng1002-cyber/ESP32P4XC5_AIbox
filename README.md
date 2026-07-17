@@ -1,9 +1,9 @@
-# ESP32-P4 ST7703 + OV2710 视频直显 Demo
+# ESP32-P4 ST7701 2.76 寸圆屏 + OV2710 视频直显 Demo
 
-本分支用于验证 Sila P4+C5 AIbox 的 720×720 ST7703 MIPI-DSI 屏幕与 OV2710 MIPI-CSI 摄像头视频流。当前主路径已经从 LVGL image 刷新改为摄像头直显：
+本分支用于验证 Sila P4+C5 AIbox 的 480×480 ST7701 MIPI-DSI 2.76 寸圆屏与 OV2710 MIPI-CSI 摄像头视频流。当前主路径已经从 LVGL image 刷新改为摄像头直显：
 
 ```text
-OV2710 MIPI CSI -> esp_video -> PPA 中心裁切 720x720 -> ST7703 DSI framebuffer
+OV2710 MIPI CSI -> esp_video -> PPA 中心裁切 480x480 -> ST7701 DSI framebuffer
 ```
 
 这样可以避开“相机帧 -> LVGL image -> LVGL 渲染 -> DSI”的多级拷贝路径，刷新性能更接近 ESP-IDF 官方 `camera/mipi_isp_dsi` 与 `ppa/ppa_dsi` 示例。
@@ -12,20 +12,20 @@ OV2710 MIPI CSI -> esp_video -> PPA 中心裁切 720x720 -> ST7703 DSI framebuff
 
 | 文件 | 作用 |
 | :--- | :--- |
-| `main/main.c` | 入口；初始化 AXP2101、ST7703、OV2710，并执行 PPA 到 DSI framebuffer 的视频直显 |
+| `main/main.c` | 入口；初始化 AXP2101、ST7701、OV2710，并执行 PPA 到 DSI framebuffer 的视频直显 |
 | `main/app_video.c/.h` | 基于 `esp_video` / V4L2 的 OV2710 打开、格式设置、缓冲申请、取帧和帧率日志 |
-| `main/st7703_lcd.c/.h` | MIPI DSI 总线、ST7703 面板、背光和双 framebuffer 初始化 |
-| `main/boards/sila-p4c5/pmu_axp2101.cc/.h` | AXP2101 初始化；开启 ALDO2/ALDO3/ALDO4 摄像头相关电源 |
+| `main/st7701_lcd.c/.h` | MIPI DSI 总线、ST7701 面板、背光和双 framebuffer 初始化 |
+| `main/boards/sila-p4c5/pmu_axp2101.cpp/.h` | AXP2101 单路诊断；只开启 ALDO2=1.8V，关闭 ALDO3/4 |
 | `main/lvgl_demo.c/.h` | 保留的 LVGL + GT911 接入代码，便于后续叠加触摸 UI；当前视频热路径不经过 LVGL |
 | `components/XPowersLib` | AXP2101 驱动依赖 |
 
 ## 当前视频路径
 
-当前 OV2710 使用 `1280x720 RAW10 25fps` 传感器模式，`esp_video` 输出 RGB565。由于屏幕是 720×720，主程序使用 PPA SRM 做中心裁切：
+当前 OV2710 使用 `1280x720 RAW10 25fps` 传感器模式，`esp_video` 输出 RGB565。由于屏幕是 480×480，主程序使用 PPA SRM 做中心裁切：
 
 - 输入：OV2710 RGB565 帧。
-- 裁切：从 1280×720 中心裁出 720×720。
-- 输出：优先写入 ST7703 DPI panel 自带双 framebuffer。
+- 裁切：从 1280×720 中心裁出 480×480。
+- 输出：优先写入 ST7701 DPI panel 自带双 framebuffer。
 - 显示：调用 `esp_lcd_panel_draw_bitmap()` 切换/刷新 DSI framebuffer。
 
 启动后重点观察日志：
@@ -53,13 +53,7 @@ PPA 中心裁切直显就绪：... panel_fb=是
 
 MIPI DSI 与 MIPI CSI 数据/时钟使用 ESP32-P4 专用 PHY 引脚，不是普通 GPIO。
 
-AXP2101 上电配置：
-
-| 电源 | 电压 |
-| :--- | :--- |
-| ALDO2 | 1.8V |
-| ALDO3 | 1.5V |
-| ALDO4 | 3.3V |
+当前为临时电源诊断模式：AXP2101 只开启 `ALDO2=1.8V`，明确关闭 ALDO3、ALDO4；主程序随后停止，不初始化屏幕和 OV2710，以便单独测量 C1V8 支路电流。驱动不会调用 XPowersLib 的 `init()`，也不配置充电、DCDC、ADC、燃料计或中断。
 
 ## 关键配置
 

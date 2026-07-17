@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// ESP32-P4 + ST7703 720x720 MIPI-DSI 屏幕 + OV2710 MIPI CSI 视频直显。
+// ESP32-P4 + ST7701 480x480 MIPI-DSI 圆屏 + OV2710 MIPI CSI 视频直显。
 
 #include "app_video.h"
 #include "config.h"
@@ -18,7 +18,7 @@
 #include "freertos/task.h"
 #include "pmu_axp2101.h"
 #include "sdkconfig.h"
-#include "st7703_lcd.h"
+#include "st7701_lcd.h"
 
 #include <inttypes.h>
 #include <stdbool.h>
@@ -30,9 +30,9 @@ static const char *TAG = "Ov2710Preview";
 #define CAM_FB_COUNT CONFIG_EXAMPLE_CAM_BUF_COUNT
 
 // 官方 camera->DSI 示例的关键思路是让视频热路径绕过 LVGL，直接更新 DSI framebuffer。
-// 这里优先把 PPA 输出写入 ST7703 DPI panel 自带的双 framebuffer，draw_bitmap 只做 cache 同步和 FB 切换。
+// 这里优先把 PPA 输出写入 ST7701 DPI panel 自带的双 framebuffer，draw_bitmap 只做 cache 同步和 FB 切换。
 #define CAM_DRAW_BUF_COUNT 2
-#define CAM_LCD_DRAW_BYTES (ST7703_LCD_H_RES * ST7703_LCD_V_RES * 2)
+#define CAM_LCD_DRAW_BYTES (ST7701_LCD_H_RES * ST7701_LCD_V_RES * 2)
 
 static esp_lcd_panel_handle_t s_lcd_panel = NULL;
 static ppa_client_handle_t s_ppa_client = NULL;
@@ -42,8 +42,8 @@ static bool s_draw_buf_is_panel_fb = false;
 static uint8_t s_draw_idx = 1;          // panel 初始化默认从 fb0 输出，首帧写 fb1 避免边写边扫。
 static uint32_t s_crop_x = 0;
 static uint32_t s_crop_y = 0;
-static uint32_t s_crop_w = ST7703_LCD_H_RES;
-static uint32_t s_crop_h = ST7703_LCD_V_RES;
+static uint32_t s_crop_w = ST7701_LCD_H_RES;
+static uint32_t s_crop_h = ST7701_LCD_V_RES;
 static float s_ppa_scale_x = 1.0f;
 static float s_ppa_scale_y = 1.0f;
 static int s_scaler_state = 0;          // 0=未初始化 1=就绪 2=失败放弃
@@ -112,17 +112,17 @@ static esp_err_t prepare_draw_buffers(void)
 }
 
 // 首帧时按相机实际分辨率初始化 PPA 裁切通路。OV2710 官方驱动只有 1280x720/1920x1080，
-// 对 720x720 屏直接中心裁切为正方形，比整帧缩放再交给 LVGL 更接近官方 DSI 直显路径。
+// 对 480x480 屏直接中心裁切为正方形，比整帧缩放再交给 LVGL 更接近官方 DSI 直显路径。
 static esp_err_t camera_scaler_init(uint32_t src_w, uint32_t src_h)
 {
-    if (src_w < ST7703_LCD_H_RES || src_h < ST7703_LCD_V_RES) {
+    if (src_w < ST7701_LCD_H_RES || src_h < ST7701_LCD_V_RES) {
         ESP_LOGE(TAG, "摄像头分辨率过小：%lux%lu，无法直裁到 %dx%d",
-                 (unsigned long)src_w, (unsigned long)src_h, ST7703_LCD_H_RES, ST7703_LCD_V_RES);
+                 (unsigned long)src_w, (unsigned long)src_h, ST7701_LCD_H_RES, ST7701_LCD_V_RES);
         return ESP_FAIL;
     }
 
-    s_crop_w = ST7703_LCD_H_RES;
-    s_crop_h = ST7703_LCD_V_RES;
+    s_crop_w = ST7701_LCD_H_RES;
+    s_crop_h = ST7701_LCD_V_RES;
     s_crop_x = (src_w - s_crop_w) / 2;
     s_crop_y = (src_h - s_crop_h) / 2;
     s_ppa_scale_x = 1.0f;
@@ -144,7 +144,7 @@ static esp_err_t camera_scaler_init(uint32_t src_w, uint32_t src_h)
              (unsigned long)src_w, (unsigned long)src_h,
              (unsigned long)s_crop_x, (unsigned long)s_crop_y,
              (unsigned long)s_crop_w, (unsigned long)s_crop_h,
-             ST7703_LCD_H_RES, ST7703_LCD_V_RES,
+             ST7701_LCD_H_RES, ST7701_LCD_V_RES,
              s_draw_buf_is_panel_fb ? "是" : "否");
     return ESP_OK;
 }
@@ -176,7 +176,7 @@ static void camera_frame_cb(uint8_t *camera_buf,
         }
     }
 
-    // PPA 只裁切中心 720x720 到输出 framebuffer。1280x720 模式下 scale=1，成本接近硬件拷贝。
+    // PPA 只裁切中心 480x480 到输出 framebuffer。1280x720 模式下 scale=1，成本接近硬件拷贝。
     const uint8_t out = s_draw_idx;
     ppa_srm_oper_config_t srm = {
         .in = {
@@ -192,8 +192,8 @@ static void camera_frame_cb(uint8_t *camera_buf,
         .out = {
             .buffer = s_draw_buf[out],
             .buffer_size = s_draw_buf_size,
-            .pic_w = ST7703_LCD_H_RES,
-            .pic_h = ST7703_LCD_V_RES,
+            .pic_w = ST7701_LCD_H_RES,
+            .pic_h = ST7701_LCD_V_RES,
             .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
         },
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
@@ -206,7 +206,7 @@ static void camera_frame_cb(uint8_t *camera_buf,
     }
 
     esp_err_t ret = esp_lcd_panel_draw_bitmap(s_lcd_panel, 0, 0,
-                                              ST7703_LCD_H_RES, ST7703_LCD_V_RES,
+                                              ST7701_LCD_H_RES, ST7701_LCD_V_RES,
                                               s_draw_buf[out]);
     if (ret != ESP_OK) {
         return;
@@ -253,25 +253,28 @@ static esp_err_t start_ov2710_preview(void)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "ESP32-P4 ST7703 + OV2710 视频直显启动");
+    ESP_LOGI(TAG, "ESP32-P4 AXP2101 ALDO2 单路诊断启动");
 
     i2c_master_bus_handle_t touch_pmu_i2c_bus = create_touch_pmu_i2c_bus();
     if (touch_pmu_i2c_bus == NULL) {
         return;
     }
 
-    esp_err_t ret = pmu_axp2101_init(touch_pmu_i2c_bus);
+    esp_err_t ret = axp2101_init(touch_pmu_i2c_bus);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "AXP2101 初始化失败：原因=%s，摄像头可能无法正常工作", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "AXP2101 单路诊断启动失败：原因=%s", esp_err_to_name(ret));
     } else {
-        ESP_LOGI(TAG, "AXP2101 已开启摄像头相关电源：ALDO2=%dmV ALDO3=%dmV ALDO4=%dmV",
-                 PMU_ALDO2_MV, PMU_ALDO3_MV, PMU_ALDO4_MV);
+        ESP_LOGI(TAG, "AXP2101 单路诊断已就绪：ALDO2=%dmV，ALDO3/ALDO4关闭",
+                 PMU_ALDO2_MV);
     }
+
+    ESP_LOGW(TAG, "诊断模式已停止后续初始化：屏幕与OV2710均未启动，请直接测量整机电流");
+    return;
 
     esp_lcd_panel_handle_t panel = NULL;
     esp_lcd_panel_io_handle_t io = NULL;
-    if (st7703_lcd_init(&panel, &io) != ESP_OK) {
-        ESP_LOGE(TAG, "ST7703 屏幕初始化失败");
+    if (st7701_lcd_init(&panel, &io) != ESP_OK) {
+        ESP_LOGE(TAG, "ST7701 2.76寸圆屏初始化失败");
         return;
     }
     (void)io;

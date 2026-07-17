@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// LVGL 接入 ST7703 MIPI 屏 + GT911 触摸，并作为 OV2710 预览画布。
+// LVGL 接入 ST7701 MIPI 屏 + GT911 触摸，并作为 OV2710 预览画布。
 #pragma once
 
 #include "driver/i2c_master.h"
