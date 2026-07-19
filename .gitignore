@@ -5,6 +5,7 @@ dependencies.lock
 releases/
 .cache
 *.bin
+!main/c5_firmware/*.bin
 /*.exe
 .clangd
 .agents/

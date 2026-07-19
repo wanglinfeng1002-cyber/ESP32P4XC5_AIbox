@@ -1,12 +1,46 @@
 menu "ESP32P4 Hosted WiFi 扫描 Host"
 
+    config P4_HOSTED_C5_FIRST_FLASH_ENABLE
+        bool "启用 P4 通过 SDIO 首次烧录 C5"
+        default y
+        help
+            P4 启动时检查本机 NVS 烧录标记。标记不存在时，将内嵌的
+            ESP-Hosted 2.12.9 四段固件写入 C5，并在 MD5 校验通过后记录标记。
+
+    config P4_HOSTED_C5_FORCE_FLASH
+        bool "每次启动都强制重新烧录 C5"
+        default n
+        depends on P4_HOSTED_C5_FIRST_FLASH_ENABLE
+        help
+            用于更换 C5、恢复损坏固件或调试首次烧录。量产运行时应关闭。
+
+    config P4_HOSTED_C5_RESET_GPIO
+        int "连接到 C5 EN 的 P4 GPIO"
+        default 54
+        range 0 54
+        depends on P4_HOSTED_C5_FIRST_FLASH_ENABLE
+
+    config P4_HOSTED_C5_FLASH_FREQ_KHZ
+        int "首次烧录 SDIO 最高时钟，单位 kHz"
+        default 10000
+        range 400 40000
+        depends on P4_HOSTED_C5_FIRST_FLASH_ENABLE
+        help
+            首次联调默认使用 10 MHz，稳定后可提高到 20 MHz 或 40 MHz。
+
+    config P4_HOSTED_C5_FLASH_CONNECT_TRIALS
+        int "进入 C5 SDIO 下载模式后的连接次数"
+        default 20
+        range 1 100
+        depends on P4_HOSTED_C5_FIRST_FLASH_ENABLE
+
     config P4_HOSTED_C5_BOOT_RELEASE_GPIO
         int "连接到 C5 BOOT/GPIO28 的 P4 GPIO，未接填 -1"
         default 53
         range -1 54
         help
-            ESP-Hosted 正常运行时，C5 必须从 flash 启动并运行 SDIO Slave 固件。
-            如果 P4 接了 C5 BOOT/GPIO28，本程序会在初始化 SDIO 前先把它输出高电平。
+            首次烧录时该脚在 C5 复位采样阶段被拉低；正常运行时输出高电平，
+            让 C5 从 flash 启动 ESP-Hosted SDIO Slave 固件。
 
     config P4_HOSTED_WIFI_INIT_RETRY_MS
         int "ESP-Hosted SDIO 初始化失败后的重试间隔，单位 ms"

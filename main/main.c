@@ -9,11 +9,13 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_hosted.h"
 #include "esp_wifi_remote.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "driver/gpio.h"
 #include "nvs_flash.h"
+
+#include "c5_sdio_flasher.h"
 
 static const char *TAG = "P4_HOST_WIFI";
 
@@ -160,37 +162,6 @@ static esp_err_t init_nvs(void)
     return err;
 }
 
-static void release_c5_boot_pin(void)
-{
-#if CONFIG_P4_HOSTED_C5_BOOT_RELEASE_GPIO >= 0
-    gpio_num_t boot_gpio = (gpio_num_t)CONFIG_P4_HOSTED_C5_BOOT_RELEASE_GPIO;
-    gpio_config_t io_conf = {
-        .pin_bit_mask = 1ULL << boot_gpio,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-
-    esp_err_t err = gpio_config(&io_conf);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "配置 C5 BOOT 释放脚 IO%d 失败：%s", boot_gpio, esp_err_to_name(err));
-        return;
-    }
-
-    err = gpio_set_level(boot_gpio, 1);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "释放 C5 BOOT/GPIO28 失败：%s", esp_err_to_name(err));
-        return;
-    }
-
-    ESP_LOGI(TAG, "已释放 C5 BOOT/GPIO28：P4 IO%d 输出高电平，后续通过 SDIO 连接 ESP-Hosted Slave", boot_gpio);
-    vTaskDelay(pdMS_TO_TICKS(20));
-#else
-    ESP_LOGW(TAG, "未配置 C5 BOOT 释放脚；请确认 C5 GPIO28 已由硬件保持为正常启动电平");
-#endif
-}
-
 // 单次尝试：失败就打印日志并返回错误，不再无限复位重连（交由 app_main 停下）。
 static esp_err_t init_wifi_remote_once(const wifi_init_config_t *cfg)
 {
@@ -245,9 +216,26 @@ void app_main(void)
     ESP_LOGI(TAG, "SDIO Host 引脚：D0=14 D1=15 D2=16 D3=17 CLK=18 CMD=19，C5 复位脚=54，C5 BOOT 释放脚=%d",
              CONFIG_P4_HOSTED_C5_BOOT_RELEASE_GPIO);
 
-    release_c5_boot_pin();
-
     ESP_ERROR_CHECK(init_nvs());
+
+    bool c5_was_flashed = false;
+    esp_err_t err = c5_sdio_flash_if_needed(&c5_was_flashed);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "C5 首次 SDIO 烧录流程失败：%s", esp_err_to_name(err));
+        ESP_LOGW(TAG, "未启动 ESP-Hosted；修复硬件后重新上电，P4 会再次尝试烧录");
+        return;
+    }
+    if (c5_was_flashed) {
+        ESP_LOGI(TAG, "C5 首次固件烧录成功，开始切换到 ESP-Hosted SDIO Host");
+    }
+
+    // esp_hosted 的自动构造入口已在根 CMakeLists 中移除，避免它抢先占用 SDMMC Host。
+    err = esp_hosted_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "显式初始化 ESP-Hosted 传输层失败：%s", esp_err_to_name(err));
+        return;
+    }
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
