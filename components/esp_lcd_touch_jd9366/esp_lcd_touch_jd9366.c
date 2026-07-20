@@ -22,6 +22,8 @@
 #define JD9366T_TOUCH_DATA_REG 0x20021120
 
 static const char *TAG = "jd9366_touch";
+static uint32_t s_touch_frame_log_count = 0;
+static uint32_t s_touch_read_error_count = 0;
 
 static esp_err_t jd9366_enter_backdoor(esp_lcd_touch_handle_t tp);
 static esp_err_t jd9366_read_chip_id(esp_lcd_touch_handle_t tp, uint16_t *chip_id);
@@ -77,13 +79,18 @@ esp_err_t esp_lcd_touch_new_i2c_jd9366(esp_lcd_panel_io_handle_t io,
             .mode = GPIO_MODE_INPUT,
             .pull_up_en = GPIO_PULLUP_ENABLE,
             .pull_down_en = GPIO_PULLDOWN_DISABLE,
-            .intr_type = GPIO_INTR_DISABLE,
+            // esp_lvgl_port 检测到 INT 引脚后会切换为事件模式；这里必须配置
+            // 有效边沿，否则 gpio_intr_enable() 之后仍不会产生触摸唤醒事件。
+            .intr_type = config->levels.interrupt ? GPIO_INTR_POSEDGE : GPIO_INTR_NEGEDGE,
         };
         ret = gpio_config(&int_config);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "❌ 配置触摸中断脚失败：%s", esp_err_to_name(ret));
             goto err_free;
         }
+        ESP_LOGI(TAG, "✅ 触摸中断 GPIO%d 已配置为%s沿触发",
+                 config->int_gpio_num,
+                 config->levels.interrupt ? "上升" : "下降");
     }
 
     uint16_t chip_id = 0;
@@ -145,9 +152,18 @@ static esp_err_t touch_jd9366_read_data(esp_lcd_touch_handle_t tp)
                                                      JD9366T_TOUCH_DATA_REG,
                                                      data, sizeof(data));
     if (ret != ESP_OK) {
+        if (s_touch_read_error_count < 5) {
+            ++s_touch_read_error_count;
+            ESP_LOGE(TAG, "❌ 读取触摸数据失败（%lu/5）：%s",
+                     (unsigned long)s_touch_read_error_count,
+                     esp_err_to_name(ret));
+        }
         return ret;
     }
 
+    bool has_touch = false;
+    uint16_t touch_x = 0;
+    uint16_t touch_y = 0;
     portENTER_CRITICAL(&tp->data.lock);
     if (data[0] != 0x00) {
         const uint16_t x_region_width = tp->config.x_max / 3;
@@ -167,10 +183,24 @@ static esp_err_t touch_jd9366_read_data(esp_lcd_touch_handle_t tp)
         tp->data.coords[0].y = y;
         tp->data.coords[0].strength = 50;
         tp->data.points = 1;
+        has_touch = true;
+        touch_x = x;
+        touch_y = y;
     } else {
         tp->data.points = 0;
     }
     portEXIT_CRITICAL(&tp->data.lock);
+
+    if (has_touch && s_touch_frame_log_count < 10) {
+        ++s_touch_frame_log_count;
+        ESP_LOGI(TAG,
+                 "🔍 触摸帧 %lu：raw=%02X %02X %02X %02X %02X %02X %02X %02X，坐标=(%u,%u)，INT=%d",
+                 (unsigned long)s_touch_frame_log_count,
+                 data[0], data[1], data[2], data[3],
+                 data[4], data[5], data[6], data[7],
+                 touch_x, touch_y,
+                 tp->config.int_gpio_num == GPIO_NUM_NC ? -1 : gpio_get_level(tp->config.int_gpio_num));
+    }
     return ESP_OK;
 }
 
