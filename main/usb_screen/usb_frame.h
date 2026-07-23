@@ -40,6 +40,9 @@ frame_t *frame_get_empty(void);
 
 frame_t *frame_get_filled(void);
 
+/** 阻塞等待已接收帧，若队列中积压多帧则丢弃旧帧只返回最新一帧。 */
+frame_t *frame_get_filled_latest(void);
+
 #ifdef __cplusplus
 }
 #endif

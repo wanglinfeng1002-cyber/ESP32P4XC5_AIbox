@@ -1,6 +1,5 @@
 set(srcs
-    "st7703_lcd.c"
-    "lvgl_demo.c"
+    "axs15260_lcd.c"
     "app_video.c"
     "main.c"
     "boards/sila-p4c5/pmu_axp2101.cc"
@@ -11,8 +10,7 @@ set(include_dirs "." "boards/sila-p4c5")
 # 注意：组件依赖在 sdkconfig 载入前的"早期展开"阶段确定，不能用 CONFIG_* 条件包含，
 # 否则 usb / esp_driver_jpeg / tinyusb 不会进入依赖图。故此处无条件声明。
 set(priv_requires
-    esp_lcd esp_lcd_st7703 esp_hw_support esp_psram esp_driver_gpio
-    lvgl esp_lvgl_port esp_lcd_touch esp_lcd_touch_gt911 esp_driver_i2c
+    esp_lcd esp_lcd_axs15260 esp_hw_support esp_psram esp_driver_gpio esp_driver_i2c
     esp_video esp_timer esp_system XPowersLib esp_driver_ppa esp_mm
     esp_driver_jpeg usb espressif__tinyusb
 )
@@ -24,6 +22,8 @@ if(CONFIG_APP_USB_SCREEN_MODE)
         "usb_screen/app_usb.c"
         "usb_screen/app_vendor.c"
         "usb_screen/app_lcd.c"
+        "usb_screen/app_hid.c"
+        "usb_screen/app_touch.c"
         "usb_screen/usb_frame.c"
     )
     list(APPEND include_dirs "usb_screen" "usb_screen/tusb")

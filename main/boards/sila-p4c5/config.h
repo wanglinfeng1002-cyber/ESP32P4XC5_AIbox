@@ -26,10 +26,10 @@
 #define BOOT_BUTTON_GPIO          GPIO_NUM_NC
 
 // ============================================================================
-// 显示 ST7703 720x720 MIPI-DSI
+// 显示 AXS15260D 6.2 寸 452x1280 MIPI-DSI（物理竖屏，应用横屏 1280x452）
 // ============================================================================
-#define DISPLAY_WIDTH             720
-#define DISPLAY_HEIGHT            720
+#define DISPLAY_WIDTH             452
+#define DISPLAY_HEIGHT            1280
 #define DISPLAY_MIRROR_X          false
 #define DISPLAY_MIRROR_Y          false
 #define DISPLAY_SWAP_XY           false
@@ -40,7 +40,7 @@
 #define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
 
 // ============================================================================
-// 触摸 GT911（独立 I2C1 总线）
+// AXS15260D 内置触摸与 AXP2101 共用 I2C1 引脚（USB 副屏模式不启用触摸）
 // ============================================================================
 #define TOUCH_I2C_SDA_PIN         GPIO_NUM_28   // TP_SDA
 #define TOUCH_I2C_SCL_PIN         GPIO_NUM_29   // TP_SCL

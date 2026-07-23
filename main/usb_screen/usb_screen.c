@@ -9,18 +9,35 @@
 #include "usb_screen.h"
 #include "app_lcd.h"
 #include "app_usb.h"
+#if CFG_TUD_HID
+#include "app_touch.h"
+#endif
 #include "esp_check.h"
 #include "esp_log.h"
 
 static const char *TAG = "usb_screen";
 
-esp_err_t usb_screen_start(esp_lcd_panel_handle_t panel)
+esp_err_t usb_screen_start(esp_lcd_panel_handle_t panel,
+                           i2c_master_bus_handle_t i2c_bus)
 {
     ESP_RETURN_ON_FALSE(panel != NULL, ESP_ERR_INVALID_ARG, TAG, "panel 为空");
 
     // 先准备显示层：vendor 接收任务收到帧后要用到 JPEG 解码器和 framebuffer。
     ESP_RETURN_ON_ERROR(app_lcd_init(panel), TAG, "显示层初始化失败");
     ESP_RETURN_ON_ERROR(app_usb_init(), TAG, "USB 设备初始化失败");
+#if CFG_TUD_HID
+    ESP_RETURN_ON_ERROR(app_hid_init(), TAG, "HID 报文层初始化失败");
+    if (i2c_bus != NULL) {
+        // 触摸失败不致命：屏幕仍可作纯显示扩展屏使用。
+        esp_err_t touch_ret = app_touch_init(i2c_bus);
+        if (touch_ret != ESP_OK) {
+            ESP_LOGW(TAG, "触摸初始化失败：原因=%s，仅显示模式继续",
+                     esp_err_to_name(touch_ret));
+        }
+    }
+#else
+    (void)i2c_bus;
+#endif
 
     ESP_LOGI(TAG, "USB 副屏已启动，等待 PC 端 IDD 驱动连接（VID=0x%04X PID=0x%04X）",
              CONFIG_TUSB_VID, CONFIG_TUSB_PID);

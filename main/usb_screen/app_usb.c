@@ -41,7 +41,7 @@ static esp_err_t usb_phy_init(void)
     phy_conf.otg_speed = USB_PHY_SPEED_FULL;
 #endif
 
-    ESP_RETURN_ON_ERROR(usb_new_phy(&phy_conf, &s_phy_hdl), TAG, "USB PHY init failed");
+    ESP_RETURN_ON_ERROR(usb_new_phy(&phy_conf, &s_phy_hdl), TAG, "USB PHY 初始化失败");
     return ESP_OK;
 }
 
@@ -57,38 +57,38 @@ esp_err_t app_usb_init(void)
 {
     esp_err_t ret = ESP_OK;
 
-    ESP_RETURN_ON_ERROR(usb_phy_init(), TAG, "USB PHY init failed");
+    ESP_RETURN_ON_ERROR(usb_phy_init(), TAG, "USB PHY 初始化失败");
     bool usb_init = tusb_init();
     if (!usb_init) {
-        ESP_LOGE(TAG, "USB Device Stack Init Fail");
+        ESP_LOGE(TAG, "USB 设备栈初始化失败");
         return ESP_FAIL;
     }
 
     ret = app_vendor_init();
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ESP_FAIL, TAG, "app_vendor_init failed");
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ESP_FAIL, TAG, "USB Vendor 接收层初始化失败");
 
     xTaskCreate(tusb_device_task, "tusb_device_task", 4096, NULL, CONFIG_USB_TASK_PRIORITY, NULL);
     return ret;
 }
 
-/************************** TinyUSB callbacks **************************/
+/************************** TinyUSB 回调 **************************/
 void tud_mount_cb(void)
 {
-    ESP_LOGI(TAG, "USB Mount");
+    ESP_LOGI(TAG, "USB 设备已挂载");
 }
 
 void tud_umount_cb(void)
 {
-    ESP_LOGI(TAG, "USB Un-Mount");
+    ESP_LOGI(TAG, "USB 设备已卸载");
 }
 
 void tud_suspend_cb(bool remote_wakeup_en)
 {
     (void) remote_wakeup_en;
-    ESP_LOGI(TAG, "USB Suspend");
+    ESP_LOGI(TAG, "USB 设备已挂起");
 }
 
 void tud_resume_cb(void)
 {
-    ESP_LOGI(TAG, "USB Resume");
+    ESP_LOGI(TAG, "USB 设备已恢复");
 }

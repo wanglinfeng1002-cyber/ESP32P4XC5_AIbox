@@ -14,12 +14,12 @@ static const char *TAG = "app_vendor";
 static frame_t *current_frame = NULL;
 
 //--------------------------------------------------------------------+
-// Vendor callbacks
+// Vendor 接收回调
 //--------------------------------------------------------------------+
 
 #define CONFIG_USB_VENDOR_RX_BUFSIZE  VENDOR_BUF_SIZE
 
-// -- Display Packets
+// 显示帧类型
 #define UDISP_TYPE_RGB565  0
 #define UDISP_TYPE_RGB888  1
 #define UDISP_TYPE_YUV420  2
@@ -35,15 +35,22 @@ typedef struct {
     uint16_t width;
     uint16_t height;
     uint32_t frame_id: 10;
-    uint32_t payload_total: 22; //padding 32bit align
+    uint32_t payload_total: 22; // 补齐到 32 位对齐
 } __attribute__((packed)) udisp_frame_header_t;
 
 void transfer_task(void *pvParameter)
 {
-    frame_allocate(6, CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B);
+    (void)pvParameter;
+    const esp_err_t ret = frame_allocate(6, CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "USB 副屏帧缓冲池创建失败：原因=%s", esp_err_to_name(ret));
+        vTaskDelete(NULL);
+        return;
+    }
     frame_t *usr_frame = NULL;
     while (1) {
-        usr_frame = frame_get_filled();
+        // 最新帧优先：积压的旧帧直接丢弃，保证显示内容始终跟手。
+        usr_frame = frame_get_filled_latest();
         app_lcd_draw(usr_frame->data,  usr_frame->info.total, usr_frame->info.width, usr_frame->info.height);
         frame_return_empty(usr_frame);
     }
@@ -72,7 +79,7 @@ static bool buffer_fill(frame_t *frame, uint8_t *buf, uint32_t len)
     }
 
     if (frame_add_data(frame, buf, len) != ESP_OK) {
-        ESP_LOGW(TAG, "Drop frame: payload overflow, total=%"PRIu32", received=%"PRIu32", len=%"PRIu32,
+        ESP_LOGW(TAG, "丢弃副屏帧：负载溢出，总长度=%"PRIu32"，已接收=%"PRIu32"，本段=%"PRIu32,
                  frame->info.total, frame->info.received, len);
         frame_return_empty(frame);
         return true;
@@ -101,7 +108,7 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize)
         if (read_res > 0) {
             if (!current_frame && !skip_frame) {
                 if (read_res < sizeof(udisp_frame_header_t)) {
-                    ESP_LOGW(TAG, "Drop short frame header: %d", read_res);
+                    ESP_LOGW(TAG, "丢弃副屏帧：帧头过短，长度=%d", read_res);
                     continue;
                 }
 
@@ -112,21 +119,21 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize)
                 case UDISP_TYPE_RGB565:
                 case UDISP_TYPE_RGB888:
                 case UDISP_TYPE_YUV420:
-                    ESP_LOGW(TAG, "Drop unsupported frame type: %u", pblt->type);
+                    ESP_LOGW(TAG, "丢弃副屏帧：不支持的帧类型=%u", pblt->type);
                     skip_frame = start_skip_frame(&skip_frame_info, pblt->payload_total, first_payload_len);
                     break;
                 case UDISP_TYPE_JPG: {
                     if (pblt->x != 0 || pblt->y != 0 || pblt->width == 0 || pblt->height == 0 ||
                         pblt->width > CONFIG_USB_EXTEND_SCREEN_WIDTH ||
                         pblt->height > CONFIG_USB_EXTEND_SCREEN_HEIGHT) {
-                        ESP_LOGW(TAG, "Drop frame with unexpected area: x=%u y=%u w=%u h=%u limit=%dx%d",
+                        ESP_LOGW(TAG, "丢弃副屏帧：区域无效，x=%u y=%u 宽=%u 高=%u 上限=%dx%d",
                                  pblt->x, pblt->y, pblt->width, pblt->height,
                                  CONFIG_USB_EXTEND_SCREEN_WIDTH, CONFIG_USB_EXTEND_SCREEN_HEIGHT);
                         skip_frame = start_skip_frame(&skip_frame_info, pblt->payload_total, first_payload_len);
                         break;
                     }
                     if (pblt->payload_total == 0 || pblt->payload_total > CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B) {
-                        ESP_LOGW(TAG, "Drop frame: payload_total=%"PRIu32", limit=%u",
+                        ESP_LOGW(TAG, "丢弃副屏帧：负载长度=%"PRIu32"，上限=%u",
                                  (uint32_t)pblt->payload_total, CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B);
                         skip_frame = start_skip_frame(&skip_frame_info, pblt->payload_total, first_payload_len);
                         break;
@@ -134,10 +141,13 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize)
 
                     static int fps_count = 0;
                     static int64_t start_time = 0;
+                    if (start_time == 0) {
+                        start_time = esp_timer_get_time();
+                    }
                     fps_count++;
                     if (fps_count == 50) {
                         int64_t end_time = esp_timer_get_time();
-                        ESP_LOGI(TAG, "Input fps: %f", 1000000.0 / ((end_time - start_time) / 50.0));
+                        ESP_LOGI(TAG, "USB 副屏输入帧率：%f FPS", 1000000.0 / ((end_time - start_time) / 50.0));
                         start_time = end_time;
                         fps_count = 0;
                     }
@@ -148,14 +158,27 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize)
                         current_frame->info.height = pblt->height;
                         current_frame->info.total = pblt->payload_total;
                         current_frame->info.received = 0;
-                        ESP_LOGD(TAG, "read_res: %d, rx bblt x:%d y:%d w:%d h:%d total:%"PRIu32" (%d)", read_res, pblt->x, pblt->y, pblt->width, pblt->height, current_frame->info.total, (pblt->width) * (pblt->height) * 2);
+                        ESP_LOGD(TAG, "接收副屏帧：读取=%d x=%d y=%d 宽=%d 高=%d 总长度=%"PRIu32" 解码字节=%d",
+                                 read_res, pblt->x, pblt->y, pblt->width, pblt->height,
+                                 current_frame->info.total,
+                                 (pblt->width) * (pblt->height) * 2);
                         if (buffer_fill(current_frame, &rx_buf[sizeof(udisp_frame_header_t)], first_payload_len)) {
                             current_frame = NULL;
                         }
                     } else {
                         skip_frame = start_skip_frame(&skip_frame_info, pblt->payload_total, first_payload_len);
-                        ESP_LOGE(TAG, "Get frame is null");
-                        // Feed the task dog
+                        // 背压丢帧属正常流控（输入快于显示时必然发生），限频统计而非逐帧报错。
+                        static int64_t drop_log_start_us = 0;
+                        static uint32_t drop_count = 0;
+                        drop_count++;
+                        const int64_t now_us = esp_timer_get_time();
+                        if (now_us - drop_log_start_us >= 1000000) {
+                            ESP_LOGW(TAG, "副屏输入超出处理能力，最新帧优先丢弃：近1秒丢弃=%" PRIu32 " 帧",
+                                     drop_count);
+                            drop_count = 0;
+                            drop_log_start_us = now_us;
+                        }
+                        // 让出调度，避免接收任务持续占用 CPU。
                         vTaskDelay(1 / portTICK_PERIOD_MS);
                     }
                     break;
@@ -163,7 +186,7 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize)
                 case UDISP_TYPE_END:
                     break;
                 default:
-                    ESP_LOGE(TAG, "error cmd");
+                    ESP_LOGE(TAG, "副屏帧命令无效：类型=%u", pblt->type);
                     break;
                 }
             } else if (skip_frame) {

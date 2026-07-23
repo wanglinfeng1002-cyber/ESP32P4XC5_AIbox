@@ -1,42 +1,46 @@
-# ESP32-P4 ST7703 + OV2710 视频直显 Demo
+# ESP32-P4 AXS15260D 6.2 寸 USB 副屏
 
-本分支用于验证 Sila P4+C5 AIbox 的 720×720 ST7703 MIPI-DSI 屏幕与 OV2710 MIPI-CSI 摄像头视频流。当前主路径已经从 LVGL image 刷新改为摄像头直显：
+本分支用于把 Sila P4+C5 AIbox 的 AXS15260D 6.2 寸 MIPI-DSI 屏作为 Windows USB 扩展显示器（含触摸回传）。默认启动 USB 副屏模式；关闭该模式后，可运行 OV2710 MIPI-CSI 摄像头直显。
+
+## 默认 USB 副屏路径
 
 ```text
-OV2710 MIPI CSI -> esp_video -> PPA 中心裁切 720x720 -> ST7703 DSI framebuffer
+Windows IDD 虚拟显示器 1280x452
+    -> JPEG 压缩
+    -> USB HS Vendor Bulk（最新帧优先，积压即丢）
+    -> ESP32-P4 硬件 JPEG 解码为 RGB888（流水线级1）
+    -> PPA 硬件旋转 90 度直写 DPI 双 framebuffer（流水线级2，零拷贝切换）
+    -> AXS15260D 452x1280 面板扫描输出
+
+触摸：AXS15260 INT(GPIO27) -> 防抖滤波 -> 旋转映射 -> HID 触摸屏 -> Windows
 ```
 
-这样可以避开“相机帧 -> LVGL image -> LVGL 渲染 -> DSI”的多级拷贝路径，刷新性能更接近 ESP-IDF 官方 `camera/mipi_isp_dsi` 与 `ppa/ppa_dsi` 示例。
+AXS15260D 的面板原生坐标是 452×1280，Windows 侧使用横屏 1280×452。全程 RGB888，旋转由 PPA 硬件完成，解码与旋转两级流水线并行。触摸坐标映射与显示旋转互逆。详见 `main/usb_screen/README.md`。
 
 ## 组成
 
 | 文件 | 作用 |
 | :--- | :--- |
-| `main/main.c` | 入口；初始化 AXP2101、ST7703、OV2710，并执行 PPA 到 DSI framebuffer 的视频直显 |
-| `main/app_video.c/.h` | 基于 `esp_video` / V4L2 的 OV2710 打开、格式设置、缓冲申请、取帧和帧率日志 |
-| `main/st7703_lcd.c/.h` | MIPI DSI 总线、ST7703 面板、背光和双 framebuffer 初始化 |
-| `main/boards/sila-p4c5/pmu_axp2101.cc/.h` | AXP2101 初始化；开启 ALDO2/ALDO3/ALDO4 摄像头相关电源 |
-| `main/lvgl_demo.c/.h` | 保留的 LVGL + GT911 接入代码，便于后续叠加触摸 UI；当前视频热路径不经过 LVGL |
+| `main/main.c` | 初始化 AXP2101、AXS15260D，并按配置启动 USB 副屏或 OV2710 预览 |
+| `main/axs15260_lcd.c/.h` | AXS15260D MIPI DSI、RGB888 双 framebuffer、背光初始化 |
+| `components/esp_lcd_axs15260` | AXS15260D 面板初始化命令、DPI 包装层和触摸底层驱动 |
+| `main/usb_screen/` | TinyUSB Vendor+HID、帧缓冲、JPEG 解码、PPA 旋转与触摸回传 |
+| `main/app_video.c/.h` | 非 USB 模式下的 OV2710 V4L2 取帧路径 |
+| `main/boards/sila-p4c5/pmu_axp2101.cc/.h` | AXP2101 初始化与外设电源配置 |
 | `components/XPowersLib` | AXP2101 驱动依赖 |
 
-## 当前视频路径
+## 面板参数与硬件依据
 
-当前 OV2710 使用 `1280x720 RAW10 25fps` 传感器模式，`esp_video` 输出 RGB565。由于屏幕是 720×720，主程序使用 PPA SRM 做中心裁切：
+当前 AXS15260D 链路参数：
 
-- 输入：OV2710 RGB565 帧。
-- 裁切：从 1280×720 中心裁出 720×720。
-- 输出：优先写入 ST7703 DPI panel 自带双 framebuffer。
-- 显示：调用 `esp_lcd_panel_draw_bitmap()` 切换/刷新 DSI framebuffer。
-
-启动后重点观察日志：
-
-```text
-DSI 双 framebuffer 已接入视频直刷
-PPA 中心裁切直显就绪：... panel_fb=是
-摄像头预览帧率：xx.x fps
-```
-
-如果 `panel_fb=是`，表示 PPA 输出直接落在 DSI framebuffer 上，显示路径没有额外 LVGL 渲染拷贝。
+- 物理分辨率：452×1280。
+- 应用横屏分辨率：1280×452。
+- MIPI DSI：2 Lane，Lane 速率 1000Mbps。
+- DPI 像素时钟：48MHz。
+- 像素格式：RGB888，24bpp。
+- framebuffer：2 个。
+- 面板初始化与 DPI 时序来源：`components/esp_lcd_axs15260/include/esp_lcd_axs15260.h` 及组件内厂家初始化序列。
+- 移植基线：本机已知可用工程 `E:\ESP32P4\esp32p4_6.2in_axs15260d`。
 
 ## 引脚与电源
 
@@ -44,14 +48,15 @@ PPA 中心裁切直显就绪：... panel_fb=是
 | :--- | :--- |
 | LCD_RST | IO26 |
 | LCD_BL（高电平点亮） | IO30 |
-| OV2710 SCCB SCL | IO8 |
+| AXS15260D TP_INT | IO27 |
+| AXS15260D TP_SDA / AXP2101 SDA | IO28 |
+| AXS15260D TP_SCL / AXP2101 SCL | IO29 |
 | OV2710 SCCB SDA | IO7 |
-| AXP2101 / GT911 I2C SCL | IO29 |
-| AXP2101 / GT911 I2C SDA | IO28 |
-| GT911 INT | IO27 |
-| GT911 RST | 无（NC） |
+| OV2710 SCCB SCL | IO8 |
 
-MIPI DSI 与 MIPI CSI 数据/时钟使用 ESP32-P4 专用 PHY 引脚，不是普通 GPIO。
+MIPI DSI 与 MIPI CSI 数据、时钟使用 ESP32-P4 专用 PHY 引脚。
+
+触摸注意事项（本板已验证）：TP_RST 与 LCD_RST 共用 IO26，触摸驱动必须传 rst=NC；触摸与 AXP2101 共享 I2C1 总线；触摸任务为 INT 事件驱动，空闲期不读 I2C。Windows 侧首次使用需在"控制面板 -> 平板电脑设置 -> 设置"把触摸映射到副屏。
 
 AXP2101 上电配置：
 
@@ -63,17 +68,21 @@ AXP2101 上电配置：
 
 ## 关键配置
 
-主要配置在 `sdkconfig.defaults`：
+主要默认配置位于 `sdkconfig.defaults`：
 
-- ESP32-P4 v1.x：`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`
-- PSRAM：HEX / 200MHz，用于 DSI framebuffer 和摄像头缓冲。
-- Flash：16MB。
-- 分区表：`partitions.csv`，factory 分区 8MB。
-- 摄像头：`CONFIG_CAMERA_OV2710=y`
-- OV2710 模式：`CONFIG_CAMERA_OV2710_MIPI_RAW10_1280X720_25FPS=y`
-- SCCB：I2C0，SDA=IO7，SCL=IO8。
-- 视频输出：RGB565。
-- 帧率日志：`CONFIG_EXAMPLE_ENABLE_PRINT_FPS_RATE_VALUE=y`
+- `CONFIG_APP_USB_SCREEN_MODE=y`：默认启用 USB 副屏。
+- `CONFIG_APP_USB_TOUCH_ENABLE=y`：触摸回传（复合设备，PID 0x2986；关闭则纯显示，PID 0x2987）。
+- `CONFIG_USB_EXTEND_SCREEN_WIDTH=1280`。
+- `CONFIG_USB_EXTEND_SCREEN_HEIGHT=452`。
+- `CONFIG_USB_EXTEND_SCREEN_MAX_FPS=40`。
+- `CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B=2000000`。
+- ESP32-P4 v1.x、16MB Flash、HEX 200MHz PSRAM。
+- `CONFIG_IDF_EXPERIMENTAL_FEATURES=y`：**必需**。200MHz PSRAM + XIP 缺此项时 MSPI 时序偏差
+  会静默损坏 DSI framebuffer（整屏不显示/花屏且无任何报错），本板已两次实测踩坑。
+- PSRAM XIP、L2 Cache 256KB、Cache Line 128B，与已知可用 AXS15260D 工程保持一致。
+- OV2710 备用路径使用 1280×720 RAW10 25fps，`esp_video` 输出 RGB565。
+
+关闭 `CONFIG_APP_USB_SCREEN_MODE` 后，摄像头路径从 1280×720 中心裁出 1280×452，使用 PPA 旋转并转换为 452×1280 RGB888 后写入 DSI framebuffer。
 
 ## 构建
 
@@ -92,13 +101,4 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 Project build complete.
 ```
 
-烧录可使用构建输出中的 `idf.py -p <串口> flash monitor`，或使用 `build/flash_args`。
-
-## 优化依据
-
-当前实现对齐 ESP-IDF 官方示例的思路：
-
-- `examples/peripherals/camera/mipi_isp_dsi`：相机/ISP 输出直接绑定显示 framebuffer。
-- `examples/peripherals/ppa/ppa_dsi`：PPA 处理后直接调用 `esp_lcd_panel_draw_bitmap()` 输出到 DSI。
-
-因此本工程避免在视频热路径中使用 LVGL image 控件。后续如果需要触摸按钮、状态栏或拍照 UI，建议把 LVGL 作为低频 UI 层，视频画面仍保持 DSI framebuffer 直显。
+烧录后需要继续通过串口日志和实际画面确认面板初始化、首帧方向、颜色与完整显示区域；仅构建成功不能证明硬件显示已经正常。

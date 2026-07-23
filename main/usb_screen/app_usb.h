@@ -24,6 +24,20 @@ esp_err_t app_usb_init(void);
  */
 esp_err_t app_vendor_init(void);
 
+#if CFG_TUD_HID
+#include "usb_descriptors.h"
+
+/**
+ * @brief 启动 HID 触摸报文发送层（队列 + 发送任务）。
+ */
+esp_err_t app_hid_init(void);
+
+/**
+ * @brief 投递一条触摸报文（由触摸任务调用，异步发送）。
+ */
+void tinyusb_hid_touch_report(const hid_report_t *report);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -87,8 +87,14 @@ extern "C" {
 #define CFG_TUD_VENDOR_EPSIZE        VENDOR_BUF_SIZE
 #endif
 
-/*!< 显示-only：不启用 HID / UAC */
+/*!< HID 触摸回传（复合设备需 PID=0x2986，IDD 驱动绑 MI_00） */
+#ifdef CONFIG_APP_USB_TOUCH_ENABLE
+#define CFG_TUD_HID                  1
+#define CFG_TUD_HID_EP_BUFSIZE       64
+#else
 #define CFG_TUD_HID                  0
+#endif
+/*!< 不启用 UAC */
 #define CFG_TUD_AUDIO                0
 
 #ifdef __cplusplus

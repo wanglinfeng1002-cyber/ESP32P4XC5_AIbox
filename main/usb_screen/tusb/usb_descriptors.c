@@ -49,12 +49,31 @@ uint8_t const *tud_descriptor_device_cb(void)
 
 enum {
     STR_INDEX_VENDOR = 4,
+#if CFG_TUD_HID
+    STR_INDEX_HID,
+#endif
 };
+
+#if CFG_TUD_HID
+// HID 报告描述符：逻辑坐标 = Windows 横屏 宽x高（本工程 1280x452）。
+uint8_t const desc_hid_report[] = {
+    TUD_HID_REPORT_DESC_TOUCH_SCREEN(REPORT_ID_TOUCH,
+                                     CONFIG_USB_EXTEND_SCREEN_WIDTH,
+                                     CONFIG_USB_EXTEND_SCREEN_HEIGHT),
+};
+
+uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
+{
+    (void) instance;
+    return desc_hid_report;
+}
+#endif
 
 //--------------------------------------------------------------------+
 // Configuration Descriptor
 //--------------------------------------------------------------------+
-#define CONFIG_TOTAL_LEN    (TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN)
+#define CONFIG_TOTAL_LEN    (TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN + \
+                             TUD_HID_DESC_LEN * CFG_TUD_HID)
 
 uint8_t const desc_fs_configuration[] = {
     // Config number, interface count, string index, total length, attribute, power in mA
@@ -62,6 +81,10 @@ uint8_t const desc_fs_configuration[] = {
     // Interface number, string index, EP Out & IN address, EP size
     // CFG_TUD_VENDOR_EPSIZE 在 HS 下即为 512，P4 恒以 HS 枚举，无需单独 HS 描述符。
     TUD_VENDOR_DESCRIPTOR(ITF_NUM_VENDOR, STR_INDEX_VENDOR, EPNUM_VENDOR, 0x80 | EPNUM_VENDOR, CFG_TUD_VENDOR_EPSIZE),
+#if CFG_TUD_HID
+    // Interface number, string index, protocol, report descriptor len, EP In address, size & polling interval
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID, STR_INDEX_HID, HID_ITF_PROTOCOL_NONE, sizeof(desc_hid_report), (0x80 | EPNUM_HID_DATA), CFG_TUD_HID_EP_BUFSIZE, 10),
+#endif
 };
 
 // Invoked when received GET CONFIGURATION DESCRIPTOR
@@ -77,15 +100,17 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index)
 #define _STRINGIFY(x)   #x
 #define STRINGIFY(s)    _STRINGIFY(s)
 
-// 驱动通过该字符串识别分辨率/编码参数，格式沿用官方示例：
-// "<target>udisp0_R<H>x<W>_Ejpg<Q>_Fps<F>_Bl<LIMIT>"
+// Windows IDD 驱动(win10_idd_xfz1986)只读 iProduct 字符串描述符，并按
+// sscanf("R%dx%d") 即 R<宽>x<高> 解析；解析失败会落回默认模式表(1024x600)。
+// 因此该串必须放在 Product 位置，且分辨率是 宽x高（官方示例的 高x宽 写法是错的，
+// 官方板恰好等于驱动默认 1024x600 才显得"能用"）。
 #define VENDOR_STR \
         CONFIG_IDF_TARGET \
         "udisp0_" \
         "R" \
-        STRINGIFY(CONFIG_USB_EXTEND_SCREEN_HEIGHT) \
-        "x" \
         STRINGIFY(CONFIG_USB_EXTEND_SCREEN_WIDTH) \
+        "x" \
+        STRINGIFY(CONFIG_USB_EXTEND_SCREEN_HEIGHT) \
         "_" \
         "Ejpg" \
         STRINGIFY(CONFIG_USB_EXTEND_SCREEN_JPEG_QUALITY) \
@@ -98,9 +123,12 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index)
 char const *string_desc_arr [] = {
     (const char[]) { 0x09, 0x04 },    // 0: 语言 English (0x0409)
     USB_MANUFACTURER,                 // 1: Manufacturer
-    "ESP_Extern_Screen",              // 2: Product
+    VENDOR_STR,                       // 2: Product（IDD 驱动从这里解析分辨率）
     "012-2021",                       // 3: Serial
-    VENDOR_STR,                       // 4: Vendor Interface
+    VENDOR_STR,                       // 4: Vendor Interface（兼容读接口字符串的驱动变体）
+#if CFG_TUD_HID
+    "touch",                          // 5: HID 触摸接口
+#endif
 };
 
 static uint16_t _desc_str[64];

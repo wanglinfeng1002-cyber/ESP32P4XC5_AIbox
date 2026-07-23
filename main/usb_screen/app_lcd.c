@@ -3,218 +3,285 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * 由 usb_extend_screen 示例 app_lcd_p4.c 裁剪：不再自建面板，
- * 复用本工程 st7703_lcd_init() 创建好的面板与其 DPI 双缓冲。
+ * USB 副屏显示层：两级硬件流水线。
+ * 级 1（调用方任务）：JPEG 硬件解码为 RGB565，写入空闲解码槽位。
+ * 级 2（内部显示任务）：PPA 硬件旋转+RGB888 转换，直写 DPI 双 framebuffer。
+ * 两级通过槽位队列衔接，解码第 N+1 帧与旋转第 N 帧并行。
  */
 
-#include <stdio.h>
+#include "app_lcd.h"
+
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+
+#include "driver/jpeg_decode.h"
 #include "driver/ppa.h"
+#include "esp_check.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_ops.h"
-#include "esp_lcd_types.h"
-#include "esp_check.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "driver/jpeg_decode.h"
-#include "app_lcd.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "usb_screen_lcd";
 
-static esp_lcd_panel_handle_t display_handle = NULL;
-static jpeg_decoder_handle_t jpgd_handle = NULL;
-static ppa_client_handle_t ppa_client = NULL;
+// Windows 横屏帧到面板竖屏的旋转方向；若画面颠倒 180°，改为 PPA_SRM_ROTATION_ANGLE_270。
+#define PANEL_ROTATION       PPA_SRM_ROTATION_ANGLE_90
+#define PANEL_FB_COUNT       2
+#define PANEL_FB_BYTES       ((size_t)EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES * 3)
+#define DECODE_SLOT_COUNT    2
 
-static jpeg_decode_cfg_t decode_cfg = {
-    .output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
+typedef struct {
+    uint8_t *buf;
+    size_t buf_size;
+    uint16_t width;
+    uint16_t height;
+} decode_slot_t;
+
+static esp_lcd_panel_handle_t s_display = NULL;
+static jpeg_decoder_handle_t s_jpeg_decoder = NULL;
+static ppa_client_handle_t s_ppa_client = NULL;
+static uint8_t *s_fb[PANEL_FB_COUNT] = {NULL};
+static uint8_t s_fb_idx = 1;    // 面板初始化后从 fb0 扫描输出，首帧写 fb1 避免撕裂。
+
+static decode_slot_t s_slots[DECODE_SLOT_COUNT];
+static QueueHandle_t s_free_slots = NULL;
+static QueueHandle_t s_filled_slots = NULL;
+
+// 全程 RGB888：解码直接输出 24 位，PPA 只旋转不升色深，避免 565 中转的量化色带。
+#define DECODE_BYTES_PER_PIXEL 3
+
+static const jpeg_decode_cfg_t s_decode_cfg = {
+    .output_format = JPEG_DECODE_OUT_FORMAT_RGB888,
     .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,
 };
-
-static uint32_t out_size = 0;
-static void *lcd_buffer[EXAMPLE_LCD_BUF_NUM];
-static uint8_t *decode_buffer = NULL;
-static size_t decode_buffer_size = 0;
-static uint8_t buf_index = 0;
-
-// 用纯色填满一块 RGB565 framebuffer（开机自检用）
-static void fill_rgb565(void *buf, uint16_t color, size_t pixels)
-{
-    uint16_t *p = (uint16_t *)buf;
-    for (size_t i = 0; i < pixels; i++) {
-        p[i] = color;
-    }
-}
 
 static uint32_t align_up_16(uint32_t value)
 {
     return (value + 15U) & ~15U;
 }
 
-static esp_err_t ensure_decode_buffer(uint16_t width, uint16_t height)
+// 槽位从空闲队列取出后由当前任务独占，重分配是安全的。
+static esp_err_t ensure_slot_buffer(decode_slot_t *slot,
+                                    uint16_t width, uint16_t height)
 {
-    const size_t required = (size_t)width * align_up_16(height) * EXAMPLE_LCD_BIT_PER_PIXEL / 8;
-    if (decode_buffer != NULL && decode_buffer_size >= required) {
+    const size_t required =
+        (size_t)width * align_up_16(height) * DECODE_BYTES_PER_PIXEL;
+    if (slot->buf != NULL && slot->buf_size >= required) {
         return ESP_OK;
     }
 
-    free(decode_buffer);
-    decode_buffer = NULL;
-    decode_buffer_size = 0;
+    free(slot->buf);
+    slot->buf = NULL;
+    slot->buf_size = 0;
 
     jpeg_decode_memory_alloc_cfg_t mem_cfg = {
         .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER,
     };
     size_t allocated = 0;
-    decode_buffer = (uint8_t *)jpeg_alloc_decoder_mem(required, &mem_cfg, &allocated);
-    if (decode_buffer == NULL) {
-        ESP_LOGE(TAG, "JPEG 输出缓冲分配失败：输入=%ux%u size=%u", width, height, (unsigned)required);
+    slot->buf = jpeg_alloc_decoder_mem(required, &mem_cfg, &allocated);
+    if (slot->buf == NULL) {
+        ESP_LOGE(TAG, "JPEG 输出缓冲分配失败：输入=%ux%u，需求=%u字节",
+                 width, height, (unsigned)required);
         return ESP_ERR_NO_MEM;
     }
-    decode_buffer_size = allocated;
-    ESP_LOGI(TAG, "JPEG 输出缓冲已分配：输入=%ux%u aligned_h=%lu size=%u",
-             width, height, (unsigned long)align_up_16(height), (unsigned)decode_buffer_size);
+
+    slot->buf_size = allocated;
+    ESP_LOGI(TAG, "JPEG RGB565 解码槽位已分配：输入=%ux%u，容量=%u字节",
+             width, height, (unsigned)slot->buf_size);
     return ESP_OK;
 }
 
-static esp_err_t scale_to_lcd(void *src, uint16_t src_w, uint16_t src_h, void *dst)
+// PPA：RGB565 横屏帧旋转 90° 并转 RGB888，直写目标 framebuffer。
+static esp_err_t rotate_to_framebuffer(const decode_slot_t *slot,
+                                       uint8_t *dst_fb)
 {
-    const float scale_w = (float)EXAMPLE_LCD_H_RES / (float)src_w;
-    const float scale_h = (float)EXAMPLE_LCD_V_RES / (float)src_h;
-    const float scale = scale_w < scale_h ? scale_w : scale_h;
-    uint32_t out_w = (uint32_t)((float)src_w * scale);
-    uint32_t out_h = (uint32_t)((float)src_h * scale);
-    if (out_w == 0 || out_h == 0) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-    if (out_w > EXAMPLE_LCD_H_RES) {
-        out_w = EXAMPLE_LCD_H_RES;
-    }
-    if (out_h > EXAMPLE_LCD_V_RES) {
-        out_h = EXAMPLE_LCD_V_RES;
-    }
-
-    fill_rgb565(dst, 0x0000, (size_t)EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES);
-
     ppa_srm_oper_config_t srm = {
         .in = {
-            .buffer = src,
-            .pic_w = src_w,
-            .pic_h = align_up_16(src_h),
-            .block_w = src_w,
-            .block_h = src_h,
+            .buffer = slot->buf,
+            .pic_w = slot->width,
+            .pic_h = align_up_16(slot->height),
+            .block_w = slot->width,
+            .block_h = slot->height,
             .block_offset_x = 0,
             .block_offset_y = 0,
-            .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+            .srm_cm = PPA_SRM_COLOR_MODE_RGB888,
         },
         .out = {
-            .buffer = dst,
-            .buffer_size = EXAMPLE_LCD_BUF_LEN,
+            .buffer = dst_fb,
+            .buffer_size = PANEL_FB_BYTES,
             .pic_w = EXAMPLE_LCD_H_RES,
             .pic_h = EXAMPLE_LCD_V_RES,
-            .block_offset_x = (EXAMPLE_LCD_H_RES - out_w) / 2,
-            .block_offset_y = (EXAMPLE_LCD_V_RES - out_h) / 2,
-            .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+            .srm_cm = PPA_SRM_COLOR_MODE_RGB888,
         },
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
-        .scale_x = scale,
-        .scale_y = scale,
+        .rotation_angle = PANEL_ROTATION,
+        // 输入与协商分辨率一致时即 1.0；异常尺寸帧按比例缩放兜底。
+        .scale_x = (float)EXAMPLE_LCD_V_RES / (float)slot->width,
+        .scale_y = (float)EXAMPLE_LCD_H_RES / (float)slot->height,
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
-
-    esp_err_t ret = ppa_do_scale_rotate_mirror(ppa_client, &srm);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "PPA 缩放贴屏失败：输入=%ux%u 输出=%lux%lu 偏移=(%lu,%lu) 原因=%s",
-                 src_w, src_h, (unsigned long)out_w, (unsigned long)out_h,
-                 (unsigned long)srm.out.block_offset_x, (unsigned long)srm.out.block_offset_y,
-                 esp_err_to_name(ret));
-        return ret;
-    }
-
-    return ESP_OK;
+    return ppa_do_scale_rotate_mirror(s_ppa_client, &srm);
 }
 
+// 流水线级 2：等待已解码槽位，硬件旋转后提交 framebuffer 切换。
+static void display_task(void *arg)
+{
+    (void)arg;
+    uint32_t fps_count = 0;
+    int64_t fps_start_us = 0;
+    uint8_t slot_idx = 0;
+
+    while (1) {
+        if (xQueueReceive(s_filled_slots, &slot_idx, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        decode_slot_t *slot = &s_slots[slot_idx];
+
+        const uint8_t out = s_fb_idx;
+        esp_err_t ret = rotate_to_framebuffer(slot, s_fb[out]);
+        if (ret == ESP_OK) {
+            ret = esp_lcd_panel_draw_bitmap(s_display, 0, 0,
+                                            EXAMPLE_LCD_H_RES,
+                                            EXAMPLE_LCD_V_RES, s_fb[out]);
+            if (ret == ESP_OK) {
+                s_fb_idx = (uint8_t)((out + 1) % PANEL_FB_COUNT);
+            } else {
+                ESP_LOGE(TAG, "副屏帧提交失败：原因=%s", esp_err_to_name(ret));
+            }
+        } else {
+            ESP_LOGE(TAG, "PPA 旋转转换失败：输入=%ux%u，原因=%s",
+                     slot->width, slot->height, esp_err_to_name(ret));
+        }
+
+        xQueueSend(s_free_slots, &slot_idx, portMAX_DELAY);
+
+        if (ret != ESP_OK) {
+            continue;
+        }
+        const int64_t now_us = esp_timer_get_time();
+        if (fps_start_us == 0) {
+            fps_start_us = now_us;
+        }
+        if (++fps_count >= 50) {
+            const double fps = 50000000.0 / (double)(now_us - fps_start_us);
+            ESP_LOGI(TAG, "USB 副屏刷新帧率：%.2f FPS", fps);
+            fps_count = 0;
+            fps_start_us = now_us;
+        }
+    }
+}
+
+// 流水线级 1：解码进空闲槽位后立即返回，调用方可马上归还 USB 帧缓冲。
 void app_lcd_draw(uint8_t *buf, uint32_t len, uint16_t width, uint16_t height)
 {
-    static int fps_count = 0;
-    static int64_t start_time = 0;
-    fps_count++;
-    if (fps_count == 50) {
-        int64_t end_time = esp_timer_get_time();
-        ESP_LOGI(TAG, "display fps: %f", 1000000.0 / ((end_time - start_time) / 50.0));
-        start_time = end_time;
-        fps_count = 0;
-    }
-
-    esp_err_t ret = ensure_decode_buffer(width, height);
-    if (ret != ESP_OK) {
+    if (buf == NULL || len == 0 || width == 0 || height == 0) {
+        ESP_LOGW(TAG, "丢弃无效副屏帧：数据或尺寸为空");
         return;
     }
 
-    ret = jpeg_decoder_process(jpgd_handle, &decode_cfg, buf, len,
-                               decode_buffer, decode_buffer_size, &out_size);
+    uint8_t slot_idx = 0;
+    if (xQueueReceive(s_free_slots, &slot_idx, 0) != pdTRUE) {
+        // 显示端落后时回收未显示的过期解码帧复用，最新帧优先，不阻塞排队。
+        if (xQueueReceive(s_filled_slots, &slot_idx, 0) != pdTRUE &&
+            xQueueReceive(s_free_slots, &slot_idx, pdMS_TO_TICKS(100)) != pdTRUE) {
+            ESP_LOGW(TAG, "丢弃副屏帧：解码槽位等待超时");
+            return;
+        }
+    }
+    decode_slot_t *slot = &s_slots[slot_idx];
+
+    esp_err_t ret = ensure_slot_buffer(slot, width, height);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "JPEG 解码失败：输入=%ux%u len=%"PRIu32" 原因=%s",
+        xQueueSend(s_free_slots, &slot_idx, portMAX_DELAY);
+        return;
+    }
+
+    uint32_t out_size = 0;
+    ret = jpeg_decoder_process(s_jpeg_decoder, &s_decode_cfg, buf, len,
+                               slot->buf, slot->buf_size, &out_size);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "JPEG 帧解码失败：输入=%ux%u，长度=%" PRIu32 "，原因=%s",
                  width, height, len, esp_err_to_name(ret));
+        xQueueSend(s_free_slots, &slot_idx, portMAX_DELAY);
         return;
     }
 
-    ret = scale_to_lcd(decode_buffer, width, height, lcd_buffer[buf_index]);
-    if (ret != ESP_OK) {
-        return;
+    slot->width = width;
+    slot->height = height;
+    xQueueSend(s_filled_slots, &slot_idx, portMAX_DELAY);
+}
+
+static esp_err_t draw_boot_background(void)
+{
+    // framebuffer 内存字节序为 B、G、R；填充蓝色 (R0,G0,B200)。
+    uint8_t *fb = s_fb[0];
+    for (size_t i = 0; i < PANEL_FB_BYTES; i += 3) {
+        fb[i + 0] = 200;
+        fb[i + 1] = 0;
+        fb[i + 2] = 0;
     }
-
-    esp_lcd_panel_draw_bitmap(display_handle, 0, 0, EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES, lcd_buffer[buf_index]);
-
-    buf_index = (buf_index + 1) == EXAMPLE_LCD_BUF_NUM ? 0 : (buf_index + 1);
+    // draw_bitmap 传入 framebuffer 自身指针时仅做 cache 回写与扫描切换，无拷贝。
+    return esp_lcd_panel_draw_bitmap(s_display, 0, 0,
+                                     EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES,
+                                     s_fb[0]);
 }
 
 esp_err_t app_lcd_init(esp_lcd_panel_handle_t panel)
 {
-    if (panel == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    display_handle = panel;
+    ESP_RETURN_ON_FALSE(panel != NULL, ESP_ERR_INVALID_ARG, TAG,
+                        "输入面板句柄为空");
+    s_display = panel;
 
-    jpeg_decode_engine_cfg_t decode_eng_cfg = {
+    void *fb0 = NULL;
+    void *fb1 = NULL;
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(panel, PANEL_FB_COUNT,
+                                                           &fb0, &fb1),
+                        TAG, "获取 DPI 双 framebuffer 失败");
+    ESP_RETURN_ON_FALSE(fb0 != NULL && fb1 != NULL, ESP_FAIL, TAG,
+                        "DPI framebuffer 指针为空");
+    s_fb[0] = (uint8_t *)fb0;
+    s_fb[1] = (uint8_t *)fb1;
+    s_fb_idx = 1;
+
+    jpeg_decode_engine_cfg_t decoder_cfg = {
         .intr_priority = 1,
-        .timeout_ms = 50,
+        .timeout_ms = 80,
     };
-    esp_err_t ret = jpeg_new_decoder_engine(&decode_eng_cfg, &jpgd_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "JPEG 解码器创建失败：%s", esp_err_to_name(ret));
-        return ret;
-    }
+    ESP_RETURN_ON_ERROR(jpeg_new_decoder_engine(&decoder_cfg, &s_jpeg_decoder),
+                        TAG, "创建 JPEG 硬件解码器失败");
 
     ppa_client_config_t ppa_cfg = {
         .oper_type = PPA_OPERATION_SRM,
         .max_pending_trans_num = 1,
     };
-    ret = ppa_register_client(&ppa_cfg, &ppa_client);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "PPA 缩放客户端创建失败：%s", esp_err_to_name(ret));
-        return ret;
+    ESP_RETURN_ON_ERROR(ppa_register_client(&ppa_cfg, &s_ppa_client), TAG,
+                        "注册 PPA 客户端失败");
+
+    s_free_slots = xQueueCreate(DECODE_SLOT_COUNT, sizeof(uint8_t));
+    s_filled_slots = xQueueCreate(DECODE_SLOT_COUNT, sizeof(uint8_t));
+    ESP_RETURN_ON_FALSE(s_free_slots != NULL && s_filled_slots != NULL,
+                        ESP_ERR_NO_MEM, TAG, "创建流水线槽位队列失败");
+    for (uint8_t i = 0; i < DECODE_SLOT_COUNT; ++i) {
+        xQueueSend(s_free_slots, &i, 0);
     }
 
-    // 直接复用面板自带的 2 个 DPI framebuffer 作为解码目标，实现零拷贝切帧。
-    ret = esp_lcd_dpi_panel_get_frame_buffer(display_handle, 2, &lcd_buffer[0], &lcd_buffer[1]);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "获取 DPI framebuffer 失败：%s", esp_err_to_name(ret));
-        return ret;
-    }
+    ESP_RETURN_ON_ERROR(draw_boot_background(), TAG,
+                        "绘制副屏启动背景失败");
 
-    // 开机自检：把两块 framebuffer 刷成纯深蓝，证明显示通路正常（收到第一帧前保持此画面）。
-    // 深蓝 RGB565 = 0x0019（R=0 G=0 B=~0xC8），醒目且不刺眼。
-    const uint16_t boot_color = 0x0019;
-    const size_t pixels = (size_t)EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES;
-    for (int i = 0; i < EXAMPLE_LCD_BUF_NUM; i++) {
-        fill_rgb565(lcd_buffer[i], boot_color, pixels);
-    }
-    esp_lcd_panel_draw_bitmap(display_handle, 0, 0, EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES, lcd_buffer[0]);
+    ESP_RETURN_ON_FALSE(
+        xTaskCreatePinnedToCore(display_task, "usb_disp", 4096, NULL,
+                                CONFIG_VENDOR_TASK_PRIORITY, NULL, 0) == pdPASS,
+        ESP_FAIL, TAG, "创建副屏显示任务失败");
 
-    ESP_LOGI(TAG, "USB 副屏显示层就绪：%dx%d RGB565 fb0=%p fb1=%p（已刷开机自检色，等待 PC 推帧）",
-             EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES, lcd_buffer[0], lcd_buffer[1]);
+    ESP_LOGI(TAG, "USB 副屏显示层已就绪：Windows横屏=%dx%d，AXS15260D物理屏=%dx%d，解码/旋转两级流水线",
+             CONFIG_USB_EXTEND_SCREEN_WIDTH,
+             CONFIG_USB_EXTEND_SCREEN_HEIGHT,
+             EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES);
     return ESP_OK;
 }
