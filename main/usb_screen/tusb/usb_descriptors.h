@@ -16,6 +16,9 @@ enum {
 #if CFG_TUD_HID
     ITF_NUM_HID,
 #endif
+#if CFG_TUD_MSC
+    ITF_NUM_MSC,
+#endif
     ITF_NUM_TOTAL,
 };
 
@@ -24,6 +27,9 @@ enum {
     EPNUM_VENDOR,
 #if CFG_TUD_HID
     EPNUM_HID_DATA,
+#endif
+#if CFG_TUD_MSC
+    EPNUM_MSC,
 #endif
     EPNUM_TOTAL
 };

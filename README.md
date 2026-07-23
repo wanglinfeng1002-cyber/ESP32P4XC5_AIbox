@@ -1,6 +1,6 @@
 # ESP32-P4 AXS15260D 6.2 寸 USB 副屏
 
-本分支用于把 Sila P4+C5 AIbox 的 AXS15260D 6.2 寸 MIPI-DSI 屏作为 Windows USB 扩展显示器（含触摸回传）。默认启动 USB 副屏模式；关闭该模式后，可运行 OV2710 MIPI-CSI 摄像头直显。
+本分支用于把 Sila P4+C5 AIbox 的 AXS15260D 6.2 寸 MIPI-DSI 屏作为 Windows USB 扩展显示器（含触摸回传与驱动 U 盘：设备以 MSC 曝露内置的 Windows 驱动安装包，插上即装）。默认启动 USB 副屏模式；关闭该模式后，可运行 OV2710 MIPI-CSI 摄像头直显。
 
 ## 默认 USB 副屏路径
 

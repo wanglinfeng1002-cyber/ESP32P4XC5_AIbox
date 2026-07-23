@@ -52,6 +52,9 @@ enum {
 #if CFG_TUD_HID
     STR_INDEX_HID,
 #endif
+#if CFG_TUD_MSC
+    STR_INDEX_MSC,
+#endif
 };
 
 #if CFG_TUD_HID
@@ -73,7 +76,8 @@ uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
 // Configuration Descriptor
 //--------------------------------------------------------------------+
 #define CONFIG_TOTAL_LEN    (TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN + \
-                             TUD_HID_DESC_LEN * CFG_TUD_HID)
+                             TUD_HID_DESC_LEN * CFG_TUD_HID + \
+                             TUD_MSC_DESC_LEN * CFG_TUD_MSC)
 
 uint8_t const desc_fs_configuration[] = {
     // Config number, interface count, string index, total length, attribute, power in mA
@@ -84,6 +88,10 @@ uint8_t const desc_fs_configuration[] = {
 #if CFG_TUD_HID
     // Interface number, string index, protocol, report descriptor len, EP In address, size & polling interval
     TUD_HID_DESCRIPTOR(ITF_NUM_HID, STR_INDEX_HID, HID_ITF_PROTOCOL_NONE, sizeof(desc_hid_report), (0x80 | EPNUM_HID_DATA), CFG_TUD_HID_EP_BUFSIZE, 10),
+#endif
+#if CFG_TUD_MSC
+    // Interface number, string index, EP Out & In address, EP size
+    TUD_MSC_DESCRIPTOR(ITF_NUM_MSC, STR_INDEX_MSC, EPNUM_MSC, 0x80 | EPNUM_MSC, CFG_TUD_MSC_EP_BUFSIZE),
 #endif
 };
 
@@ -128,6 +136,9 @@ char const *string_desc_arr [] = {
     VENDOR_STR,                       // 4: Vendor Interface（兼容读接口字符串的驱动变体）
 #if CFG_TUD_HID
     "touch",                          // 5: HID 触摸接口
+#endif
+#if CFG_TUD_MSC
+    "assets",                         // 6: MSC 驱动 U 盘接口
 #endif
 };
 

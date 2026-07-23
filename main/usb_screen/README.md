@@ -1,6 +1,6 @@
-# USB 副屏（显示 + 触摸）
+# USB 副屏（显示 + 触摸 + 驱动 U 盘）
 
-本模块把 ESP32-P4 与 AXS15260D 6.2 寸屏作为 Windows USB 扩展显示器，并把面板内置触摸以 HID 触摸屏回传 Windows。实现基于乐鑫 `usb_extend_screen` 示例，显示走 Vendor Bulk，触摸走 HID，不含音频 UAC。
+本模块把 ESP32-P4 与 AXS15260D 6.2 寸屏作为 Windows USB 扩展显示器，并把面板内置触摸以 HID 触摸屏回传 Windows；同时以 MSC U 盘曝露 `assets` FAT 分区，内置 Windows 驱动安装包，插上即可安装、无需联网下载。实现基于乐鑫 `usb_extend_screen` 示例，显示走 Vendor Bulk，触摸走 HID，U 盘走 MSC，不含音频 UAC。
 
 ## 数据路径
 
@@ -21,7 +21,7 @@ AXS15260 触摸 INT(GPIO27) -> 触摸任务读 I2C -> 防抖滤波
 ## USB 形态与分辨率协商（重要）
 
 - VID：`0x303A`。
-- PID：**`0x2986`**（复合设备 Vendor+HID，Windows IDD 驱动绑 `MI_00`）。
+- PID：**`0x2986`**（复合设备 Vendor+HID+MSC，Windows IDD 驱动绑 `MI_00`）。
   仅显示的单接口形态用 `0x2987`（`menuconfig` 关闭 `APP_USB_TOUCH_ENABLE`）。
   签名驱动 INF 只含这两个匹配项，PID 与接口形态不匹配会导致驱动绑错。
 - 分辨率通过 **Product 字符串描述符**告知驱动，格式 `R<宽>x<高>`（如 `R1280x452`）。
@@ -50,6 +50,8 @@ AXS15260 触摸 INT(GPIO27) -> 触摸任务读 I2C -> 防抖滤波
 | `app_lcd.c/.h` | JPEG 硬解码 + PPA 旋转两级流水线，直写 DPI 双 framebuffer |
 | `app_hid.c` | HID 触摸报文队列与发送任务 |
 | `app_touch.c/.h` | 触摸 INT 事件读取、防抖滤波、坐标映射 |
+| `app_assets.c/.h` | assets FAT 分区挂载（wear levelling）与 MSC 扇区读写 |
+| `app_msc.c` | MSC U 盘 SCSI 回调 |
 | `usb_frame.c/.h` | 帧缓冲池、empty/filled 队列与最新帧优先取帧 |
 | `tusb/tusb_config.h` | TinyUSB Vendor/HID 配置 |
 | `tusb/usb_descriptors.c/.h` | 复合描述符、分辨率参数字符串、触摸 HID 报告描述符 |
@@ -68,9 +70,18 @@ AXS15260 触摸 INT(GPIO27) -> 触摸任务读 I2C -> 防抖滤波
 
 改分辨率时必须同步确认：Product 字符串（自动跟随 Kconfig）、`app_vendor.c` 帧尺寸校验、`app_lcd.c` PPA 输出尺寸、HID 报告描述符逻辑范围。
 
+## 驱动 U 盘（assets 分区）
+
+- 分区表 `assets, data, fat, 0x810000, 0x7F0000`（约 7.9MB），wear levelling FAT。
+- 工程根目录 `assets/` 的内容在构建时经 `fatfs_create_spiflash_image` 打成镜像，
+  随 `idf.py flash` 烧录；当前预置 `usb_graphic_250224.exe`（签名版驱动）与 `readme.txt`。
+- PC 插入设备即出现 "Driver Disk" U 盘，双击 exe 装驱动后拔插一次即可点亮副屏。
+- 分区可写：PC 侧可直接更新 U 盘里的驱动文件，无需重烧固件。
+- 需要 `CONFIG_FATFS_LFN_HEAP=y`（长文件名），已入 sdkconfig.defaults。
+
 ## Windows 驱动
 
-需要安装 IDD（Indirect Display Driver）：
+设备 U 盘里自带安装包，也可从以下渠道获取：
 
 1. 已签名安装包：<https://dl.espressif.com/AE/esp-iot-solution/xfz1986_usb_graphic_250224_rc_sign.exe>
 2. 驱动源码：<https://github.com/chuanjinpang/win10_idd_xfz1986_usb_graphic_driver_display>

@@ -12,7 +12,7 @@ set(include_dirs "." "boards/sila-p4c5")
 set(priv_requires
     esp_lcd esp_lcd_axs15260 esp_hw_support esp_psram esp_driver_gpio esp_driver_i2c
     esp_video esp_timer esp_system XPowersLib esp_driver_ppa esp_mm
-    esp_driver_jpeg usb espressif__tinyusb
+    esp_driver_jpeg usb espressif__tinyusb fatfs wear_levelling
 )
 
 # USB 副屏源码可按模式条件编译（SRCS 在 sdkconfig 之后的第二阶段展开，允许 CONFIG_*）
@@ -24,6 +24,8 @@ if(CONFIG_APP_USB_SCREEN_MODE)
         "usb_screen/app_lcd.c"
         "usb_screen/app_hid.c"
         "usb_screen/app_touch.c"
+        "usb_screen/app_assets.c"
+        "usb_screen/app_msc.c"
         "usb_screen/usb_frame.c"
     )
     list(APPEND include_dirs "usb_screen" "usb_screen/tusb")
@@ -50,3 +52,7 @@ target_sources(${tusb_lib} PUBLIC "${CMAKE_CURRENT_LIST_DIR}/usb_screen/tusb/usb
 
 cmake_policy(SET CMP0079 NEW)
 target_link_libraries(${tusb_lib} PRIVATE ${COMPONENT_LIB})
+
+# assets 分区镜像：把 Windows 驱动安装包等文件打进 FAT（wear levelling）镜像，
+# 随 idf.py flash 一并烧录，PC 侧经 MSC 以 U 盘形式访问。
+fatfs_create_spiflash_image(assets "${PROJECT_DIR}/assets" FLASH_IN_PROJECT)

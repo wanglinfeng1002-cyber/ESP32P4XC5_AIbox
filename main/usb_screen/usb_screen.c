@@ -12,6 +12,9 @@
 #if CFG_TUD_HID
 #include "app_touch.h"
 #endif
+#if CFG_TUD_MSC
+#include "app_assets.h"
+#endif
 #include "esp_check.h"
 #include "esp_log.h"
 
@@ -24,6 +27,14 @@ esp_err_t usb_screen_start(esp_lcd_panel_handle_t panel,
 
     // 先准备显示层：vendor 接收任务收到帧后要用到 JPEG 解码器和 framebuffer。
     ESP_RETURN_ON_ERROR(app_lcd_init(panel), TAG, "显示层初始化失败");
+#if CFG_TUD_MSC
+    // 枚举前挂好 U 盘分区；失败不致命，MSC 会向 PC 报无介质。
+    esp_err_t assets_ret = app_assets_init();
+    if (assets_ret != ESP_OK) {
+        ESP_LOGW(TAG, "assets 分区挂载失败：原因=%s，U 盘功能不可用",
+                 esp_err_to_name(assets_ret));
+    }
+#endif
     ESP_RETURN_ON_ERROR(app_usb_init(), TAG, "USB 设备初始化失败");
 #if CFG_TUD_HID
     ESP_RETURN_ON_ERROR(app_hid_init(), TAG, "HID 报文层初始化失败");
