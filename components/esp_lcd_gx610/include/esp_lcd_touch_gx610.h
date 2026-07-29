@@ -18,7 +18,12 @@ extern "C" {
 
 #define GX610_TOUCH_I2C_ADDR         0x0C
 #define GX610_TOUCH_I2C_ADDR_ALT     0x14
-#define GX610_TOUCH_I2C_FREQ_HZ      100000
+/*
+ * TW31xx 支持 400 kHz。每个触摸事件要跑「16 字节事件头 + 18 字节载荷 + DONE 写」，
+ * 100 kHz 下单帧就要约 4.5 ms，是拖动手感发滞的主要来源；400 kHz 可压到 ~1.2 ms。
+ * 若 FPC 过长导致 CRC 失败率升高，把这里改回 100000 即可。
+ */
+#define GX610_TOUCH_I2C_FREQ_HZ      400000
 
 #define GX610_TOUCH_MAX_POINTS       10
 #define GX610_TOUCH_BUF_SIZE         64
@@ -68,6 +73,12 @@ typedef struct {
 typedef struct gx610_touch_dev *gx610_touch_handle_t;
 /* 回调在 GPIO ISR 中执行，只能调用 ISR-safe API，禁止直接调用 LVGL 或阻塞函数。 */
 typedef void (*gx610_touch_cb_t)(gx610_touch_handle_t handle, void *user_data);
+/*
+ * 完整多点数据回调：每个触摸帧调用一次（point_num=0 表示全部抬起）。
+ * 在驱动实时事件任务上下文执行（非 ISR），可用队列/互斥量，但阻塞会推迟
+ * 下一帧触摸事件的读取，不要做耗时操作。
+ */
+typedef void (*gx610_touch_data_cb_t)(const gx610_touch_data_t *data, void *user_data);
 
 esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
                           gx610_touch_handle_t *handle);
@@ -77,6 +88,9 @@ esp_err_t gx610_touch_read(gx610_touch_handle_t handle, gx610_touch_data_t *data
 esp_err_t gx610_touch_get_chip_id(gx610_touch_handle_t handle, uint16_t *chip_id);
 esp_err_t gx610_touch_register_cb(gx610_touch_handle_t handle,
                                   gx610_touch_cb_t callback, void *user_data);
+esp_err_t gx610_touch_register_data_cb(gx610_touch_handle_t handle,
+                                       gx610_touch_data_cb_t callback,
+                                       void *user_data);
 esp_err_t gx610_touch_set_swap_xy(gx610_touch_handle_t handle,
                                   bool swap_xy, bool mirror_x, bool mirror_y);
 bool gx610_touch_is_pressed(gx610_touch_handle_t handle);

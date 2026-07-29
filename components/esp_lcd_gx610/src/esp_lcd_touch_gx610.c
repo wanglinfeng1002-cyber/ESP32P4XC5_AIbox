@@ -27,6 +27,20 @@ static const char *TAG = "gx610_touch";
 #define TW31XX_REG_COMMAND          0x10FF
 #define TW31XX_COMMAND_DONE         0x01
 
+/*
+ * PON 事件的载荷就是厂家 techwin_get_info() 读的设备信息块（RAM2_DEV，240 字节）。
+ * 字段偏移取自厂家范例 tw31xx_raw.c:733-747。这里只读一次用于开机自报：
+ * 控制器自报的 max_x/max_y 是校核坐标范围的唯一权威依据；型号与固件/参数版本
+ * 是向屏厂反馈"这颗 TP 参数被配成单指"时必须附上的凭据。
+ */
+#define TW31XX_DEV_INFO_MIN_LEN     200
+#define TW31XX_DEV_INFO_OFF_IC_ID     0
+#define TW31XX_DEV_INFO_OFF_FW_VER    8
+#define TW31XX_DEV_INFO_OFF_PARAM_VER 12
+#define TW31XX_DEV_INFO_OFF_MAX_X    20
+#define TW31XX_DEV_INFO_OFF_MAX_Y    22
+#define TW31XX_DEV_INFO_OFF_MODEL    64
+
 #define TW31XX_EVENT_NONE           0
 #define TW31XX_EVENT_PON            4
 #define TW31XX_EVENT_TOUCH          5
@@ -39,9 +53,16 @@ static const char *TAG = "gx610_touch";
 #define TW31XX_I2C_PROBE_TIMEOUT_MS 1000
 #define TW31XX_READY_TIMEOUT_MS     6000
 #define TW31XX_READY_POLL_MS        100
-#define TW31XX_WORKER_WAIT_MS        1
+/*
+ * INTN 空闲（高电平）时只做兜底轮询：下降沿 ISR 会立刻用任务通知唤醒本任务，
+ * 20 ms 的超时仅用于补偿极小概率的漏中断，把空闲唤醒从 1000 次/秒降到 50 次/秒。
+ * INTN 仍为低时按 1 ms 连续取事件，保证拖动期间的最小延迟。
+ */
+#define TW31XX_IDLE_WAIT_MS         20
+#define TW31XX_BUSY_WAIT_MS          1
+/* 超时未收到新触摸事件且 INTN 已释放，判定为抬手，避免丢包导致的“卡按下”。 */
+#define TW31XX_RELEASE_TIMEOUT_MS   80
 #define TW31XX_INT_DIAG_TIMEOUT_MS 3000
-#define TW31XX_DIAG_MAX_EVENTS       10
 #define TW31XX_WORKER_STACK_SIZE  4096
 #define TW31XX_WORKER_PRIORITY       5
 #define TW31XX_WORKER_STOP_MS     1000
@@ -56,25 +77,30 @@ struct gx610_touch_dev {
     uint8_t i2c_addr;
     gx610_touch_cb_t callback;
     void *user_data;
+    gx610_touch_data_cb_t data_cb;      // 事件任务上下文的完整多点回调
+    void *data_cb_user;
+    /* bus_lock 只保护 I2C 事务；坐标缓存改用自旋锁，LVGL 读取不会被 I2C 阻塞。 */
     SemaphoreHandle_t lock;
+    portMUX_TYPE data_spinlock;
     TaskHandle_t worker_task;
     gx610_touch_data_t cached_data;
+    TickType_t last_event_tick;
     volatile bool worker_stop;
     bool first_point_logged;
     bool invalid_point_logged;
     bool i2c_driver_installed;
     bool isr_registered;
-    bool first_irq_logged;
-    bool first_read_logged;
     bool first_crc_failure_logged;
     bool reverse_crc_logged;
+    bool multi_point_logged;
     bool int_low_latched;
     bool int_level_fallback_pending;
-    bool first_level_fallback_logged;
     volatile uint32_t irq_count;
     uint32_t handled_irq_count;
     uint32_t crc_failure_count;
-    uint32_t diag_event_count;
+    uint16_t last_event_code;
+    uint16_t last_report_len;      // 上报形态诊断：上一帧的载荷长度
+    uint8_t last_report_id;        // 上报形态诊断：上一帧的首点 ID
     TickType_t last_crc_warning_tick;
     struct {
         uint8_t swap_xy: 1;
@@ -122,39 +148,39 @@ static uint16_t tw31xx_crc16(const uint8_t *data, size_t len)
     return (uint16_t)((crc << 8) | (crc >> 8));
 }
 
-static void tw31xx_log_diag_packet(uint32_t index, const char *name,
-                                   const uint8_t *data, size_t len)
+/* 坐标缓存的读写都在自旋锁内完成：拷贝不到 1 us，绝不会让 LVGL 等待 I2C。 */
+static void tw31xx_store_points(gx610_touch_handle_t handle,
+                                const gx610_touch_data_t *data)
 {
-    char hex[GX610_TOUCH_BUF_SIZE * 3] = {0};
-    size_t offset = 0;
+    const TickType_t now = xTaskGetTickCount();
 
-    for (size_t i = 0; i < len && offset < sizeof(hex); ++i) {
-        const int written = snprintf(&hex[offset], sizeof(hex) - offset,
-                                     "%s%02X", i == 0 ? "" : " ", data[i]);
-        if (written <= 0 || (size_t)written >= sizeof(hex) - offset) {
-            break;
-        }
-        offset += (size_t)written;
-    }
-
-    ESP_LOGI(TAG, "📊 诊断帧%lu %s（%u字节）：%s",
-             (unsigned long)index, name, (unsigned int)len, hex);
+    taskENTER_CRITICAL(&handle->data_spinlock);
+    handle->cached_data = *data;
+    handle->last_event_tick = now;
+    taskEXIT_CRITICAL(&handle->data_spinlock);
 }
 
-static void tw31xx_log_diag_crc(uint32_t index, const char *name,
-                                const uint8_t *data, size_t len)
+/*
+ * 抬手事件正常会由控制器上报 point_num=0；但若该帧 CRC 连续失败被丢弃，
+ * 缓存会一直停在按下状态。这里在 INTN 已释放且超时无新事件时兜底清零。
+ * 返回 true 表示确实清掉了残留按压（调用方需向数据回调补发一帧空数据）。
+ */
+static bool tw31xx_expire_stale_press(gx610_touch_handle_t handle)
 {
-    if (len < TW31XX_CRC_SIZE) {
-        return;
+    if (handle->int_gpio >= 0 && gpio_get_level(handle->int_gpio) == 0) {
+        return false;
     }
 
-    const uint16_t received = get_le16(&data[len - TW31XX_CRC_SIZE]);
-    const uint16_t calculated = tw31xx_crc16(data, len - TW31XX_CRC_SIZE);
-    const char *match = received == calculated ? "厂家序匹配" :
-                        received == swap_u16(calculated) ? "反向序匹配" : "不匹配";
-    ESP_LOGI(TAG,
-             "🧪 诊断帧%lu %s CRC：收到=0x%04X，计算=0x%04X，结果=%s",
-             (unsigned long)index, name, received, calculated, match);
+    const TickType_t now = xTaskGetTickCount();
+    bool cleared = false;
+    taskENTER_CRITICAL(&handle->data_spinlock);
+    if (handle->cached_data.point_num > 0 &&
+        now - handle->last_event_tick >= pdMS_TO_TICKS(TW31XX_RELEASE_TIMEOUT_MS)) {
+        memset(&handle->cached_data, 0, sizeof(handle->cached_data));
+        cleared = true;
+    }
+    taskEXIT_CRITICAL(&handle->data_spinlock);
+    return cleared;
 }
 
 static void IRAM_ATTR touch_isr(void *arg)
@@ -191,48 +217,6 @@ static esp_err_t tw31xx_probe_address(i2c_port_num_t port, uint8_t address)
         port, cmd, TW31XX_I2C_PROBE_TIMEOUT_MS / portTICK_PERIOD_MS);
     i2c_cmd_link_delete(cmd);
     return ret;
-}
-
-/* 直接移植自用户验证可用的 I2c_device_scan/main/main.c。 */
-static uint8_t tw31xx_full_bus_scan(i2c_port_num_t port)
-{
-    uint8_t address;
-    printf("扫描I2C总线...\n");
-
-    uint8_t devices_found = 0;
-
-    for (address = 1; address < 127; address++)
-    {
-        i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-        if (cmd == NULL) {
-            ESP_LOGE(TAG, "❌ 完整扫描创建 I2C 命令失败：地址=0x%02X", address);
-            break;
-        }
-        i2c_master_start(cmd);
-        i2c_master_write_byte(cmd, (address << 1) | I2C_MASTER_WRITE, true);
-        i2c_master_stop(cmd);
-
-        esp_err_t ret = i2c_master_cmd_begin(
-            port, cmd, TW31XX_I2C_PROBE_TIMEOUT_MS / portTICK_PERIOD_MS);
-        i2c_cmd_link_delete(cmd);
-
-        if (ret == ESP_OK)
-        {
-            printf("找到I2C设备，地址: 0x%02x\n", address);
-            devices_found++;
-        }
-    }
-
-    if (devices_found == 0)
-    {
-        printf("未找到I2C设备\n");
-    }
-    else
-    {
-        printf("扫描完成，共找到 %d 个设备\n", devices_found);
-    }
-
-    return devices_found;
 }
 
 static esp_err_t tw31xx_read(gx610_touch_handle_t handle, uint16_t reg,
@@ -374,6 +358,50 @@ static esp_err_t tw31xx_read_crc(gx610_touch_handle_t handle, uint16_t reg,
     return ret;
 }
 
+/*
+ * 解析并打印 PON 载荷里的设备信息块。开机只发生一次，失败不影响触摸工作。
+ * 厂家范例把这块信息用在 techwin_get_info()（校验固件 checksum），我们只做自报。
+ */
+static void tw31xx_log_device_info(gx610_touch_handle_t handle,
+                                   uint16_t address, uint16_t length)
+{
+    if (length < TW31XX_DEV_INFO_MIN_LEN + TW31XX_CRC_SIZE) {
+        return;
+    }
+
+    uint8_t *info = calloc(1, length);
+    if (!info) {
+        return;
+    }
+
+    if (tw31xx_read_crc(handle, address, info, length,
+                        TW31XX_I2C_RETRY_COUNT, false) == ESP_OK) {
+        /* 型号名是 127 字节定长区，非 ASCII 处截断，避免把二进制打进日志 */
+        char model[40] = {0};
+        for (size_t i = 0; i + 1 < sizeof(model); ++i) {
+            const uint8_t c = info[TW31XX_DEV_INFO_OFF_MODEL + i];
+            if (c < 0x20 || c > 0x7E) {
+                break;
+            }
+            model[i] = (char)c;
+        }
+
+        ESP_LOGI(TAG,
+                 "📋 TW31xx 设备信息：型号=\"%s\"，IC=0x%08lX，固件版本=0x%08lX，参数版本=0x%08lX",
+                 model,
+                 (unsigned long)get_le32(&info[TW31XX_DEV_INFO_OFF_IC_ID]),
+                 (unsigned long)get_le32(&info[TW31XX_DEV_INFO_OFF_FW_VER]),
+                 (unsigned long)get_le32(&info[TW31XX_DEV_INFO_OFF_PARAM_VER]));
+        ESP_LOGI(TAG,
+                 "📋 控制器自报触摸分辨率：%ux%u（驱动当前按 %ux%u 判定越界）",
+                 get_le16(&info[TW31XX_DEV_INFO_OFF_MAX_X]),
+                 get_le16(&info[TW31XX_DEV_INFO_OFF_MAX_Y]),
+                 handle->x_max, handle->y_max);
+    }
+
+    free(info);
+}
+
 static esp_err_t tw31xx_done(gx610_touch_handle_t handle)
 {
     const uint8_t done = TW31XX_COMMAND_DONE;
@@ -403,6 +431,9 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
     dev->flags.mirror_x = config->flags.mirror_x;
     dev->flags.mirror_y = config->flags.mirror_y;
     dev->flags.shared_reset = config->flags.shared_reset;
+
+    portMUX_TYPE data_spinlock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+    dev->data_spinlock = data_spinlock;
 
     dev->lock = xSemaphoreCreateMutex();
     if (!dev->lock) {
@@ -459,16 +490,10 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
     ESP_GOTO_ON_ERROR(i2c_driver_install(dev->i2c_port, I2C_MODE_MASTER, 0, 0, 0),
                       fail, TAG, "❌ 安装触摸 I2C 驱动失败");
     dev->i2c_driver_installed = true;
-    ESP_LOGI(TAG, "🔍 完整移植范例 I2C 初始化（端口=%d，SDA=%d，SCL=%d，频率=%luHz）",
-             dev->i2c_port, config->i2c_sda, config->i2c_scl, (unsigned long)freq);
-    ESP_LOGI(TAG, "🔍 I2C 空闲电平：SDA=%d，SCL=%d（正常应均为 1）",
-             gpio_get_level(config->i2c_sda), gpio_get_level(config->i2c_scl));
 
     if (dev->rst_gpio >= 0 && !dev->flags.shared_reset) {
         ESP_GOTO_ON_ERROR(gx610_touch_reset(dev), fail, TAG, "❌ 复位 TW31xx 失败");
     }
-
-    tw31xx_full_bus_scan(dev->i2c_port);
 
     /*
      * 厂家范例只定义 7 位地址 0x0C/0x14。当前 AIbox 独立扫描程序实测
@@ -486,8 +511,6 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
     const TickType_t ready_start = xTaskGetTickCount();
     uint32_t last_report_second = UINT32_MAX;
 
-    ESP_LOGI(TAG, "⏳ 等待 TW31xx 地址 0x0C/0x14 应答，最长 %d ms...",
-             TW31XX_READY_TIMEOUT_MS);
     do {
         const uint32_t elapsed_ms =
             (uint32_t)((xTaskGetTickCount() - ready_start) * portTICK_PERIOD_MS);
@@ -516,8 +539,6 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
             if (identify_ret == ESP_OK) {
                 chip_id = 0x3100 | raw_id[0];
                 if (tw31xx_chip_id_is_valid(raw_id[0])) {
-                    ESP_LOGI(TAG, "📌 TW31xx 标识原始值=%02X %02X，型号字节=0x%02X",
-                             raw_id[0], raw_id[1], raw_id[0]);
                     chip_id_valid = true;
                 } else {
                     ESP_LOGW(TAG,
@@ -566,19 +587,10 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
         dev->isr_registered = true;
         ESP_GOTO_ON_ERROR(gpio_intr_enable(dev->int_gpio), fail, TAG,
                           "❌ 启用触摸内部中断失败");
-        ESP_LOGI(TAG, "✅ 触摸地址确认后配置 INT=GPIO%d（无内部上下拉，低有效下降沿）",
-                 dev->int_gpio);
-        ESP_LOGI(TAG, "✅ TW31xx 下降沿中断捕获已启用");
-        const int initial_int_level = gpio_get_level(dev->int_gpio);
-        ESP_LOGI(TAG, "🔍 TW31xx INT 初始电平：GPIO%d=%d", dev->int_gpio,
-                  initial_int_level);
-        if (initial_int_level == 0) {
+        if (gpio_get_level(dev->int_gpio) == 0) {
             dev->int_low_latched = true;
             dev->int_level_fallback_pending = true;
             ESP_LOGW(TAG, "⚠️ GPIO%d 启动时已为低电平，事件任务启动后立即读取 0x0000",
-                     dev->int_gpio);
-        } else {
-            ESP_LOGI(TAG, "✅ GPIO%d 为高电平，仅监测 INT，不访问事件寄存器 0x0000",
                      dev->int_gpio);
         }
     }
@@ -691,24 +703,13 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
                         ESP_ERR_INVALID_ARG, TAG, "❌ 参数无效");
     memset(data, 0, sizeof(*data));
     *touch_event_updated = false;
+    handle->last_event_code = TW31XX_EVENT_NONE;
 
     /* 事件寄存器只能在 INT 锁存后读取，空闲轮询会使 TW3118 读窗口失步。 */
-    const uint32_t pending_irq_count = handle->irq_count;
-    const bool irq_signaled = pending_irq_count != handle->handled_irq_count;
-    const bool level_signaled = handle->int_level_fallback_pending;
-    const bool signaled = irq_signaled || level_signaled;
+    const bool irq_signaled = handle->irq_count != handle->handled_irq_count;
+    const bool signaled = irq_signaled || handle->int_level_fallback_pending;
     if (!signaled) {
         return ESP_OK;
-    }
-    if (!handle->first_irq_logged && irq_signaled) {
-        ESP_LOGI(TAG, "📌 已捕获首个 TW31xx INT 下降沿，计数=%lu",
-                  (unsigned long)pending_irq_count);
-        handle->first_irq_logged = true;
-    }
-    if (!handle->first_level_fallback_logged && level_signaled) {
-        ESP_LOGW(TAG, "⚠️ GPIO%d 已为低电平但下降沿 ISR 未锁存，使用厂家电平检查兜底",
-                 handle->int_gpio);
-        handle->first_level_fallback_logged = true;
     }
 
     if (xSemaphoreTake(handle->lock, pdMS_TO_TICKS(100)) != pdTRUE) {
@@ -717,8 +718,6 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
 
     uint8_t header[TW31XX_EVENT_HEADER_SIZE] = {0};
     uint8_t payload[GX610_TOUCH_BUF_SIZE] = {0};
-    bool diag_log = false;
-    uint32_t diag_index = 0;
     esp_err_t ret = tw31xx_read_crc(
         handle, TW31XX_REG_EVENT, header, sizeof(header),
         TW31XX_I2C_RETRY_COUNT, true);
@@ -730,20 +729,20 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
     const uint16_t event = get_le16(&header[0]);
     const uint16_t address = get_le16(&header[2]);
     const uint16_t length = get_le16(&header[4]);
-    if (handle->diag_event_count < TW31XX_DIAG_MAX_EVENTS) {
-        diag_index = ++handle->diag_event_count;
-        diag_log = true;
-        tw31xx_log_diag_packet(diag_index, "事件头", header, sizeof(header));
-        tw31xx_log_diag_crc(diag_index, "事件头", header, sizeof(header));
-        ESP_LOGI(TAG,
-                 "🧪 诊断帧%lu 事件：Event=%u，Address=0x%04X，Length=%u，GPIO%d=%d",
-                 (unsigned long)diag_index, event, address, length,
-                 handle->int_gpio, gpio_get_level(handle->int_gpio));
+    handle->last_event_code = event;
+
+    /*
+     * INTN 低电平兜底路径有可能在控制器还没把新事件写进 0x0000 时抢先读到，
+     * 此时事件号为 NONE。若照旧写 DONE，会把紧随其后的真实事件一起确认掉，
+     * 表现为拖动过程中偶发丢点，因此空事件必须直接返回。
+     */
+    if (event == TW31XX_EVENT_NONE) {
+        should_done = false;
+        goto finish;
     }
 
     if (event == TW31XX_EVENT_PON) {
-        ESP_LOGI(TAG, "✅ 已接收 TW31xx PON 事件（地址=0x%04X，长度=%u）",
-                 address, length);
+        tw31xx_log_device_info(handle, address, length);
     }
     if (event == TW31XX_EVENT_TOUCH) {
         if (length < TW31XX_TOUCH_INFO_SIZE + TW31XX_CRC_SIZE ||
@@ -756,20 +755,40 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
         }
 
         if (ret == ESP_OK) {
-            if (diag_log) {
-                tw31xx_log_diag_packet(diag_index, "触摸载荷", payload, length);
-                tw31xx_log_diag_crc(diag_index, "触摸载荷", payload, length);
-            }
             *touch_event_updated = true;
             const uint32_t screen_info = get_le32(&payload[0]);
-            uint8_t point_num = (screen_info >> 25) & 0x1F;
-            const size_t available_points =
+            const uint8_t scr_num = (screen_info >> 25) & 0x1F;
+
+            /*
+             * 点数以「报文长度」为准，不用 ScrInfo.ScrNum 裁剪。
+             * Length 是控制器自己写进事件头的，是报文里唯一无歧义的点数依据；
+             * 而 ScrNum 的语义（触点数 or 屏编号）厂家范例从未使用过——若它其实
+             * 是屏编号，拿它裁剪会把真实上报的第 2 点直接丢掉。每个触点自带的
+             * Stat 位已经能过滤未按下的点，不需要额外裁剪。
+             */
+            size_t point_num =
                 (length - TW31XX_TOUCH_INFO_SIZE - TW31XX_CRC_SIZE) / TW31XX_POINT_SIZE;
-            if (point_num > available_points) {
-                point_num = (uint8_t)available_points;
-            }
             if (point_num > GX610_TOUCH_MAX_POINTS) {
                 point_num = GX610_TOUCH_MAX_POINTS;
+            }
+            if (point_num > 1 && !handle->multi_point_logged) {
+                ESP_LOGI(TAG, "📌 控制器首次上报多点：%u 点（载荷长度=%u，ScrNum=%u）",
+                         (unsigned)point_num, length, scr_num);
+                handle->multi_point_logged = true;
+            }
+
+            /*
+             * 上报形态诊断：只在「报文长度」或「首点 ID」变化时打一行。
+             * 单指稳定按压不刷屏；双指若同帧上报则长度变化（18→22），
+             * 若分帧交替上报则首点 ID 变化——两种多点形态都能捕获。
+             */
+            const uint8_t first_id = point_num ?
+                (uint8_t)((get_le32(&payload[TW31XX_TOUCH_INFO_SIZE]) >> 26) & 0x1F) : 0xFF;
+            if (length != handle->last_report_len || first_id != handle->last_report_id) {
+                ESP_LOGI(TAG, "📐 上报形态：长度=%u → %u 点，ScrNum=%u，首点ID=%u",
+                         length, (unsigned)point_num, scr_num, first_id);
+                handle->last_report_len = length;
+                handle->last_report_id = first_id;
             }
 
             for (uint8_t i = 0; i < point_num; ++i) {
@@ -779,42 +798,52 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
                 const uint16_t raw_x = (raw >> 13) & 0x1FFF;
                 const uint16_t raw_y = raw & 0x1FFF;
                 const uint8_t id = (raw >> 26) & 0x1F;
-                if (diag_log) {
-                    ESP_LOGI(TAG,
-                             "🖱️ 诊断帧%lu 点%u：Raw=0x%08lX，X=%u，Y=%u，ID=%u，Stat=%u",
-                             (unsigned long)diag_index, i,
-                             (unsigned long)raw, raw_x, raw_y, id, pressed ? 1 : 0);
-                }
                 if (!pressed) {
                     continue;
                 }
 
                 uint16_t x = raw_x;
                 uint16_t y = raw_y;
-                if (!handle->first_point_logged) {
-                    ESP_LOGI(TAG, "📌 首个原始触摸点：X=%u，Y=%u，ID=%u", x, y, id);
-                    handle->first_point_logged = true;
-                }
-
                 if (handle->flags.swap_xy) {
                     const uint16_t tmp = x;
                     x = y;
                     y = tmp;
                 }
+
+                /*
+                 * 控制器上报分辨率与面板可能有 ±1 或整体缩放的偏差，边缘点直接丢弃
+                 * 会让屏幕四周变成死区。这里只在首次越界时告警（提示 swap/mirror
+                 * 配置可能不对），坐标一律夹紧到有效范围内继续上报。
+                 */
                 if (x >= handle->x_max || y >= handle->y_max) {
                     if (!handle->invalid_point_logged) {
                         ESP_LOGW(TAG,
-                                 "⚠️ 丢弃首个越界触摸点：X=%u，Y=%u，有效范围=%ux%u",
+                                 "⚠️ 触摸点越界已夹紧：X=%u，Y=%u，有效范围=%ux%u（若持续出现请检查 swap_xy/分辨率配置）",
                                  x, y, handle->x_max, handle->y_max);
                         handle->invalid_point_logged = true;
                     }
-                    continue;
+                    if (x >= handle->x_max) {
+                        x = handle->x_max - 1;
+                    }
+                    if (y >= handle->y_max) {
+                        y = handle->y_max - 1;
+                    }
                 }
+
                 if (handle->flags.mirror_x) {
                     x = handle->x_max - 1 - x;
                 }
                 if (handle->flags.mirror_y) {
                     y = handle->y_max - 1 - y;
+                }
+
+                if (!handle->first_point_logged) {
+                    ESP_LOGI(TAG,
+                             "📌 首个触摸点：原始 X=%u/Y=%u → 输出 X=%u/Y=%u（ID=%u，swap=%d，mirror=%d/%d，范围=%ux%u）",
+                             raw_x, raw_y, x, y, id, handle->flags.swap_xy,
+                             handle->flags.mirror_x, handle->flags.mirror_y,
+                             handle->x_max, handle->y_max);
+                    handle->first_point_logged = true;
                 }
 
                 gx610_touch_point_t *point = &data->points[data->point_num++];
@@ -831,14 +860,6 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
 finish:
     if (should_done) {
         const esp_err_t done_ret = tw31xx_done(handle);
-        if (diag_log && done_ret == ESP_OK) {
-            ESP_LOGI(TAG, "✅ 诊断帧%lu DONE：已写 0x10FF=0x01",
-                     (unsigned long)diag_index);
-            if (diag_index == TW31XX_DIAG_MAX_EVENTS) {
-                ESP_LOGI(TAG, "✅ 已完成前 %d 帧诊断输出，后续事件继续处理但不再打印原始包",
-                         TW31XX_DIAG_MAX_EVENTS);
-            }
-        }
         if (ret == ESP_OK) {
             ret = done_ret;
         }
@@ -853,44 +874,25 @@ finish:
 }
 
 /*
- * 使用任务通知立即响应 INTN 下降沿，并以 1 ms 周期检查 INTN 低电平，
- * 再通过共享样本向上层提供坐标。这里按厂家
- * _tpChkIntActive() 检查实际低电平作为漏中断兜底。INTN 为高时绝不访问
- * 事件寄存器，防止空闲轮询破坏事件读窗口。
+ * 事件驱动：INTN 下降沿 ISR 用任务通知立即唤醒本任务，空闲时长时间阻塞，
+ * 只有 INTN 仍为低（或已有未处理的中断计数）时才进入 1 ms 连续取事件节奏。
+ * 这里按厂家 _tpChkIntActive() 以实际低电平作为漏中断兜底。
+ * INTN 为高时绝不访问事件寄存器，防止空闲轮询破坏事件读窗口。
  */
 static void tw31xx_event_task(void *arg)
 {
     gx610_touch_handle_t handle = (gx610_touch_handle_t)arg;
     const TickType_t start_tick = xTaskGetTickCount();
     bool no_irq_logged = false;
-    ESP_LOGI(TAG,
-             "✅ TW31xx 实时事件任务已启动（GPIO%d 下降沿立即唤醒，1 ms 低电平监测）",
-             handle->int_gpio);
+    uint32_t empty_streak = 0;
 
     while (!handle->worker_stop) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(TW31XX_WORKER_WAIT_MS));
-        if (handle->worker_stop) {
-            break;
-        }
-
-        /*
-         * 厂家范例即使启用 ISR 也会检查 INTN 有效电平，处理 GPIO 中断标志
-         * 未置位但控制器已拉低 INTN 的情况。只在高到低状态变化时兜底一次，
-         * 不会在空闲高电平时读取 0x0000。
-         */
         const int int_level = handle->int_gpio >= 0 ?
-                              gpio_get_level(handle->int_gpio) : 1;
-        if (int_level != 0) {
-            handle->int_low_latched = false;
-        } else if (!handle->int_low_latched) {
-            handle->int_low_latched = true;
-            if (handle->irq_count == handle->handled_irq_count) {
-                handle->int_level_fallback_pending = true;
-            }
-        }
+                              gpio_get_level(handle->int_gpio) : 0;
+        const bool int_active = int_level == 0;
+        const bool irq_pending = handle->irq_count != handle->handled_irq_count;
 
         if (!no_irq_logged && handle->irq_count == 0 &&
-            !handle->first_level_fallback_logged &&
             xTaskGetTickCount() - start_tick >= pdMS_TO_TICKS(TW31XX_INT_DIAG_TIMEOUT_MS)) {
             ESP_LOGW(TAG,
                      "⚠️ %d ms 内 GPIO%d 无下降沿且当前电平=%d；若已触摸，请检查 INTN 与触摸供电",
@@ -898,16 +900,48 @@ static void tw31xx_event_task(void *arg)
             no_irq_logged = true;
         }
 
+        if (!int_active && !irq_pending) {
+            /* INTN 空闲：阻塞等待 ISR 通知，不再每毫秒空转唤醒。 */
+            handle->int_low_latched = false;
+            empty_streak = 0;
+            if (tw31xx_expire_stale_press(handle) && handle->data_cb) {
+                /* 兜底清掉的残留按压也要通知监听者，否则和弦会有音符卡住不放 */
+                const gx610_touch_data_t empty = {0};
+                handle->data_cb(&empty, handle->data_cb_user);
+            }
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(TW31XX_IDLE_WAIT_MS));
+            continue;
+        }
+
+        /* 控制器在连续事件之间可能不再产生新的下降沿，以电平为准补读一次。 */
+        if (int_active && !irq_pending) {
+            handle->int_level_fallback_pending = true;
+        }
+        handle->int_low_latched = int_active;
+
         gx610_touch_data_t event_data = {0};
         bool touch_event_updated = false;
         const esp_err_t ret = tw31xx_process_event(
             handle, &event_data, &touch_event_updated);
         if (ret == ESP_OK && touch_event_updated) {
-            if (xSemaphoreTake(handle->lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-                handle->cached_data = event_data;
-                xSemaphoreGive(handle->lock);
+            tw31xx_store_points(handle, &event_data);
+            if (handle->data_cb) {
+                handle->data_cb(&event_data, handle->data_cb_user);
             }
         }
+
+        /*
+         * INTN 若因硬件异常长期为低，控制器会一直回空事件；连续几次空读后
+         * 退回空闲节奏，避免把 I2C 总线和 CPU 全部占满。
+         */
+        if (handle->last_event_code == TW31XX_EVENT_NONE) {
+            empty_streak++;
+        } else {
+            empty_streak = 0;
+        }
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(empty_streak >= 3 ?
+                                               TW31XX_IDLE_WAIT_MS :
+                                               TW31XX_BUSY_WAIT_MS));
     }
 
     handle->worker_task = NULL;
@@ -918,16 +952,13 @@ esp_err_t gx610_touch_read(gx610_touch_handle_t handle, gx610_touch_data_t *data
 {
     ESP_RETURN_ON_FALSE(handle && data, ESP_ERR_INVALID_ARG, TAG, "❌ 参数无效");
 
-    if (!handle->first_read_logged) {
-        ESP_LOGI(TAG, "✅ LVGL 触摸读取回调已运行（读取实时任务缓存）");
-        handle->first_read_logged = true;
-    }
-
-    if (xSemaphoreTake(handle->lock, pdMS_TO_TICKS(20)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
+    /*
+     * 只取自旋锁，不与 I2C 事务共用互斥量：拖动期间事件任务持锁做 I2C 读写，
+     * 旧实现会让 LVGL 读回调超时返回 ESP_ERR_TIMEOUT，被上层当成抬手而断触。
+     */
+    taskENTER_CRITICAL(&handle->data_spinlock);
     *data = handle->cached_data;
-    xSemaphoreGive(handle->lock);
+    taskEXIT_CRITICAL(&handle->data_spinlock);
     return ESP_OK;
 }
 
@@ -957,6 +988,18 @@ esp_err_t gx610_touch_register_cb(gx610_touch_handle_t handle,
 
     handle->callback = callback;
     handle->user_data = user_data;
+    return ESP_OK;
+}
+
+esp_err_t gx610_touch_register_data_cb(gx610_touch_handle_t handle,
+                                       gx610_touch_data_cb_t callback,
+                                       void *user_data)
+{
+    ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "❌ 句柄无效");
+
+    /* 先写 user_data 再写函数指针：事件任务无锁读取，保证不会拿到半初始化的组合 */
+    handle->data_cb_user = user_data;
+    handle->data_cb = callback;
     return ESP_OK;
 }
 

@@ -24,6 +24,13 @@ extern "C" {
 #define LVGL_DEMO_BENCHMARK  0
 #endif
 
+// ====== 🎹 启动界面选择（LVGL_DEMO_BENCHMARK=1 时本开关无效）======
+// 1 = 条形屏桌面钢琴（ui_piano.c，为 1920x140 设计）
+// 0 = lv_demo_widgets
+#ifndef LVGL_APP_PIANO
+#define LVGL_APP_PIANO  1
+#endif
+
 // 用面板描述 + 已建好的面板句柄启动 LVGL（含触摸，触摸失败不影响显示），
 // 并加载 lv_demo_widgets。LVGL 刷新由 esp_lvgl_port 后台任务负责。
 esp_err_t lvgl_start(const lcd_panel_desc_t *panel_desc,

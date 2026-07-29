@@ -28,6 +28,18 @@ typedef struct {
     gpio_num_t rst;   // 无则填 GPIO_NUM_NC
 } lcd_touch_pins_t;
 
+// 原始多点触摸点（物理坐标，未做显示旋转；id 用于跨帧跟踪同一根手指）
+typedef struct {
+    uint16_t x;
+    uint16_t y;
+    uint8_t id;
+} lcd_touch_point_t;
+
+// 多点监听回调：每个触摸帧调用一次，count=0 表示全部抬起。
+// 在触摸驱动的事件任务上下文执行（非 ISR），可用队列/锁，但不要长时间阻塞。
+typedef void (*lcd_touch_listen_cb_t)(const lcd_touch_point_t *points, int count,
+                                      void *user_data);
+
 // 一块屏的完整描述
 typedef struct {
     const char *name;                 // 日志用名字
@@ -61,6 +73,11 @@ typedef struct {
     // ---- 触摸：创建并挂到 LVGL（非致命，失败仅无触摸）。无触摸填 NULL ----
     void (*touch_attach)(lv_display_t *disp, const lcd_touch_pins_t *pins,
                          uint32_t h_res, uint32_t v_res);
+
+    // ---- 可选：原始多点直连（绕过 LVGL 单指针 indev，供和弦类应用使用）。
+    //      LVGL pointer indev 是单指针模型，只会消费 points[0]；支持多点上报的
+    //      面板实现本函数把完整触点集合推给监听者。不支持填 NULL ----
+    esp_err_t (*touch_listen)(lcd_touch_listen_cb_t cb, void *user_data);
 } lcd_panel_desc_t;
 
 // 各屏在自己的 .c 里定义并导出

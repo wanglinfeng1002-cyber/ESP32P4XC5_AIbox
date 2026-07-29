@@ -7,5 +7,8 @@ dependencies:
   lvgl/lvgl: "9.5.0"
   espressif/esp_lvgl_port: "~2.7.0"
   espressif/esp_lcd_touch_gt911: "*"
+  # ES8389 音频 codec（钢琴发声）；必须开 CODEC_I2C_BACKWARD_COMPATIBLE，
+  # 否则它会拉起新版 i2c_master 驱动，与触摸的 legacy i2c 驱动冲突
+  espressif/esp_codec_dev: "~1.5.0"
   idf:
     version: ">=5.3"

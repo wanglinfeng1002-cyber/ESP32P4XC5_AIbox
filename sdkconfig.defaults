@@ -41,7 +41,8 @@ CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2
 CONFIG_LV_USE_DEMO_WIDGETS=y
 # 基准测试用（lvgl_demo.c 按 LVGL_DEMO_BENCHMARK 宏切换，默认仍跑 widgets）
 CONFIG_LV_USE_DEMO_BENCHMARK=y
-CONFIG_LV_USE_PERF_MONITOR=y
+# 右下角 FPS/CPU 悬浮层：日常界面关掉；跑 LVGL_DEMO_BENCHMARK 对比缓冲配置时再打开
+CONFIG_LV_USE_PERF_MONITOR=n
 CONFIG_LV_USE_SYSMON=y
 
 # PPA 硬件旋转：esp_lvgl_port 在 sw_rotate 且旋转角>0 时改用 P4 的 PPA 外设做旋转，
@@ -62,6 +63,12 @@ CONFIG_FREERTOS_HZ=1000
 # 超时导致 IDLE0 饿死 panic（范例即关闭 task_wdt）；timer 任务栈同步加大。
 CONFIG_ESP_TASK_WDT_EN=n
 CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096
+
+# ES8389 音频（钢琴发声）。⚠️ CODEC_I2C_BACKWARD_COMPATIBLE 必须为 y：
+# 触摸驱动用的是 legacy i2c 驱动，IDF 不允许 legacy 与 i2c_master 新驱动共存，
+# 关掉这项会在 codec 初始化时报 "CONFLICT! driver_ng ... legacy driver"。
+CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE=y
+CONFIG_CODEC_ES8389_SUPPORT=y
 
 # 日志走 USB-JTAG(COM82)，便于联机查看；如需 UART 控制台删除此行
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

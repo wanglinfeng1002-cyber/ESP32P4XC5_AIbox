@@ -30,9 +30,21 @@ static const char *TAG = "gx610_lcd";
 // ============ 触摸 I2C 端口 ============
 #define TP_I2C_PORT  I2C_NUM_0
 
+// ============ 触摸坐标方向 ============
+// TW3118 上报的原生坐标是「X 沿 1920 长边、Y 沿 140 短边」（实测原始点 X=1464,Y=7），
+// 而 LVGL indev 需要的是未旋转的物理竖屏坐标（x∈[0,140), y∈[0,1920)），
+// 所以必须 swap_xy=1。旋转 90° 由 LVGL 的 lv_display_rotate_point() 完成，驱动不参与。
+// 若实机发现某个轴方向相反：长边（LVGL 的 X）改 GX610_TP_MIRROR_Y，
+// 短边（LVGL 的 Y）改 GX610_TP_MIRROR_X。
+#define GX610_TP_SWAP_XY   1
+#define GX610_TP_MIRROR_X  0
+#define GX610_TP_MIRROR_Y  0
+
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
 static gx610_touch_handle_t s_gx610_touch = NULL;
 static bool s_gx610_touch_prepare_attempted = false;
+static lcd_touch_listen_cb_t s_touch_listen_cb = NULL;
+static void *s_touch_listen_user = NULL;
 
 static esp_err_t gx610_touch_prepare(const lcd_touch_pins_t *pins,
                                      uint32_t h_res, uint32_t v_res);
@@ -190,9 +202,9 @@ static esp_err_t gx610_touch_prepare(const lcd_touch_pins_t *pins,
         .x_max = h_res,
         .y_max = v_res,
         .flags = {
-            .swap_xy = 0,
-            .mirror_x = 0,
-            .mirror_y = 0,
+            .swap_xy = GX610_TP_SWAP_XY,
+            .mirror_x = GX610_TP_MIRROR_X,
+            .mirror_y = GX610_TP_MIRROR_Y,
             .shared_reset = 1,
         },
     };
@@ -205,6 +217,41 @@ static esp_err_t gx610_touch_prepare(const lcd_touch_pins_t *pins,
     }
     ESP_LOGI(TAG, "✅ GX610 触摸已在 LCD 共享复位完成后创建");
     return ESP_OK;
+}
+
+// 驱动事件任务上下文：把 TW31xx 的完整多点帧转成面板无关的 lcd_touch_point_t。
+// 坐标是物理竖屏坐标（x∈[0,140), y∈[0,1920)），旋转映射由监听者按显示状态处理。
+static void gx610_touch_data_forward(const gx610_touch_data_t *data, void *user_data)
+{
+    (void)user_data;
+    const lcd_touch_listen_cb_t cb = s_touch_listen_cb;
+    if (!cb) {
+        return;
+    }
+
+    lcd_touch_point_t points[GX610_TOUCH_MAX_POINTS];
+    int count = data->point_num;
+    if (count > GX610_TOUCH_MAX_POINTS) {
+        count = GX610_TOUCH_MAX_POINTS;
+    }
+    for (int i = 0; i < count; ++i) {
+        points[i].x = data->points[i].x;
+        points[i].y = data->points[i].y;
+        points[i].id = data->points[i].id;
+    }
+    cb(points, count, s_touch_listen_user);
+}
+
+// 多点直连注册（lcd_panel_desc_t.touch_listen）。触摸未创建成功时返回错误，
+// 调用方应退回 LVGL 单点路径。
+static esp_err_t gx610_touch_listen(lcd_touch_listen_cb_t cb, void *user_data)
+{
+    if (!s_gx610_touch) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_touch_listen_user = user_data;
+    s_touch_listen_cb = cb;
+    return gx610_touch_register_data_cb(s_gx610_touch, gx610_touch_data_forward, NULL);
 }
 
 static void gx610_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
@@ -248,4 +295,5 @@ const lcd_panel_desc_t lcd_panel_gx610_12in = {
     .lcd_init = gx610_lcd_init,
     .touch_prepare = gx610_touch_prepare,
     .touch_attach = gx610_touch_attach,
+    .touch_listen = gx610_touch_listen,
 };

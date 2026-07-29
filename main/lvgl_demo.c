@@ -9,8 +9,43 @@
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
 #include "demos/lv_demos.h"
+#include "piano_audio.h"
+#include "ui_piano.h"
 
 static const char *TAG = "lvgl";
+
+#if !LVGL_DEMO_BENCHMARK && LVGL_APP_PIANO
+// 把 UI 的音符事件转给发声引擎（只往队列丢消息，不阻塞；
+// 单点回退时在 LVGL 任务里跑，多点直连时在触摸事件任务里跑，两者都安全）
+static void piano_note_cb(int midi_note, bool on)
+{
+    if (on) {
+        piano_audio_note_on(midi_note);
+    } else {
+        piano_audio_note_off(midi_note);
+    }
+}
+
+// 触摸事件任务上下文：物理坐标 → LVGL 逻辑坐标（与 indev 用同一个旋转函数，
+// 只读显示的 rotation/分辨率，任意任务可调），再交给钢琴做几何命中。
+static void piano_touch_listener(const lcd_touch_point_t *points, int count,
+                                 void *user_data)
+{
+    lv_display_t *disp = user_data;
+    ui_piano_touch_t upts[10];
+    if (count > (int)(sizeof(upts) / sizeof(upts[0]))) {
+        count = sizeof(upts) / sizeof(upts[0]);
+    }
+    for (int i = 0; i < count; ++i) {
+        lv_point_t p = { .x = points[i].x, .y = points[i].y };
+        lv_display_rotate_point(disp, &p);
+        upts[i].x = (int16_t)p.x;
+        upts[i].y = (int16_t)p.y;
+        upts[i].id = points[i].id;
+    }
+    ui_piano_touch_update(upts, count);
+}
+#endif
 
 esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
                      esp_lcd_panel_handle_t panel,
@@ -92,19 +127,47 @@ esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
 #endif
             );
 
-    // 加载 demo（LVGL API 调用需加锁）
+    // 加载界面（LVGL API 调用需加锁）
     if (lvgl_port_lock(0)) {
 #if LVGL_DEMO_BENCHMARK
         lv_demo_benchmark();
+        const char *app_name = "lv_demo_benchmark";
+#elif LVGL_APP_PIANO
+        ui_piano_create(NULL);
+        // 发声非致命：ES8389 初始化失败只是没声音，键盘照常可用
+        if (piano_audio_init() == ESP_OK) {
+            ui_piano_set_note_cb(piano_note_cb);
+        } else {
+            ESP_LOGW(TAG, "⚠️ 钢琴发声初始化失败，仅显示键盘（无声）");
+        }
+        const char *app_name = "桌面钢琴 UI";
 #else
         lv_demo_widgets();
+        const char *app_name = "lv_demo_widgets";
 #endif
         lvgl_port_unlock();
-        ESP_LOGI(TAG, "✅ %s 已加载", LVGL_DEMO_BENCHMARK ? "lv_demo_benchmark" : "lv_demo_widgets");
+        ESP_LOGI(TAG, "✅ %s 已加载", app_name);
     } else {
         ESP_LOGE(TAG, "❌ lvgl_port_lock 失败");
         return ESP_FAIL;
     }
+
+#if !LVGL_DEMO_BENCHMARK && LVGL_APP_PIANO
+    // 面板支持原始多点上报时切到直连模式（和弦/多指刮奏）。
+    // 顺序：先注册监听（直连未启用前 ui_piano_touch_update 直接忽略，安全），
+    // 注册成功再启用直连；失败则保持 LVGL indev 单点路径。
+    if (pd->touch_listen) {
+        if (pd->touch_listen(piano_touch_listener, disp) == ESP_OK) {
+            if (lvgl_port_lock(0)) {
+                ui_piano_enable_direct_touch();
+                lvgl_port_unlock();
+            }
+            ESP_LOGI(TAG, "✅ 钢琴已切多点直连（和弦可用，绕过 LVGL 单指针 indev）");
+        } else {
+            ESP_LOGW(TAG, "⚠️ 多点直连注册失败，钢琴保持 LVGL 单点触摸");
+        }
+    }
+#endif
 
     return ESP_OK;
 }
