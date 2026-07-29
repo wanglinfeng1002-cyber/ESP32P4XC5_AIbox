@@ -101,6 +101,8 @@ struct gx610_touch_dev {
     uint16_t last_event_code;
     uint16_t last_report_len;      // 上报形态诊断：上一帧的载荷长度
     uint8_t last_report_id;        // 上报形态诊断：上一帧的首点 ID
+    uint8_t max_points_seen;       // 历史最大同帧触点数
+    volatile bool verbose;         // 逐帧逐点打印（纯驱动验证用）
     TickType_t last_crc_warning_tick;
     struct {
         uint8_t swap_xy: 1;
@@ -392,11 +394,20 @@ static void tw31xx_log_device_info(gx610_touch_handle_t handle,
                  (unsigned long)get_le32(&info[TW31XX_DEV_INFO_OFF_IC_ID]),
                  (unsigned long)get_le32(&info[TW31XX_DEV_INFO_OFF_FW_VER]),
                  (unsigned long)get_le32(&info[TW31XX_DEV_INFO_OFF_PARAM_VER]));
+        /*
+         * 控制器自报的是「变换前」的原生坐标上限，驱动的 x_max/y_max 是
+         * 「变换后」的面板坐标上限。swap_xy=1 时两者应交叉相等，直接判定给出
+         * 结论，避免把正常的交叉关系误读成配置不符。
+         */
+        const uint16_t dev_max_x = get_le16(&info[TW31XX_DEV_INFO_OFF_MAX_X]);
+        const uint16_t dev_max_y = get_le16(&info[TW31XX_DEV_INFO_OFF_MAX_Y]);
+        const bool consistent = handle->flags.swap_xy ?
+            (dev_max_x == handle->y_max && dev_max_y == handle->x_max) :
+            (dev_max_x == handle->x_max && dev_max_y == handle->y_max);
         ESP_LOGI(TAG,
-                 "📋 控制器自报触摸分辨率：%ux%u（驱动当前按 %ux%u 判定越界）",
-                 get_le16(&info[TW31XX_DEV_INFO_OFF_MAX_X]),
-                 get_le16(&info[TW31XX_DEV_INFO_OFF_MAX_Y]),
-                 handle->x_max, handle->y_max);
+                 "📋 控制器自报原生坐标上限：%ux%u；驱动输出范围：%ux%u（swap_xy=%d）→ %s",
+                 dev_max_x, dev_max_y, handle->x_max, handle->y_max,
+                 handle->flags.swap_xy, consistent ? "一致" : "⚠️ 不一致，请检查配置");
     }
 
     free(info);
@@ -776,6 +787,13 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
                          (unsigned)point_num, length, scr_num);
                 handle->multi_point_logged = true;
             }
+            if (point_num > handle->max_points_seen) {
+                handle->max_points_seen = (uint8_t)point_num;
+            }
+            if (handle->verbose) {
+                ESP_LOGI(TAG, "🧪 帧：Length=%u，ScrNum=%u，解析点数=%u",
+                         length, scr_num, (unsigned)point_num);
+            }
 
             /*
              * 上报形态诊断：只在「报文长度」或「首点 ID」变化时打一行。
@@ -798,6 +816,11 @@ static esp_err_t tw31xx_process_event(gx610_touch_handle_t handle,
                 const uint16_t raw_x = (raw >> 13) & 0x1FFF;
                 const uint16_t raw_y = raw & 0x1FFF;
                 const uint8_t id = (raw >> 26) & 0x1F;
+                /* 未按下的点也打印：抬起的第 2 指会以 Stat=0 出现，同样是信息 */
+                if (handle->verbose) {
+                    ESP_LOGI(TAG, "🧪   点%u：Raw=0x%08lX，ID=%u，X=%u，Y=%u，Stat=%u",
+                             i, (unsigned long)raw, id, raw_x, raw_y, pressed ? 1 : 0);
+                }
                 if (!pressed) {
                     continue;
                 }
@@ -989,6 +1012,18 @@ esp_err_t gx610_touch_register_cb(gx610_touch_handle_t handle,
     handle->callback = callback;
     handle->user_data = user_data;
     return ESP_OK;
+}
+
+esp_err_t gx610_touch_set_verbose(gx610_touch_handle_t handle, bool enable)
+{
+    ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "❌ 句柄无效");
+    handle->verbose = enable;
+    return ESP_OK;
+}
+
+uint8_t gx610_touch_get_max_points_seen(gx610_touch_handle_t handle)
+{
+    return handle ? handle->max_points_seen : 0;
 }
 
 esp_err_t gx610_touch_register_data_cb(gx610_touch_handle_t handle,

@@ -91,6 +91,10 @@ esp_err_t gx610_touch_register_cb(gx610_touch_handle_t handle,
 esp_err_t gx610_touch_register_data_cb(gx610_touch_handle_t handle,
                                        gx610_touch_data_cb_t callback,
                                        void *user_data);
+/* 逐帧逐点打印 Length/ScrNum/每点 ID·X·Y·Stat（纯驱动多点验证用，日志量大） */
+esp_err_t gx610_touch_set_verbose(gx610_touch_handle_t handle, bool enable);
+/* 自上电以来同帧解析到的最大触点数 */
+uint8_t gx610_touch_get_max_points_seen(gx610_touch_handle_t handle);
 esp_err_t gx610_touch_set_swap_xy(gx610_touch_handle_t handle,
                                   bool swap_xy, bool mirror_x, bool mirror_y);
 bool gx610_touch_is_pressed(gx610_touch_handle_t handle);
