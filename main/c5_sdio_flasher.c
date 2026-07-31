@@ -30,6 +30,7 @@
 
 static const char *TAG = "C5_SDIO_FLASH";
 
+#if CONFIG_P4_HOSTED_C5_FIRST_FLASH_ENABLE
 extern const uint8_t c5_bootloader_start[] asm("_binary_bootloader_bin_start");
 extern const uint8_t c5_bootloader_end[] asm("_binary_bootloader_bin_end");
 extern const uint8_t c5_partition_table_start[] asm("_binary_partition_table_bin_start");
@@ -82,6 +83,7 @@ static const char *loader_error_name(esp_loader_error_t error)
         return "未知错误";
     }
 }
+#endif // CONFIG_P4_HOSTED_C5_FIRST_FLASH_ENABLE
 
 static esp_err_t configure_output_level(gpio_num_t gpio, uint32_t level, const char *name)
 {
@@ -121,6 +123,7 @@ esp_err_t c5_release_normal_boot(void)
 #endif
 }
 
+#if CONFIG_P4_HOSTED_C5_FIRST_FLASH_ENABLE
 static esp_err_t reset_c5_into_normal_boot(void)
 {
     esp_err_t err = c5_release_normal_boot();
@@ -234,6 +237,7 @@ static esp_err_t save_flash_marker(nvs_handle_t handle)
     }
     return err;
 }
+#endif // CONFIG_P4_HOSTED_C5_FIRST_FLASH_ENABLE
 
 esp_err_t c5_sdio_flash_if_needed(bool *did_flash)
 {

@@ -2,10 +2,15 @@ menu "ESP32P4 Hosted WiFi 扫描 Host"
 
     config P4_HOSTED_C5_FIRST_FLASH_ENABLE
         bool "启用 P4 通过 SDIO 首次烧录 C5"
-        default y
+        default n
         help
             P4 启动时检查本机 NVS 烧录标记。标记不存在时，将内嵌的
             ESP-Hosted 2.12.9 四段固件写入 C5，并在 MD5 校验通过后记录标记。
+
+            当前硬件默认关闭（方案A）：本板 C5 的 GPIO25/MTDI 采样沿 strap
+            悬空，ROM SDIO 下载模式无法建立通讯（runtime SDIO 正常）。
+            空片 C5 请通过 U14 排针用 UART 烧录底固件，后续升级走 Hosted OTA。
+            硬件改版固定 strap 后可重新打开此选项。
 
     config P4_HOSTED_C5_FORCE_FLASH
         bool "每次启动都强制重新烧录 C5"

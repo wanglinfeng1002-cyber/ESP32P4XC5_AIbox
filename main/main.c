@@ -16,6 +16,7 @@
 #include "nvs_flash.h"
 
 #include "c5_sdio_flasher.h"
+#include "sd_scanner.h"
 
 static const char *TAG = "P4_HOST_WIFI";
 
@@ -218,12 +219,15 @@ void app_main(void)
 
     ESP_ERROR_CHECK(init_nvs());
 
+    // 方案A：ROM SDIO 首刷在本硬件不可用（C5 GPIO25/MTDI 采样沿 strap 悬空），
+    // 默认关闭首刷，c5_sdio_flash_if_needed 只负责把 C5 BOOT/GPIO28 释放为高。
+    // 空片 C5 经 U14 排针用 UART 烧录底固件，后续升级走 Hosted OTA。
+    // 即使打开首刷且失败，也只警告并继续：C5 里可能已有可用固件。
     bool c5_was_flashed = false;
     esp_err_t err = c5_sdio_flash_if_needed(&c5_was_flashed);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "C5 首次 SDIO 烧录流程失败：%s", esp_err_to_name(err));
-        ESP_LOGW(TAG, "未启动 ESP-Hosted；修复硬件后重新上电，P4 会再次尝试烧录");
-        return;
+        ESP_LOGW(TAG, "C5 SDIO 首刷未完成：%s；继续尝试连接 C5 上已有的固件"
+                      "（空片请通过 U14 排针用 UART 烧录）", esp_err_to_name(err));
     }
     if (c5_was_flashed) {
         ESP_LOGI(TAG, "C5 首次固件烧录成功，开始切换到 ESP-Hosted SDIO Host");
@@ -256,6 +260,17 @@ void app_main(void)
     if (start_wifi_remote_once() != ESP_OK) {
         ESP_LOGW(TAG, "Hosted WiFi 启动失败，程序停止。");
         return;
+    }
+
+    // ESP32-P4 的 SDMMC Host 由两个硬件 Slot 共享：
+    // Slot 1 连接 C5 Hosted SDIO，Slot 0 连接 SD 卡。先启动 Hosted 再挂载
+    // SD 卡，卸载时靠 DEINIT_ARG 只释放 Slot 0，不影响 Slot 1。
+    err = sd_scanner_init_and_scan();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "⚠️ SD卡 Slot 0 初始化或扫描失败：%s；Hosted WiFi Slot 1 继续运行",
+                 esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "✅ SD卡 Slot 0 已挂载，正在与 Hosted WiFi Slot 1 共享 SDMMC Host");
     }
 
     BaseType_t created = xTaskCreate(wifi_scan_task,
