@@ -3,7 +3,7 @@
 #include "esp_check.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "driver/i2c.h"
+#include "driver/i2c_master.h"
 #include "driver/gpio.h"
 #include "esp_lcd_touch_ft6336u.h"
 
@@ -58,7 +58,8 @@ static const char *TAG = "FT6336U";
  * @brief FT6336U驱动实例结构体
  */
 struct esp_touch_ft6336u_s {
-    i2c_port_t i2c_num;                          /*!< I2C端口号 */
+    i2c_master_bus_handle_t i2c_bus;             /*!< 新版 i2c_master 总线（本驱动创建） */
+    i2c_master_dev_handle_t i2c_dev;             /*!< 触摸设备句柄 */
     uint8_t device_address;                      /*!< 设备I2C地址 */
     esp_touch_ft6336u_config_t config;          /*!< 触摸配置 */
     uint8_t touch_points;                        /*!< 当前触摸点数 */
@@ -66,17 +67,11 @@ struct esp_touch_ft6336u_s {
 };
 
 /**
- * @brief I2C设备扫描函数
+ * @brief I2C设备扫描函数（新版驱动 probe：波形等价于旧版空写事务）
  */
 static esp_err_t ft6336u_i2c_scan(esp_touch_ft6336u_handle_t handle, uint8_t address)
 {
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (address << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_stop(cmd);
-    esp_err_t ret = i2c_master_cmd_begin(handle->i2c_num, cmd, pdMS_TO_TICKS(100));
-    i2c_cmd_link_delete(cmd);
-    return ret;
+    return i2c_master_probe(handle->i2c_bus, address, 100);
 }
 
 /**
@@ -84,27 +79,13 @@ static esp_err_t ft6336u_i2c_scan(esp_touch_ft6336u_handle_t handle, uint8_t add
  */
 static esp_err_t ft6336u_i2c_write(esp_touch_ft6336u_handle_t handle, uint8_t reg_addr, uint8_t *data, size_t len)
 {
-    ESP_RETURN_ON_FALSE(handle && data, ESP_ERR_INVALID_ARG, TAG, "无效参数");
+    ESP_RETURN_ON_FALSE(handle && data && handle->i2c_dev, ESP_ERR_INVALID_ARG, TAG, "无效参数");
+    ESP_RETURN_ON_FALSE(len + 1 <= 16, ESP_ERR_INVALID_SIZE, TAG, "写入数据过长");
 
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    ESP_RETURN_ON_FALSE(cmd, ESP_ERR_NO_MEM, TAG, "创建I2C命令失败");
-    
-    esp_err_t result = ESP_OK;
-    
-    // 写入寄存器地址和数据
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (handle->device_address << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write_byte(cmd, reg_addr, true);
-    
-    for (size_t i = 0; i < len; i++) {
-        i2c_master_write_byte(cmd, data[i], true);
-    }
-    i2c_master_stop(cmd);
-    
-    result = i2c_master_cmd_begin(handle->i2c_num, cmd, pdMS_TO_TICKS(1000));
-    i2c_cmd_link_delete(cmd);
-    
-    return result;
+    uint8_t buffer[16];
+    buffer[0] = reg_addr;
+    memcpy(&buffer[1], data, len);
+    return i2c_master_transmit(handle->i2c_dev, buffer, len + 1, FT6336U_TIMEOUT_MS);
 }
 
 /**
@@ -112,32 +93,10 @@ static esp_err_t ft6336u_i2c_write(esp_touch_ft6336u_handle_t handle, uint8_t re
  */
 static esp_err_t ft6336u_i2c_read(esp_touch_ft6336u_handle_t handle, uint8_t reg_addr, uint8_t *data, size_t len)
 {
-    ESP_RETURN_ON_FALSE(handle && data, ESP_ERR_INVALID_ARG, TAG, "无效参数");
+    ESP_RETURN_ON_FALSE(handle && data && handle->i2c_dev, ESP_ERR_INVALID_ARG, TAG, "无效参数");
 
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    ESP_RETURN_ON_FALSE(cmd, ESP_ERR_NO_MEM, TAG, "创建I2C命令失败");
-    
-    esp_err_t result = ESP_OK;
-    
-    // 写入寄存器地址
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (handle->device_address << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write_byte(cmd, reg_addr, true);
-    
-    // 重新开始读取数据 
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (handle->device_address << 1) | I2C_MASTER_READ, true);
-    
-    if (len > 1) {
-        i2c_master_read(cmd, data, len - 1, I2C_MASTER_ACK);
-    }
-    i2c_master_read_byte(cmd, data + len - 1, I2C_MASTER_NACK);
-    i2c_master_stop(cmd);
-    
-    result = i2c_master_cmd_begin(handle->i2c_num, cmd, pdMS_TO_TICKS(1000));
-    i2c_cmd_link_delete(cmd);
-    
-    return result;
+    return i2c_master_transmit_receive(handle->i2c_dev, &reg_addr, 1,
+                                       data, len, FT6336U_TIMEOUT_MS);
 }
 
 esp_err_t esp_touch_ft6336u_new(const esp_touch_ft6336u_i2c_config_t *i2c_config,
@@ -154,35 +113,29 @@ esp_err_t esp_touch_ft6336u_new(const esp_touch_ft6336u_i2c_config_t *i2c_config
     ESP_RETURN_ON_FALSE(ft6336u, ESP_ERR_NO_MEM, TAG, "内存分配失败");
 
     // 保存配置
-    ft6336u->i2c_num = i2c_config->i2c_num;
     ft6336u->device_address = i2c_config->device_address;
     memcpy(&ft6336u->config, touch_config, sizeof(esp_touch_ft6336u_config_t));
 
-    // 配置I2C (如果还未安装)
-    i2c_config_t conf = {
-        .mode = I2C_MODE_MASTER,
+    // 🆕 新版 i2c_master 驱动：本驱动创建并持有总线 + 设备句柄
+    const i2c_master_bus_config_t bus_cfg = {
+        .i2c_port = i2c_config->i2c_num,
         .sda_io_num = i2c_config->sda_gpio_num,
         .scl_io_num = i2c_config->scl_gpio_num,
-        .sda_pullup_en = GPIO_PULLUP_ENABLE,
-        .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = i2c_config->i2c_clk_hz,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
     };
-    
-    // 尝试配置I2C参数
-    ret = i2c_param_config(ft6336u->i2c_num, &conf);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "I2C参数配置失败，可能已配置: %s", esp_err_to_name(ret));
-    }
-    
-    // 尝试安装I2C驱动，如果已安装则跳过
-    ret = i2c_driver_install(ft6336u->i2c_num, conf.mode, 0, 0, 0);
-    if (ret == ESP_ERR_INVALID_STATE) {
-        ESP_LOGI(TAG, "I2C驱动已安装，复用现有驱动");
-    } else if (ret != ESP_OK) {
-        ESP_GOTO_ON_ERROR(ret, err, TAG, "I2C驱动安装失败");
-    } else {
-        ESP_LOGI(TAG, "I2C驱动安装成功");
-    }
+    ESP_GOTO_ON_ERROR(i2c_new_master_bus(&bus_cfg, &ft6336u->i2c_bus), err, TAG,
+                      "创建I2C总线失败");
+
+    const i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = i2c_config->device_address,
+        .scl_speed_hz = i2c_config->i2c_clk_hz ? i2c_config->i2c_clk_hz : 400000,
+    };
+    ESP_GOTO_ON_ERROR(i2c_master_bus_add_device(ft6336u->i2c_bus, &dev_cfg,
+                                                &ft6336u->i2c_dev),
+                      err, TAG, "挂载I2C设备失败");
 
     // 配置GPIO
     if (ft6336u->config.rst_gpio_num >= 0) {
@@ -241,6 +194,12 @@ esp_err_t esp_touch_ft6336u_new(const esp_touch_ft6336u_i2c_config_t *i2c_config
 
 err:
     if (ft6336u) {
+        if (ft6336u->i2c_dev) {
+            i2c_master_bus_rm_device(ft6336u->i2c_dev);
+        }
+        if (ft6336u->i2c_bus) {
+            i2c_del_master_bus(ft6336u->i2c_bus);
+        }
         free(ft6336u);
     }
     return ret;
@@ -250,8 +209,12 @@ esp_err_t esp_touch_ft6336u_del(esp_touch_ft6336u_handle_t handle)
 {
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "无效句柄");
 
-    // 注意：不卸载I2C驱动，因为可能被其他组件使用
-    ESP_LOGI(TAG, "FT6336U触摸驱动删除（保留I2C驱动）");
+    if (handle->i2c_dev) {
+        i2c_master_bus_rm_device(handle->i2c_dev);
+    }
+    if (handle->i2c_bus) {
+        i2c_del_master_bus(handle->i2c_bus);
+    }
 
     // 释放内存
     free(handle);

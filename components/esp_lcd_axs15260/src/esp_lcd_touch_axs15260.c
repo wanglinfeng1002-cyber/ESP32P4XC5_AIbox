@@ -143,16 +143,18 @@ static bool touch_record_invalid(axs15260_touch_handle_t handle, const char *rea
                                  const uint8_t *buf)
 {
     handle->invalid_count++;
+    /* 非法帧是空闲抖动的常态，丢弃即可，不必刷屏；只在 DEBUG 级别保留细节，
+     * 真正的异常（累计到 ESD 阈值触发恢复）仍会在下方按 WARN 打印。 */
     if (handle->invalid_count <= 3 || (handle->invalid_count % 10) == 0) {
         if (buf) {
-            ESP_LOGW(TAG,
-                     "⚠️ 丢弃触摸非法帧 #%u，原因: %s，原始数据: "
+            ESP_LOGD(TAG,
+                     "丢弃触摸非法帧 #%u，原因: %s，原始数据: "
                      "%02X %02X %02X %02X %02X %02X %02X %02X",
                      handle->invalid_count, reason,
                      buf[0], buf[1], buf[2], buf[3],
                      buf[4], buf[5], buf[6], buf[7]);
         } else {
-            ESP_LOGW(TAG, "⚠️ 触摸读取异常 #%u，原因: %s",
+            ESP_LOGD(TAG, "触摸读取异常 #%u，原因: %s",
                      handle->invalid_count, reason);
         }
     }

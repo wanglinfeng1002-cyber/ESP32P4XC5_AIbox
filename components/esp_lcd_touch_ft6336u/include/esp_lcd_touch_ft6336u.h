@@ -12,7 +12,7 @@
 #pragma once
 
 #include "esp_err.h"
-#include "driver/i2c.h"
+#include "driver/i2c_types.h"
 #include "driver/gpio.h"
 
 #ifdef __cplusplus

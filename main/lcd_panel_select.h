@@ -19,8 +19,17 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9366_10_1in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365_10_1in
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7703_4in
-#define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in
+// #define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_1in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_76in
-// #define LCD_PANEL_ACTIVE   lcd_panel_axs15260_6_2in
+#define LCD_PANEL_ACTIVE   lcd_panel_axs15260_6_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in
+
+// ====== 🎹 面板身份自动判定（勿手改）======
+// 钢琴 demo 是为 12 寸条形屏(1920x140)设计的，仅在选中 gx610 时启用；
+// 其余面板默认加载 lv_demo_widgets。原理：token 拼接命中下面的 =1 宏，
+// 未命中的面板拼出未定义标识符，#if 中按 0 处理。
+#define _LCD_PANEL_TOKEN_lcd_panel_gx610_12in 1
+#define _LCD_PANEL_IS_GX610_2(t) _LCD_PANEL_TOKEN_##t
+#define _LCD_PANEL_IS_GX610_1(t) _LCD_PANEL_IS_GX610_2(t)
+#define LCD_PANEL_ACTIVE_IS_GX610 _LCD_PANEL_IS_GX610_1(LCD_PANEL_ACTIVE)

@@ -64,10 +64,11 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_ESP_TASK_WDT_EN=n
 CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096
 
-# ES8389 音频（钢琴发声）。⚠️ CODEC_I2C_BACKWARD_COMPATIBLE 必须为 y：
-# 触摸驱动用的是 legacy i2c 驱动，IDF 不允许 legacy 与 i2c_master 新驱动共存，
-# 关掉这项会在 codec 初始化时报 "CONFLICT! driver_ng ... legacy driver"。
-CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE=y
+# ES8389 音频（钢琴发声）。🆕 全仓已统一新版 i2c_master 驱动
+# （GX610/FT6336U/AXS15260 触摸 + codec 全部走 bus_handle），
+# CODEC_I2C_BACKWARD_COMPATIBLE 必须为 n，否则与新驱动冲突 abort。
+# 旧注释（必须为 y）作废：
+CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE=n
 CONFIG_CODEC_ES8389_SUPPORT=y
 
 # 日志走 USB-JTAG(COM82)，便于联机查看；如需 UART 控制台删除此行

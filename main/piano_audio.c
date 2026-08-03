@@ -21,7 +21,8 @@
 #include <math.h>
 #include <string.h>
 
-#include "driver/i2c.h"
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "esp_check.h"
 #include "esp_log.h"
@@ -45,10 +46,9 @@ static const char *TAG = "piano_audio";
 #define AUDIO_I2S_GPIO_WS     GPIO_NUM_10   // I2S_WS
 #define AUDIO_I2S_GPIO_DOUT   GPIO_NUM_9    // I2S_DO：P4 → 功放
 
-// ES8389 控制口挂在 GPIO7/8。触摸已经用 legacy i2c 驱动占了 I2C_NUM_0，
-// 这里改用 I2C_NUM_1（P4 的 I2C 引脚可任意映射，端口号换了不影响硬件），
-// 且 sdkconfig 要开 CODEC_I2C_BACKWARD_COMPATIBLE，
-// 否则 esp_codec_dev 会拉起新版 i2c_master 驱动与触摸的 legacy 驱动冲突。
+// ES8389 控制口挂在 GPIO7/8，独占 I2C_NUM_1（触摸占 I2C_NUM_0，互不相干）。
+// 🆕 全仓已统一新版 i2c_master 驱动（含 GX610/FT6336U/AXS15260 触摸），
+// CODEC_I2C_BACKWARD_COMPATIBLE 必须为 n，esp_codec_dev 走 bus_handle。
 #define AUDIO_CODEC_I2C_PORT  I2C_NUM_1
 #define AUDIO_CODEC_I2C_SDA   GPIO_NUM_7    // I2C_SDA0
 #define AUDIO_CODEC_I2C_SCL   GPIO_NUM_8    // I2C_SCL0
@@ -342,24 +342,22 @@ static void piano_audio_pa_enable(bool on)
     }
 }
 
+static i2c_master_bus_handle_t s_codec_i2c_bus;
+
 static esp_err_t piano_audio_i2c_init(void)
 {
-    const i2c_config_t cfg = {
-        .mode = I2C_MODE_MASTER,
-        .sda_io_num = AUDIO_CODEC_I2C_SDA,
-        .scl_io_num = AUDIO_CODEC_I2C_SCL,
-        .sda_pullup_en = GPIO_PULLUP_ENABLE,
-        .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = AUDIO_CODEC_I2C_FREQ,
-    };
-    ESP_RETURN_ON_ERROR(i2c_param_config(AUDIO_CODEC_I2C_PORT, &cfg), TAG,
-                        "❌ 配置 codec I2C 失败");
-    const esp_err_t ret = i2c_driver_install(AUDIO_CODEC_I2C_PORT, I2C_MODE_MASTER, 0, 0, 0);
-    if (ret == ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "⚠️ codec I2C 端口 %d 已被安装，复用现有驱动", AUDIO_CODEC_I2C_PORT);
+    if (s_codec_i2c_bus) {
         return ESP_OK;
     }
-    return ret;
+    const i2c_master_bus_config_t cfg = {
+        .i2c_port = AUDIO_CODEC_I2C_PORT,
+        .sda_io_num = AUDIO_CODEC_I2C_SDA,
+        .scl_io_num = AUDIO_CODEC_I2C_SCL,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    return i2c_new_master_bus(&cfg, &s_codec_i2c_bus);
 }
 
 esp_err_t piano_audio_init(void)
@@ -390,6 +388,7 @@ esp_err_t piano_audio_init(void)
     audio_codec_i2c_cfg_t i2c_cfg = {
         .port = AUDIO_CODEC_I2C_PORT,
         .addr = ES8389_CODEC_DEFAULT_ADDR,
+        .bus_handle = s_codec_i2c_bus,  /* 🆕 新版驱动模式下必填，缺省会 INVALID_ARG */
     };
     const audio_codec_ctrl_if_t *ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
     ESP_RETURN_ON_FALSE(ctrl_if, ESP_FAIL, TAG,

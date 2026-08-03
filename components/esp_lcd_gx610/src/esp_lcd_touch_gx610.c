@@ -16,7 +16,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "driver/gpio.h"
-#include "driver/i2c.h"
+#include "driver/i2c_master.h"
 
 #include "esp_lcd_touch_gx610.h"
 
@@ -69,7 +69,9 @@ static const char *TAG = "gx610_touch";
 #define TW31XX_I2C_EN_PIN           GPIO_NUM_NC
 
 struct gx610_touch_dev {
-    i2c_port_num_t i2c_port;
+    i2c_master_bus_handle_t i2c_bus;    /* 新版 i2c_master 总线（本驱动创建并持有） */
+    i2c_master_dev_handle_t i2c_dev;    /* 探测到地址后挂载的设备句柄 */
+    uint32_t i2c_freq_hz;
     gpio_num_t rst_gpio;
     gpio_num_t int_gpio;
     uint16_t x_max;
@@ -88,7 +90,6 @@ struct gx610_touch_dev {
     volatile bool worker_stop;
     bool first_point_logged;
     bool invalid_point_logged;
-    bool i2c_driver_installed;
     bool isr_registered;
     bool first_crc_failure_logged;
     bool reverse_crc_logged;
@@ -204,21 +205,12 @@ static void IRAM_ATTR touch_isr(void *arg)
 }
 
 /*
- * 使用与独立 I2C 扫描程序相同的地址事务。该扫描程序已在本板 GPIO28/29
- * 实测发现 0x0C 和 0x34，可避免把新旧 I2C 驱动探测行为差异混入硬件判断。
+ * 地址探测改用新版驱动的 i2c_master_probe：与旧版"空写事务"在总线上的
+ * 波形等价（START + 地址 + STOP），实测行为一致。
  */
-static esp_err_t tw31xx_probe_address(i2c_port_num_t port, uint8_t address)
+static esp_err_t tw31xx_probe_address(i2c_master_bus_handle_t bus, uint8_t address)
 {
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    ESP_RETURN_ON_FALSE(cmd, ESP_ERR_NO_MEM, TAG, "❌ 创建 I2C 探测命令失败");
-
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (address << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_stop(cmd);
-    const esp_err_t ret = i2c_master_cmd_begin(
-        port, cmd, TW31XX_I2C_PROBE_TIMEOUT_MS / portTICK_PERIOD_MS);
-    i2c_cmd_link_delete(cmd);
-    return ret;
+    return i2c_master_probe(bus, address, TW31XX_I2C_PROBE_TIMEOUT_MS);
 }
 
 static esp_err_t tw31xx_read(gx610_touch_handle_t handle, uint16_t reg,
@@ -226,26 +218,12 @@ static esp_err_t tw31xx_read(gx610_touch_handle_t handle, uint16_t reg,
 {
     ESP_RETURN_ON_FALSE(handle && data && len > 0, ESP_ERR_INVALID_ARG,
                         TAG, "❌ TW31xx I2C 读取参数无效");
+    ESP_RETURN_ON_FALSE(handle->i2c_dev, ESP_ERR_INVALID_STATE,
+                        TAG, "❌ TW31xx I2C 设备尚未挂载");
 
     const uint8_t reg_addr[2] = {(uint8_t)(reg >> 8), (uint8_t)reg};
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    ESP_RETURN_ON_FALSE(cmd, ESP_ERR_NO_MEM, TAG, "❌ 创建 I2C 读取命令失败");
-
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (handle->i2c_addr << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write(cmd, reg_addr, sizeof(reg_addr), true);
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (handle->i2c_addr << 1) | I2C_MASTER_READ, true);
-    if (len > 1) {
-        i2c_master_read(cmd, data, len - 1, I2C_MASTER_ACK);
-    }
-    i2c_master_read_byte(cmd, &data[len - 1], I2C_MASTER_NACK);
-    i2c_master_stop(cmd);
-
-    const esp_err_t ret = i2c_master_cmd_begin(
-        handle->i2c_port, cmd, pdMS_TO_TICKS(TW31XX_I2C_TIMEOUT_MS));
-    i2c_cmd_link_delete(cmd);
-    return ret;
+    return i2c_master_transmit_receive(handle->i2c_dev, reg_addr, sizeof(reg_addr),
+                                       data, len, TW31XX_I2C_TIMEOUT_MS);
 }
 
 static esp_err_t tw31xx_read_chip_id_raw(gx610_touch_handle_t handle, uint8_t raw_id[2])
@@ -267,18 +245,10 @@ static esp_err_t tw31xx_write(gx610_touch_handle_t handle, uint16_t reg,
     uint8_t buffer[GX610_TOUCH_BUF_SIZE] = {(uint8_t)(reg >> 8), (uint8_t)reg};
     memcpy(&buffer[2], data, len);
 
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    ESP_RETURN_ON_FALSE(cmd, ESP_ERR_NO_MEM, TAG, "❌ 创建 I2C 写入命令失败");
-
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (handle->i2c_addr << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write(cmd, buffer, len + 2, true);
-    i2c_master_stop(cmd);
-
-    const esp_err_t ret = i2c_master_cmd_begin(
-        handle->i2c_port, cmd, pdMS_TO_TICKS(TW31XX_I2C_TIMEOUT_MS));
-    i2c_cmd_link_delete(cmd);
-    return ret;
+    ESP_RETURN_ON_FALSE(handle->i2c_dev, ESP_ERR_INVALID_STATE,
+                        TAG, "❌ TW31xx I2C 设备尚未挂载");
+    return i2c_master_transmit(handle->i2c_dev, buffer, len + 2,
+                               TW31XX_I2C_TIMEOUT_MS);
 }
 
 static esp_err_t tw31xx_read_crc(gx610_touch_handle_t handle, uint16_t reg,
@@ -435,7 +405,6 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
 
     dev->rst_gpio = config->rst_gpio;
     dev->int_gpio = config->int_gpio;
-    dev->i2c_port = config->i2c_port;
     dev->x_max = config->x_max > 0 ? config->x_max : GX610_TOUCH_H_RES;
     dev->y_max = config->y_max > 0 ? config->y_max : GX610_TOUCH_V_RES;
     dev->flags.swap_xy = config->flags.swap_xy;
@@ -488,19 +457,17 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
                           "❌ 拉高 I2C 使能引脚失败");
     }
 
-    i2c_config_t bus_cfg = {
-        .mode = I2C_MODE_MASTER,
+    dev->i2c_freq_hz = freq;
+    const i2c_master_bus_config_t bus_cfg = {
+        .i2c_port = config->i2c_port,
         .sda_io_num = config->i2c_sda,
         .scl_io_num = config->i2c_scl,
-        .sda_pullup_en = GPIO_PULLUP_ENABLE,
-        .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = freq,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
     };
-    ESP_GOTO_ON_ERROR(i2c_param_config(dev->i2c_port, &bus_cfg), fail, TAG,
-                      "❌ 配置触摸 I2C 总线失败");
-    ESP_GOTO_ON_ERROR(i2c_driver_install(dev->i2c_port, I2C_MODE_MASTER, 0, 0, 0),
-                      fail, TAG, "❌ 安装触摸 I2C 驱动失败");
-    dev->i2c_driver_installed = true;
+    ESP_GOTO_ON_ERROR(i2c_new_master_bus(&bus_cfg, &dev->i2c_bus), fail, TAG,
+                      "❌ 创建触摸 I2C 总线失败");
 
     if (dev->rst_gpio >= 0 && !dev->flags.shared_reset) {
         ESP_GOTO_ON_ERROR(gx610_touch_reset(dev), fail, TAG, "❌ 复位 TW31xx 失败");
@@ -533,7 +500,7 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
         }
 
         for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-            probe_ret = tw31xx_probe_address(dev->i2c_port, candidates[i]);
+            probe_ret = tw31xx_probe_address(dev->i2c_bus, candidates[i]);
             if (probe_ret != ESP_OK) {
                 if (probe_ret == ESP_ERR_TIMEOUT) {
                     saw_timeout = true;
@@ -544,6 +511,20 @@ esp_err_t gx610_touch_new(const gx610_touch_config_t *config,
             dev->i2c_addr = candidates[i];
             found = true;
             ESP_LOGI(TAG, "✅ 发现触摸控制器地址：0x%02X", dev->i2c_addr);
+
+            const i2c_device_config_t dev_cfg = {
+                .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+                .device_address = dev->i2c_addr,
+                .scl_speed_hz = dev->i2c_freq_hz,
+            };
+            probe_ret = i2c_master_bus_add_device(dev->i2c_bus, &dev_cfg,
+                                                  &dev->i2c_dev);
+            if (probe_ret != ESP_OK) {
+                ESP_LOGE(TAG, "❌ 挂载触摸 I2C 设备失败：%s",
+                         esp_err_to_name(probe_ret));
+                found = false;
+                break;
+            }
 
             uint8_t raw_id[2] = {0};
             const esp_err_t identify_ret = tw31xx_read_chip_id_raw(dev, raw_id);
@@ -639,8 +620,11 @@ fail:
     if (dev->int_gpio >= 0) {
         gpio_reset_pin(dev->int_gpio);
     }
-    if (dev->i2c_driver_installed) {
-        i2c_driver_delete(dev->i2c_port);
+    if (dev->i2c_dev) {
+        i2c_master_bus_rm_device(dev->i2c_dev);
+    }
+    if (dev->i2c_bus) {
+        i2c_del_master_bus(dev->i2c_bus);
     }
     if (dev->lock) {
         vSemaphoreDelete(dev->lock);
@@ -677,8 +661,11 @@ esp_err_t gx610_touch_del(gx610_touch_handle_t handle)
     if (handle->rst_gpio >= 0 && !handle->flags.shared_reset) {
         gpio_reset_pin(handle->rst_gpio);
     }
-    if (handle->i2c_driver_installed) {
-        i2c_driver_delete(handle->i2c_port);
+    if (handle->i2c_dev) {
+        i2c_master_bus_rm_device(handle->i2c_dev);
+    }
+    if (handle->i2c_bus) {
+        i2c_del_master_bus(handle->i2c_bus);
     }
     vSemaphoreDelete(handle->lock);
     free(handle);

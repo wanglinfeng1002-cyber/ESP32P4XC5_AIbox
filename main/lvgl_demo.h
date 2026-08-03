@@ -7,6 +7,7 @@
 #include "esp_lcd_types.h"
 
 #include "lcd_panel.h"
+#include "lcd_panel_select.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,8 +28,10 @@ extern "C" {
 // ====== 🎹 启动界面选择（LVGL_DEMO_BENCHMARK=1 时本开关无效）======
 // 1 = 条形屏桌面钢琴（ui_piano.c，为 1920x140 设计）
 // 0 = lv_demo_widgets
+// 默认跟随面板自动判定：仅 12 寸 GX610 条形屏加载钢琴，其余面板跑 widgets。
+// 如需强制覆盖，在编译参数里显式定义 LVGL_APP_PIANO=0/1。
 #ifndef LVGL_APP_PIANO
-#define LVGL_APP_PIANO  1
+#define LVGL_APP_PIANO  LCD_PANEL_ACTIVE_IS_GX610
 #endif
 
 // 用面板描述 + 已建好的面板句柄启动 LVGL（含触摸，触摸失败不影响显示），
