@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// JD9365 5 寸 720x1280 MIPI-DSI（8862A 模组 + FT6336U 触摸），自包含为一份 lcd_panel_desc_t。
+// JD9365 5 寸 720x1280 MIPI-DSI（8862A 模组，本批次无触摸），自包含为一份 lcd_panel_desc_t。
 //
 // 初始化序列来自厂家《5.0--8862A初始化.txt》，由脚本逐条转换生成（191 条），未手抄。
 // 厂家原文是 SSD2828 桥接芯片的写法，转换时做了两处结构性处理：
@@ -21,25 +21,24 @@
 //   lane 速率：下限 80x16bpp/2lane = 640Mbps，取组件预设 1500Mbps
 //        （本仓库 10.1 寸 JD9365 用的同一预设，本 SoC 已验证）
 
-// 触摸现状（2026-08-08）：原理图 TP_SDA=IO28 / TP_SCL=IO29，与本工程配置一致，
-// 但实测该总线上只有 0x34 应答（疑似 AXP 系 PMIC），0x38/0x48 均无 FT6336 响应，
-// 换引脚组合、补复位时序均无效 → 判定为硬件侧问题，待厂家支持。代码已就位：
-// 探到已知地址即自动启用触摸，探不到只告警并跳过，不影响显示。
+// ⛔ 本批次不接触摸：模组虽标称 FT6336U（面板脚 25-30 为 TP_INT/SDA/SCL/RESET/
+//    TP_VCI），但实测 IO28/29 总线上 0x08~0x77 全段只有 0x34（AXP2101 PMIC，
+//    读寄存器 0x03=0x4A 已确认）应答，FT6336U 始终无响应。已排除：地址（全段扫
+//    描）、SDA/SCL 反接、复位时序（手册 Tpon/Trsi 要求 ≥300ms，实测等到 11 秒仍
+//    无应答）、其它引脚组合。判定为硬件侧（TP_VCI 供电 / TP_RESET 电平 / 触摸层
+//    贴合），交由厂家处理，故此处不接触摸。
+//    ⚠️ 若日后补上触摸：0x34 是给整板供电的 PMIC，任何探测都不得对它写寄存器
+//    （曾因误把它当触摸写寄存器导致 Brownout 开机即关机）。
 
 #include "jd9365_5in_lcd.h"
 
 #include "driver/gpio.h"
-#include "driver/i2c_master.h"
 #include "esp_check.h"
 #include "esp_lcd_jd9365.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_ops.h"
-#include "esp_lcd_touch_ft6336u.h"
 #include "esp_ldo_regulator.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "esp_lvgl_port.h"
 #include "lvgl.h"
 
 #include "lcd_panel.h"
@@ -56,17 +55,7 @@ static const char *TAG = "jd9365_5in";
 #define MIPI_DSI_PHY_PWR_LDO_CHAN       3
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
 
-// ============ 触摸（FT6336U）============
-#define TP_I2C_PORT        I2C_NUM_0
-#define TP_I2C_HZ          400000
-#define TP_SENSITIVITY     4
-// 地址不确定：标准件 0x38，本仓库 4 寸屏那颗是定制的 0x48。
-// ⚠️ esp_touch_ft6336u_new 在芯片完全无应答时**依然返回 ESP_OK**（只打 warning），
-//    所以不能靠它的返回值试地址，必须先自己扫总线拿到真实地址。
-static const uint8_t s_tp_addr_candidates[] = { 0x38, 0x48 };
-
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
-static esp_touch_ft6336u_handle_t s_touch = NULL;
 
 // ------------------------------------------------------------------
 // 厂家初始化序列（191 条，逐条转换自规格书，勿凭直觉改）
@@ -274,7 +263,7 @@ static esp_err_t jd9365_5in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
                                      esp_lcd_panel_handle_t *out_ctrl,
                                      esp_lcd_panel_io_handle_t *out_io)
 {
-    (void)touch_pins;   // 触摸在 touch_attach 中创建，此处只处理 LCD/触摸共享复位
+    (void)touch_pins;   // 本批次模组无触摸
     ESP_RETURN_ON_FALSE(out_panel, ESP_ERR_INVALID_ARG, TAG, "out_panel 为空");
 
     // 0. 背光先关，等面板初始化完再开，避免上电花屏
@@ -354,13 +343,7 @@ static esp_err_t jd9365_5in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     };
     esp_lcd_panel_handle_t panel = NULL;
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_jd9365(io, &lcd_dev_config, &panel), TAG, "新建 JD9365 面板失败");
-    // GPIO26 同时复位 LCD 和 FT6336U。JD9365 驱动释放复位后已等待
-    // 120ms，这里再补 200ms，确保 FT6336U 在后续 I2C 扫描前满足
-    // 约 300ms 的上电就绪时间。等待必须放在最后一次共享复位之后；
-    // 若放在 esp_lcd_panel_reset() 之前，会被随后的复位脉冲完全抵消。
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "面板复位失败");
-    vTaskDelay(pdMS_TO_TICKS(200));
-    ESP_LOGI(TAG, "⏳ 共享复位释放后已累计等待 320ms，FT6336U 可开始通信");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "面板初始化失败");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "开显示失败");
 
@@ -380,106 +363,6 @@ static esp_err_t jd9365_5in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     return ESP_OK;
 }
 
-// ------------------------------------------------------------------
-// FT6336U 触摸（自定义 API，手工挂 LVGL indev）
-// ------------------------------------------------------------------
-static void jd9365_5in_indev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
-{
-    (void)indev;
-    esp_touch_point_t points[1] = {0};
-    uint8_t point_num = 0;
-
-    data->state = LV_INDEV_STATE_RELEASED;
-    if (!s_touch || esp_touch_ft6336u_read_data(s_touch) != ESP_OK) {
-        return;
-    }
-    if (esp_touch_ft6336u_get_coordinates(s_touch, points, 1, &point_num) && point_num > 0) {
-        data->point.x = points[0].x;
-        data->point.y = points[0].y;
-        data->state = LV_INDEV_STATE_PRESSED;
-    }
-}
-
-static void jd9365_5in_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
-                                    uint32_t h_res, uint32_t v_res)
-{
-    esp_touch_ft6336u_config_t tp_cfg = ESP_TOUCH_FT6336U_CONFIG_DEFAULT();
-    tp_cfg.x_max = h_res;
-    tp_cfg.y_max = v_res;
-    tp_cfg.int_gpio_num = pins->irq;
-    // ⚠️ 触摸复位与 LCD 共用 GPIO26：驱动在 rst_gpio_num >= 0 时会打复位脉冲，
-    //    面板初始化后再脉冲会把 LCD 一起复位成黑屏——必须传 NC
-    //    （共享复位已由 lcd_init 完成）。
-    tp_cfg.rst_gpio_num = -1;
-
-    esp_touch_ft6336u_i2c_config_t i2c_cfg = ESP_TOUCH_FT6336U_I2C_CONFIG_DEFAULT();
-    i2c_cfg.i2c_num = TP_I2C_PORT;
-    i2c_cfg.sda_gpio_num = pins->sda;
-    i2c_cfg.scl_gpio_num = pins->scl;
-    i2c_cfg.i2c_clk_hz = TP_I2C_HZ;
-
-    // 🔒 只探测已知触摸地址后再初始化。
-    //    原因：esp_touch_ft6336u_new 在芯片无应答时仍返回 ESP_OK，且随后会往目标
-    //    地址写复位/灵敏度寄存器——若把扫到的未知芯片当触摸用，会写坏它。本板
-    //    IO28/29 上还挂着 0x34 = **AXP2101 PMIC**（已只读确认：寄存器 0x03 读出
-//    0x4A，正是 AXP2101 的 IC_TYPE；且 10 秒触摸测试中数据完全不变）。它给整板
-//    供电，实测按 FT6336 格式写它会立刻 Brownout 断电，务必不要写。
-    //    probe 只发地址不写数据，安全。
-    int found_addr = -1;
-    {
-        const i2c_master_bus_config_t probe_bus_cfg = {
-            .i2c_port = TP_I2C_PORT,
-            .sda_io_num = pins->sda,
-            .scl_io_num = pins->scl,
-            .clk_source = I2C_CLK_SRC_DEFAULT,
-            .glitch_ignore_cnt = 7,
-            .flags.enable_internal_pullup = true,
-        };
-        i2c_master_bus_handle_t probe_bus = NULL;
-        if (i2c_new_master_bus(&probe_bus_cfg, &probe_bus) == ESP_OK) {
-            for (size_t k = 0; k < sizeof(s_tp_addr_candidates); k++) {
-                if (i2c_master_probe(probe_bus, s_tp_addr_candidates[k], 50) == ESP_OK) {
-                    found_addr = s_tp_addr_candidates[k];
-                    break;
-                }
-            }
-            i2c_del_master_bus(probe_bus);   // 驱动随后会在同一端口自建总线
-        }
-    }
-    if (found_addr < 0) {
-        ESP_LOGW(TAG, "⚠️ 触摸无应答(SDA=%d/SCL=%d, 0x38/0x48)，跳过触摸（显示不受影响）",
-                 pins->sda, pins->scl);
-        return;
-    }
-
-    i2c_cfg.device_address = (uint8_t)found_addr;
-    esp_err_t ret = esp_touch_ft6336u_new(&i2c_cfg, &tp_cfg, &s_touch);
-    if (ret != ESP_OK || !s_touch) {
-        ESP_LOGW(TAG, "⚠️ FT6336U 初始化失败（地址 0x%02X）：%s",
-                 found_addr, esp_err_to_name(ret));
-        s_touch = NULL;
-        return;
-    }
-    // 驱动无应答也返回成功，这里再真读一次确认
-    if (esp_touch_ft6336u_read_data(s_touch) != ESP_OK) {
-        ESP_LOGW(TAG, "⚠️ 地址 0x%02X 有应答但读数据失败，放弃触摸", found_addr);
-        esp_touch_ft6336u_del(s_touch);
-        s_touch = NULL;
-        return;
-    }
-    ESP_LOGI(TAG, "✅ FT6336U 触摸初始化成功（地址 0x%02X）", found_addr);
-    esp_touch_ft6336u_set_sensitivity(s_touch, TP_SENSITIVITY);
-
-    // ⚠️ LVGL indev 创建必须在 lvgl_port 锁内（与渲染任务共享 LVGL 状态）
-    if (lvgl_port_lock(0)) {
-        lv_indev_t *indev = lv_indev_create();
-        lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
-        lv_indev_set_read_cb(indev, jd9365_5in_indev_read_cb);
-        lv_indev_set_display(indev, disp);
-        lvgl_port_unlock();
-    }
-    ESP_LOGI(TAG, "✅ FT6336U 触摸已挂到 LVGL");
-}
 
 // ------------------------------------------------------------------
 // 面板描述（竖屏 720x1280）
@@ -505,5 +388,5 @@ const lcd_panel_desc_t lcd_panel_jd9365_5in = {
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,
     .lcd_init = jd9365_5in_lcd_init,
-    .touch_attach = jd9365_5in_touch_attach,
+    .touch_attach = NULL,
 };
