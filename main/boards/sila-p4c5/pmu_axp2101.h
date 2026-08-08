@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 /**
- * @brief ⚡ 挂载 AXP2101 并进入 ALDO2 单路诊断模式
+ * @brief ⚡ 挂载 AXP2101 并开启摄像头电源（ALDO2=1.8V，ALDO3/ALDO4=2.8V）
  * @param i2c_bus I2C 总线句柄
  * @return ESP_OK 成功
  */

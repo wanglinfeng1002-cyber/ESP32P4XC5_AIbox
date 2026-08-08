@@ -1,41 +1,47 @@
 // -*- coding: utf-8 -*-
-// ST7701 480x480 圆屏初始化参数移植自本仓库已验证的 xiaozhi 板级实现。
+// ST7701 480x480 MIPI-DSI 屏幕驱动（2.76 寸圆屏）。
+// 初始化命令表与 DSI/DPI 时序取自本仓库已实测点亮的实现（提交 e554098），
+// 走 esp_lcd_st7701 组件而非手写 DBI——手写路径曾导致命令全部下发成功、
+// DPI 正常运行但面板不出图。
 
 #include "st7701_lcd.h"
 
-#include "config.h"
 #include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
+#include "esp_lcd_st7701.h"
 #include "esp_ldo_regulator.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
-#include <stdint.h>
+#include "lcd_panel.h"
 
 static const char *TAG = "st7701_lcd";
+
+// ============ 本板(AIbox)引脚，与 ST7703 共用同一组 ============
+#define PIN_LCD_RST   GPIO_NUM_26   // LCD_RST
+#define PIN_LCD_BL    GPIO_NUM_30   // LCD_BL（背光，高=亮）
+
+// ============ 面板 / MIPI DSI 参数（与 e554098 一致）============
+#define LCD_BIT_PER_PIXEL               16
+#define LCD_MIPI_DSI_LANE_NUM           2
+#define LCD_MIPI_DSI_LANE_RATE_MBPS     400
+#define MIPI_DSI_PHY_PWR_LDO_CHAN       3
+#define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
+#define DPI_CLK_FREQ_MHZ                20
+
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
 
-typedef struct {
-    int cmd;
-    const void *data;
-    size_t data_bytes;
-    unsigned int delay_ms;
-} st7701_init_cmd_t;
-
-// 厂家提供的 ST7701 2.76/2.8 寸 MIPI 初始化命令序列。
-static const st7701_init_cmd_t s_lcd_init_cmds[] = {
+// 厂家提供的 ST7701 2.76 寸初始化命令序列（逐字节取自 e554098，勿随意改动）。
+static const st7701_lcd_init_cmd_t s_lcd_init_cmds[] = {
     {0xFF, (uint8_t[]){0x77, 0x01, 0x00, 0x00, 0x13}, 5, 0},
     {0xEF, (uint8_t[]){0x08}, 1, 0},
     {0xFF, (uint8_t[]){0x77, 0x01, 0x00, 0x00, 0x10}, 5, 0},
     {0xC0, (uint8_t[]){0x3B, 0x00}, 2, 0},
     {0xC1, (uint8_t[]){0x10, 0x0C}, 2, 0},
     {0xC2, (uint8_t[]){0x07, 0x0A}, 2, 0},
-    // 清除 SS 位，直接修正水平方向，避免人像左右镜像。
-    {0xC7, (uint8_t[]){0x00}, 1, 0},
+    {0xC7, (uint8_t[]){0x04}, 1, 0},
     {0xCC, (uint8_t[]){0x10}, 1, 0},
     {0xB0, (uint8_t[]){0x05, 0x12, 0x98, 0x0E, 0x0F, 0x07, 0x07, 0x09,
                        0x09, 0x23, 0x05, 0x52, 0x0F, 0x67, 0x2C, 0x11}, 16, 0},
@@ -71,98 +77,64 @@ static const st7701_init_cmd_t s_lcd_init_cmds[] = {
                        0xFF, 0xFC, 0xB2, 0x45, 0x67, 0xFA, 0x01, 0xFF}, 16, 0},
     {0xEF, (uint8_t[]){0x08, 0x08, 0x08, 0x45, 0x3F, 0x54}, 6, 0},
     {0xFF, (uint8_t[]){0x77, 0x01, 0x00, 0x00, 0x00}, 5, 0},
-    {0x11, NULL, 0, 120},
-    {0x3A, (uint8_t[]){0x55}, 1, 0},
+    {0x11, (uint8_t[]){0x00}, 0, 120},   // 退出睡眠
+    {0x3A, (uint8_t[]){0x55}, 1, 0},     // RGB565
     {0x36, (uint8_t[]){0x00}, 1, 0},
     {0x35, (uint8_t[]){0x00}, 1, 0},
-    {0x29, NULL, 0, 20},
+    {0x29, (uint8_t[]){0x00}, 0, 20},    // 显示开启
 };
 
 void st7701_lcd_set_backlight(bool on)
 {
-    gpio_set_level(DISPLAY_BACKLIGHT_PIN,
-                   on ^ DISPLAY_BACKLIGHT_OUTPUT_INVERT);
-}
-
-static esp_err_t st7701_hardware_reset(void)
-{
-    gpio_config_t reset_config = {
-        .pin_bit_mask = 1ULL << PIN_NUM_LCD_RST,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&reset_config), TAG, "配置 ST7701 复位引脚失败");
-    ESP_RETURN_ON_ERROR(gpio_set_level(PIN_NUM_LCD_RST, 0), TAG, "拉低 ST7701 复位引脚失败");
-    vTaskDelay(pdMS_TO_TICKS(10));
-    ESP_RETURN_ON_ERROR(gpio_set_level(PIN_NUM_LCD_RST, 1), TAG, "释放 ST7701 复位引脚失败");
-    vTaskDelay(pdMS_TO_TICKS(10));
-    return ESP_OK;
-}
-
-static esp_err_t st7701_send_init_commands(esp_lcd_panel_io_handle_t panel_io)
-{
-    for (size_t i = 0; i < sizeof(s_lcd_init_cmds) / sizeof(s_lcd_init_cmds[0]); ++i) {
-        const st7701_init_cmd_t *init_cmd = &s_lcd_init_cmds[i];
-        ESP_RETURN_ON_ERROR(
-            esp_lcd_panel_io_tx_param(panel_io, init_cmd->cmd, init_cmd->data, init_cmd->data_bytes),
-            TAG, "下发 ST7701 初始化命令 0x%02X 失败", init_cmd->cmd);
-        if (init_cmd->delay_ms > 0) {
-            vTaskDelay(pdMS_TO_TICKS(init_cmd->delay_ms));
-        }
-    }
-    return ESP_OK;
+    gpio_set_level(PIN_LCD_BL, on ? 1 : 0);
 }
 
 esp_err_t st7701_lcd_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_io_handle_t *out_io)
 {
-    ESP_RETURN_ON_FALSE(out_panel != NULL, ESP_ERR_INVALID_ARG, TAG, "显示输出句柄为空");
+    ESP_RETURN_ON_FALSE(out_panel, ESP_ERR_INVALID_ARG, TAG, "out_panel 为空");
 
-    gpio_config_t backlight_config = {
-        .pin_bit_mask = 1ULL << DISPLAY_BACKLIGHT_PIN,
+    // 0. 背光脚配置为输出，先关掉（面板初始化完再开，避免花屏）
+    gpio_config_t bl_cfg = {
+        .pin_bit_mask = 1ULL << PIN_LCD_BL,
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_RETURN_ON_ERROR(gpio_config(&backlight_config), TAG, "配置背光引脚失败");
-    st7701_lcd_set_backlight(false);
+    ESP_RETURN_ON_ERROR(gpio_config(&bl_cfg), TAG, "背光脚配置失败");
+    gpio_set_level(PIN_LCD_BL, 0);
 
-    esp_ldo_channel_config_t ldo_config = {
-        .chan_id = DISPLAY_MIPI_DSI_PHY_LDO_CHAN,
-        .voltage_mv = DISPLAY_MIPI_DSI_PHY_LDO_VOLTAGE_MV,
+    // 1. 启用 DSI PHY 电源（内部 LDO）
+    esp_ldo_channel_config_t ldo_cfg = {
+        .chan_id = MIPI_DSI_PHY_PWR_LDO_CHAN,
+        .voltage_mv = MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV,
     };
-    ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo_config, &s_phy_ldo),
-                        TAG, "申请 MIPI DSI PHY LDO 失败");
-    ESP_LOGI(TAG, "MIPI DSI PHY 电源已启用：LDO通道=%d 电压=%dmV",
-             DISPLAY_MIPI_DSI_PHY_LDO_CHAN, DISPLAY_MIPI_DSI_PHY_LDO_VOLTAGE_MV);
+    ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &s_phy_ldo), TAG, "申请 DSI PHY LDO 失败");
+    ESP_LOGI(TAG, "MIPI DSI PHY 电源已启用（LDO ch%d, %dmV）",
+             MIPI_DSI_PHY_PWR_LDO_CHAN, MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV);
 
+    // 2. 新建 MIPI DSI 总线
     esp_lcd_dsi_bus_handle_t dsi_bus = NULL;
     esp_lcd_dsi_bus_config_t bus_config = {
         .bus_id = 0,
-        .num_data_lanes = DISPLAY_MIPI_DSI_LANE_NUM,
+        .num_data_lanes = LCD_MIPI_DSI_LANE_NUM,
         .phy_clk_src = MIPI_DSI_PHY_CLK_SRC_DEFAULT,
-        .lane_bit_rate_mbps = DISPLAY_MIPI_DSI_LANE_RATE_MBPS,
+        .lane_bit_rate_mbps = LCD_MIPI_DSI_LANE_RATE_MBPS,
     };
-    ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &dsi_bus),
-                        TAG, "创建 MIPI DSI 总线失败");
+    ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &dsi_bus), TAG, "新建 DSI 总线失败");
 
-    esp_lcd_panel_io_handle_t panel_io = NULL;
-    esp_lcd_dbi_io_config_t dbi_config = {
-        .virtual_channel = 0,
-        .lcd_cmd_bits = 8,
-        .lcd_param_bits = 8,
-    };
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_config, &panel_io),
-                        TAG, "创建 ST7701 DBI IO 失败");
+    // 3. DBI 命令接口
+    esp_lcd_panel_io_handle_t io = NULL;
+    esp_lcd_dbi_io_config_t dbi_config = ST7701_PANEL_IO_DBI_CONFIG();
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_config, &io), TAG, "新建 DBI IO 失败");
 
+    // 4. DPI 视频时序
     esp_lcd_dpi_panel_config_t dpi_config = {
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
-        .dpi_clock_freq_mhz = DISPLAY_DPI_CLK_FREQ_MHZ,
+        .dpi_clock_freq_mhz = DPI_CLK_FREQ_MHZ,
         .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
-        .num_fbs = 2,
+        .num_fbs = 2,                    // 视频直刷需要双缓冲
         .video_timing = {
             .h_size = ST7701_LCD_H_RES,
             .v_size = ST7701_LCD_V_RES,
@@ -176,22 +148,43 @@ esp_err_t st7701_lcd_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_io_ha
         .flags = { .use_dma2d = true },
     };
 
+    // 5. 创建 ST7701 面板（带厂家初始化命令序列）
+    st7701_vendor_config_t vendor_config = {
+        .init_cmds = s_lcd_init_cmds,
+        .init_cmds_size = sizeof(s_lcd_init_cmds) / sizeof(s_lcd_init_cmds[0]),
+        .flags = { .use_mipi_interface = 1 },
+        .mipi_config = {
+            .dsi_bus = dsi_bus,
+            .dpi_config = &dpi_config,
+        },
+    };
+    const esp_lcd_panel_dev_config_t lcd_dev_config = {
+        .reset_gpio_num = PIN_LCD_RST,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = LCD_BIT_PER_PIXEL,
+        .vendor_config = (void *)&vendor_config,
+    };
     esp_lcd_panel_handle_t panel = NULL;
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_dpi(dsi_bus, &dpi_config, &panel),
-                        TAG, "创建 MIPI DPI 面板失败");
-    ESP_RETURN_ON_ERROR(st7701_hardware_reset(), TAG, "硬件复位 ST7701 失败");
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_st7701(io, &lcd_dev_config, &panel), TAG, "新建 ST7701 面板失败");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "面板复位失败");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "面板初始化失败");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "开显示失败");
 
-    // 部分 v1.3 板卡不支持 DSI 读返回，通用驱动读取 0x04 会永久阻塞；这里只执行写命令。
-    ESP_RETURN_ON_ERROR(st7701_send_init_commands(panel_io),
-                        TAG, "下发 ST7701 初始化序列失败");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "初始化 MIPI DPI 面板失败");
+    // 6. 开背光
+    gpio_set_level(PIN_LCD_BL, 1);
 
-    st7701_lcd_set_backlight(true);
     *out_panel = panel;
-    if (out_io != NULL) {
-        *out_io = panel_io;
+    if (out_io) {
+        *out_io = io;
     }
-    ESP_LOGI(TAG, "ST7701 2.76寸圆屏初始化完成：%dx%d RGB565 2Lane %dMbps，双 framebuffer",
-             ST7701_LCD_H_RES, ST7701_LCD_V_RES, DISPLAY_MIPI_DSI_LANE_RATE_MBPS);
+    ESP_LOGI(TAG, "ST7701 MIPI LCD 初始化完成（%dx%d, RGB565）", ST7701_LCD_H_RES, ST7701_LCD_V_RES);
     return ESP_OK;
 }
+
+const lcd_panel_desc_t lcd_panel_st7701_2_76in = {
+    .name = "ST7701-2.76in",
+    .h_res = ST7701_LCD_H_RES,
+    .v_res = ST7701_LCD_V_RES,
+    .init = st7701_lcd_init,
+    .set_backlight = st7701_lcd_set_backlight,
+};

@@ -1,5 +1,7 @@
 idf_component_register(
-    SRCS "st7701_lcd.c"
+    SRCS "st7703_lcd.c"
+         "st7701_lcd.c"
+         "lcd_panel_select.c"
          "lvgl_demo.c"
          "app_video.c"
          "main.c"

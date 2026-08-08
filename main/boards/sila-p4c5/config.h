@@ -26,10 +26,12 @@
 #define BOOT_BUTTON_GPIO          GPIO_NUM_NC
 
 // ============================================================================
-// 显示 ST7701 480x480 MIPI-DSI 2.76 寸圆屏
+// 显示 ST7703 720x720 MIPI-DSI 4 寸方屏
+// 注意：本板实装的是 4 寸 720p 方屏，不是 2.76 寸圆屏。DSI lane 速率、DPI 时钟
+// 等参数由 st7703_lcd.c 自带，不在这里定义。
 // ============================================================================
-#define DISPLAY_WIDTH             480
-#define DISPLAY_HEIGHT            480
+#define DISPLAY_WIDTH             720
+#define DISPLAY_HEIGHT            720
 #define DISPLAY_MIRROR_X          false
 #define DISPLAY_MIRROR_Y          false
 #define DISPLAY_SWAP_XY           false
@@ -38,12 +40,6 @@
 #define PIN_NUM_LCD_RST           GPIO_NUM_26   // LCD_RST
 #define DISPLAY_BACKLIGHT_PIN     GPIO_NUM_30   // LCD_BL（高=亮）
 #define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
-
-#define DISPLAY_MIPI_DSI_LANE_NUM           2
-#define DISPLAY_MIPI_DSI_LANE_RATE_MBPS     400
-#define DISPLAY_MIPI_DSI_PHY_LDO_CHAN       3
-#define DISPLAY_MIPI_DSI_PHY_LDO_VOLTAGE_MV 2500
-#define DISPLAY_DPI_CLK_FREQ_MHZ             20
 
 // ============================================================================
 // 触摸 GT911（独立 I2C1 总线）
@@ -57,7 +53,15 @@
 // ============================================================================
 #define PMU_I2C_FREQ_HZ           400000
 #define PMU_IRQ_PIN               GPIO_NUM_6    // AXP_IRQ，低电平有效
-#define PMU_ALDO2_MV              1800          // C1V8，诊断模式唯一开启的 LDO
+// 三路 ALDO 对应板级网络 C1V8/C1V5/C3V3，随摄像头型号改压：
+//   OV2710：ALDO2=1.8V(C1V8) ALDO3=1.5V(C1V5) ALDO4=3.3V(C3V3)
+//   SC2336：ALDO2=1.8V(C1V8) ALDO3=2.8V ALDO4=2.8V
+// 已验证：黑屏与这三路电压无关（根因是当时接的 ST7701 驱动配错了面板）。
+// ALDO4 暂留 3.3V，等确认 SC2336 在 2.8V 下是否必须再定。
+#define PMU_ALDO2_MV              1800          // C1V8
+#define PMU_ALDO3_MV              2800          // C1V5 网络，SC2336 下抬到 2.8V
+#define PMU_ALDO4_MV              3300          // C3V3 网络，排查期间暂回 3.3V
+#define PMU_CAM_POWER_SETTLE_MS   20            // 摄像头电源建立到可 SCCB 探测的等待
 
 // ============================================================================
 // SD 卡（SDMMC 4 线）

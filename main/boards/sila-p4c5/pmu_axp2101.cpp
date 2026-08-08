@@ -2,7 +2,7 @@
  * @file pmu_axp2101.cpp
  * @brief AXP2101 PMU 组件封装，基于 XPowersLib
  *
- * 保留原有 C 接口，诊断模式只开启 ALDO2，并读取芯片与电池状态。
+ * 保留原有 C 接口，为 SC2336 摄像头开启 ALDO2/3/4 三路电源，并读取芯片与电池状态。
  * 充电、DCDC、ADC、燃料计和中断配置保持芯片当前状态。
  */
 
@@ -77,16 +77,24 @@ static esp_err_t pmu_expect(bool ok, const char *step)
 
 static esp_err_t pmu_configure_ldo(void)
 {
-    // 先关闭其他可编程 LDO，再单独开启 C1V8，避免摄像头其他电源轨干扰测量。
-    if (pmu_expect(s_pmu->disableALDO3(), "关闭ALDO3") != ESP_OK ||
-        pmu_expect(s_pmu->disableALDO4(), "关闭ALDO4") != ESP_OK ||
-        pmu_expect(s_pmu->setALDO2Voltage(PMU_ALDO2_MV), "设置ALDO2为1.8V") != ESP_OK ||
-        pmu_expect(s_pmu->enableALDO2(), "使能ALDO2") != ESP_OK) {
+    // 摄像头供电三路，电压值随型号在 config.h 中定义（OV2710 为 1.8/1.5/3.3V）。
+    // 先设电压再使能，避免上电瞬间输出到上一次残留的电压值。
+    if (pmu_expect(s_pmu->setALDO2Voltage(PMU_ALDO2_MV), "设置ALDO2电压") != ESP_OK ||
+        pmu_expect(s_pmu->setALDO3Voltage(PMU_ALDO3_MV), "设置ALDO3电压") != ESP_OK ||
+        pmu_expect(s_pmu->setALDO4Voltage(PMU_ALDO4_MV), "设置ALDO4电压") != ESP_OK ||
+        pmu_expect(s_pmu->enableALDO2(), "使能ALDO2") != ESP_OK ||
+        pmu_expect(s_pmu->enableALDO3(), "使能ALDO3") != ESP_OK ||
+        pmu_expect(s_pmu->enableALDO4(), "使能ALDO4") != ESP_OK) {
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "⚡ AXP2101 单路诊断模式：ALDO2=%umV已使能，ALDO3/ALDO4已关闭",
-             s_pmu->getALDO2Voltage());
+    // 摄像头上电后需要一段稳定时间，之后 sensor 才会应答 SCCB 探测。
+    vTaskDelay(pdMS_TO_TICKS(PMU_CAM_POWER_SETTLE_MS));
+
+    ESP_LOGI(TAG, "⚡ AXP2101 摄像头电源已就绪：ALDO2=%umV ALDO3=%umV ALDO4=%umV",
+             s_pmu->getALDO2Voltage(),
+             s_pmu->getALDO3Voltage(),
+             s_pmu->getALDO4Voltage());
     return ESP_OK;
 }
 
@@ -116,7 +124,7 @@ static float pmu_validate_batt_temperature(float temp_c)
 
 static void pmu_dump_status(void)
 {
-    ESP_LOGI(TAG, "📊 ===== ALDO2 单路诊断状态摘要 =====");
+    ESP_LOGI(TAG, "📊 ===== AXP2101 电源状态摘要 =====");
     ESP_LOGI(TAG, "📊 DCDC1=%s %umV | DCDC3=%s %umV",
              s_pmu->isEnableDC1() ? "开" : "关", s_pmu->getDC1Voltage(),
              s_pmu->isEnableDC3() ? "开" : "关", s_pmu->getDC3Voltage());
@@ -191,7 +199,7 @@ extern "C" esp_err_t axp2101_init(i2c_master_bus_handle_t i2c_bus)
     }
 
     s_ready = true;
-    ESP_LOGI(TAG, "✅ AXP2101 初始化完成：仅开启ALDO2，ALDO3/4关闭，其余功能保持默认");
+    ESP_LOGI(TAG, "✅ AXP2101 初始化完成：ALDO2/3/4 已按摄像头需求开启，其余功能保持默认");
     pmu_dump_status();
 
     BaseType_t task_ok = xTaskCreate(pmu_monitor_task, "pmu_mon", 3072, NULL, 5, NULL);

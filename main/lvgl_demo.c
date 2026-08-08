@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// LVGL(9.x) + esp_lvgl_port 接入 ST7701 MIPI 屏 + GT911 触摸，作为 OV2710 预览画布。
+// LVGL(9.x) + esp_lvgl_port 接入 MIPI 屏（型号见 lcd_panel_select.c） + GT911 触摸，作为摄像头预览画布。
 
 #include "lvgl_demo.h"
 
@@ -10,7 +10,7 @@
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
 
-#include "st7701_lcd.h"
+#include "lcd_panel.h"
 
 static const char *TAG = "lvgl_demo";
 
@@ -45,9 +45,10 @@ static esp_lcd_touch_handle_t touch_init(i2c_master_bus_handle_t bus)
         return NULL;
     }
 
+    const lcd_panel_desc_t *panel_desc = lcd_panel_get_selected();
     esp_lcd_touch_config_t tcfg = {
-        .x_max = ST7701_LCD_H_RES,
-        .y_max = ST7701_LCD_V_RES,
+        .x_max = panel_desc->h_res,
+        .y_max = panel_desc->v_res,
         .rst_gpio_num = TP_PIN_RST,
         .int_gpio_num = TP_PIN_INT,
         .levels = { .reset = 0, .interrupt = 0 },
@@ -66,6 +67,8 @@ esp_err_t lvgl_demo_start(esp_lcd_panel_handle_t panel,
                           esp_lcd_panel_io_handle_t io,
                           i2c_master_bus_handle_t touch_i2c_bus)
 {
+    const lcd_panel_desc_t *panel_desc = lcd_panel_get_selected();
+
     ESP_LOGI(TAG, "初始化 LVGL 库");
     lv_init();
 
@@ -84,10 +87,10 @@ esp_err_t lvgl_demo_start(esp_lcd_panel_handle_t panel,
         .io_handle = io,
         .panel_handle = panel,
         .control_handle = NULL,
-        .buffer_size = (uint32_t)(ST7701_LCD_H_RES * ST7701_LCD_V_RES), // direct_mode 要求全屏缓冲
+        .buffer_size = (uint32_t)(panel_desc->h_res * panel_desc->v_res), // direct_mode 要求全屏缓冲
         .double_buffer = true,
-        .hres = ST7701_LCD_H_RES,
-        .vres = ST7701_LCD_V_RES,
+        .hres = panel_desc->h_res,
+        .vres = panel_desc->v_res,
         .monochrome = false,
         .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
         .flags = {

@@ -1,3 +1,21 @@
+menu "Display Panel Selection"
+
+    choice PANEL_MODEL
+        prompt "LCD panel model"
+        default PANEL_ST7703_4IN
+        help
+            选择本板实际焊装的 MIPI-DSI 面板。选错屏的表现是：初始化命令
+            全部返回 OK、DPI 正常运行、draw_bitmap 也成功，但屏幕始终不出图。
+
+        config PANEL_ST7703_4IN
+            bool "ST7703 4.0in 720x720 square"
+
+        config PANEL_ST7701_2_76IN
+            bool "ST7701 2.76in 480x480 round"
+    endchoice
+
+endmenu
+
 menu "Camera Preview Configuration"
 
     config EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR

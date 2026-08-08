@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// ESP32-P4 + ST7701 480x480 MIPI-DSI 圆屏 + OV2710 MIPI CSI 视频直显。
+// ESP32-P4 MIPI-DSI 屏 + MIPI CSI 摄像头视频直显。屏型由 menuconfig 选，摄像头自动探测。
 
 #include "app_video.h"
 #include "config.h"
@@ -18,32 +18,34 @@
 #include "freertos/task.h"
 #include "pmu_axp2101.h"
 #include "sdkconfig.h"
-#include "st7701_lcd.h"
+#include "lcd_panel.h"
 
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
-static const char *TAG = "Ov2710Preview";
+static const char *TAG = "CamPreview";
 
 #define CAM_FB_COUNT CONFIG_EXAMPLE_CAM_BUF_COUNT
 
 // 官方 camera->DSI 示例的关键思路是让视频热路径绕过 LVGL，直接更新 DSI framebuffer。
-// 这里优先把 PPA 输出写入 ST7701 DPI panel 自带的双 framebuffer，draw_bitmap 只做 cache 同步和 FB 切换。
+// 这里优先把 PPA 输出写入 DPI panel 自带的双 framebuffer，draw_bitmap 只做 cache 同步和 FB 切换。
+// 面板分辨率在运行期由描述符给出，退回缓冲按已支持面板的最大分辨率静态取上限。
 #define CAM_DRAW_BUF_COUNT 2
-#define CAM_LCD_DRAW_BYTES (ST7701_LCD_H_RES * ST7701_LCD_V_RES * 2)
+#define CAM_LCD_DRAW_BYTES_MAX (LCD_PANEL_MAX_H_RES * LCD_PANEL_MAX_V_RES * 2)
 
+static const lcd_panel_desc_t *s_panel = NULL;   // 当前面板描述符，app_main 里赋值
 static esp_lcd_panel_handle_t s_lcd_panel = NULL;
 static ppa_client_handle_t s_ppa_client = NULL;
 static uint8_t *s_draw_buf[CAM_DRAW_BUF_COUNT] = {NULL};
-static size_t s_draw_buf_size = CAM_LCD_DRAW_BYTES;
+static size_t s_draw_buf_size = CAM_LCD_DRAW_BYTES_MAX;
 static bool s_draw_buf_is_panel_fb = false;
 static uint8_t s_draw_idx = 1;          // panel 初始化默认从 fb0 输出，首帧写 fb1 避免边写边扫。
 static uint32_t s_crop_x = 0;
 static uint32_t s_crop_y = 0;
-static uint32_t s_crop_w = ST7701_LCD_H_RES;
-static uint32_t s_crop_h = ST7701_LCD_V_RES;
+static uint32_t s_crop_w = 0;
+static uint32_t s_crop_h = 0;
 static float s_ppa_scale_x = 1.0f;
 static float s_ppa_scale_y = 1.0f;
 static int s_scaler_state = 0;          // 0=未初始化 1=就绪 2=失败放弃
@@ -71,6 +73,43 @@ static i2c_master_bus_handle_t create_touch_pmu_i2c_bus(void)
     return bus;
 }
 
+// 面板自检：绕开摄像头与 PPA，直接往 DSI framebuffer 填纯色。
+// 能看到红/绿/蓝/白依次切换 = 面板、DSI 时序、draw_bitmap 切帧都正常，问题在视频通路；
+// 依然全黑 = 问题在面板初始化或 DSI 链路本身（多半是屏型选错了）。
+// 换屏或改显示链路后如需复查，把这里改成 1。
+#define PANEL_COLOR_TEST_ENABLE 0
+
+#if PANEL_COLOR_TEST_ENABLE
+static void panel_color_test(esp_lcd_panel_handle_t panel)
+{
+    void *fb[CAM_DRAW_BUF_COUNT] = {NULL};
+    esp_err_t ret = esp_lcd_dpi_panel_get_frame_buffer(panel, CAM_DRAW_BUF_COUNT, &fb[0], &fb[1]);
+    if (ret != ESP_OK || fb[0] == NULL || fb[1] == NULL) {
+        ESP_LOGE(TAG, "面板自检失败：取 framebuffer 出错，原因=%s", esp_err_to_name(ret));
+        return;
+    }
+
+    // RGB565 纯色：红 绿 蓝 白
+    static const uint16_t kColors[] = {0xF800, 0x07E0, 0x001F, 0xFFFF};
+    static const char *kNames[] = {"红", "绿", "蓝", "白"};
+    const size_t px_count = (size_t)s_panel->h_res * s_panel->v_res;
+
+    ESP_LOGW(TAG, "===== 面板纯色自检开始（每色 1.5 秒，共 6 秒）=====");
+    for (size_t i = 0; i < sizeof(kColors) / sizeof(kColors[0]); ++i) {
+        uint16_t *buf = (uint16_t *)fb[i % CAM_DRAW_BUF_COUNT];
+        for (size_t p = 0; p < px_count; ++p) {
+            buf[p] = kColors[i];
+        }
+        ret = esp_lcd_panel_draw_bitmap(panel, 0, 0,
+                                        s_panel->h_res, s_panel->v_res, buf);
+        ESP_LOGW(TAG, "面板自检：刷 %s 色 fb=%p 结果=%s",
+                 kNames[i], buf, esp_err_to_name(ret));
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
+    ESP_LOGW(TAG, "===== 面板纯色自检结束，转入摄像头预览 =====");
+}
+#endif
+
 static esp_err_t prepare_draw_buffers(void)
 {
     if (s_lcd_panel == NULL) {
@@ -96,7 +135,8 @@ static esp_err_t prepare_draw_buffers(void)
     if (esp_cache_get_alignment(MALLOC_CAP_SPIRAM, &align) != ESP_OK || align == 0) {
         align = 64;
     }
-    s_draw_buf_size = (CAM_LCD_DRAW_BYTES + align - 1) & ~(align - 1);
+    const size_t need = (size_t)s_panel->h_res * s_panel->v_res * 2;
+    s_draw_buf_size = (need + align - 1) & ~(align - 1);
     for (int i = 0; i < CAM_DRAW_BUF_COUNT; i++) {
         s_draw_buf[i] = heap_caps_aligned_calloc(align, 1, s_draw_buf_size,
                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
@@ -111,22 +151,37 @@ static esp_err_t prepare_draw_buffers(void)
     return ESP_OK;
 }
 
-// 首帧时按相机实际分辨率初始化 PPA 裁切通路。OV2710 官方驱动只有 1280x720/1920x1080，
-// 对 480x480 屏直接中心裁切为正方形，比整帧缩放再交给 LVGL 更接近官方 DSI 直显路径。
+// 首帧时按相机实际分辨率初始化 PPA 裁切通路。摄像头型号由 SCCB 自动探测，
+// 分辨率是运行期从 V4L2 读回来的，所以这里对任意「摄像头 x 面板」组合都成立：
+// 摄像头够大就中心裁切（scale=1，接近硬件拷贝），不够大则整帧等比缩放。
 static esp_err_t camera_scaler_init(uint32_t src_w, uint32_t src_h)
 {
-    if (src_w < ST7701_LCD_H_RES || src_h < ST7701_LCD_V_RES) {
-        ESP_LOGE(TAG, "摄像头分辨率过小：%lux%lu，无法直裁到 %dx%d",
-                 (unsigned long)src_w, (unsigned long)src_h, ST7701_LCD_H_RES, ST7701_LCD_V_RES);
-        return ESP_FAIL;
-    }
+    const uint32_t dst_w = s_panel->h_res;
+    const uint32_t dst_h = s_panel->v_res;
 
-    s_crop_w = ST7701_LCD_H_RES;
-    s_crop_h = ST7701_LCD_V_RES;
+    if (src_w >= dst_w && src_h >= dst_h) {
+        s_crop_w = dst_w;
+        s_crop_h = dst_h;
+        s_ppa_scale_x = 1.0f;
+        s_ppa_scale_y = 1.0f;
+    } else {
+        // 摄像头比屏小：取源图能覆盖的最大同比例区域，再由 PPA 放大到整屏。
+        const float scale = (float)dst_w / (float)src_w > (float)dst_h / (float)src_h
+                                ? (float)dst_w / (float)src_w
+                                : (float)dst_h / (float)src_h;
+        s_crop_w = (uint32_t)(dst_w / scale);
+        s_crop_h = (uint32_t)(dst_h / scale);
+        if (s_crop_w > src_w) {
+            s_crop_w = src_w;
+        }
+        if (s_crop_h > src_h) {
+            s_crop_h = src_h;
+        }
+        s_ppa_scale_x = (float)dst_w / (float)s_crop_w;
+        s_ppa_scale_y = (float)dst_h / (float)s_crop_h;
+    }
     s_crop_x = (src_w - s_crop_w) / 2;
     s_crop_y = (src_h - s_crop_h) / 2;
-    s_ppa_scale_x = 1.0f;
-    s_ppa_scale_y = 1.0f;
 
     ESP_RETURN_ON_ERROR(prepare_draw_buffers(), TAG, "视频绘制缓冲准备失败");
 
@@ -140,11 +195,13 @@ static esp_err_t camera_scaler_init(uint32_t src_w, uint32_t src_h)
         return ret;
     }
 
-    ESP_LOGI(TAG, "PPA 中心裁切直显就绪：src=%lux%lu crop=(%lu,%lu %lux%lu) out=%dx%d panel_fb=%s",
+    ESP_LOGI(TAG, "PPA 直显就绪：面板=%s src=%lux%lu crop=(%lu,%lu %lux%lu) scale=%.2fx%.2f out=%ux%u panel_fb=%s",
+             s_panel->name,
              (unsigned long)src_w, (unsigned long)src_h,
              (unsigned long)s_crop_x, (unsigned long)s_crop_y,
              (unsigned long)s_crop_w, (unsigned long)s_crop_h,
-             ST7701_LCD_H_RES, ST7701_LCD_V_RES,
+             s_ppa_scale_x, s_ppa_scale_y,
+             s_panel->h_res, s_panel->v_res,
              s_draw_buf_is_panel_fb ? "是" : "否");
     return ESP_OK;
 }
@@ -176,7 +233,7 @@ static void camera_frame_cb(uint8_t *camera_buf,
         }
     }
 
-    // PPA 只裁切中心 480x480 到输出 framebuffer。1280x720 模式下 scale=1，成本接近硬件拷贝。
+    // PPA 把裁切区送到输出 framebuffer。摄像头不小于面板时 scale=1，成本接近硬件拷贝。
     const uint8_t out = s_draw_idx;
     ppa_srm_oper_config_t srm = {
         .in = {
@@ -192,8 +249,8 @@ static void camera_frame_cb(uint8_t *camera_buf,
         .out = {
             .buffer = s_draw_buf[out],
             .buffer_size = s_draw_buf_size,
-            .pic_w = ST7701_LCD_H_RES,
-            .pic_h = ST7701_LCD_V_RES,
+            .pic_w = s_panel->h_res,
+            .pic_h = s_panel->v_res,
             .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
         },
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
@@ -206,7 +263,7 @@ static void camera_frame_cb(uint8_t *camera_buf,
     }
 
     esp_err_t ret = esp_lcd_panel_draw_bitmap(s_lcd_panel, 0, 0,
-                                              ST7701_LCD_H_RES, ST7701_LCD_V_RES,
+                                              s_panel->h_res, s_panel->v_res,
                                               s_draw_buf[out]);
     if (ret != ESP_OK) {
         return;
@@ -215,11 +272,13 @@ static void camera_frame_cb(uint8_t *camera_buf,
     s_draw_idx = (s_draw_idx + 1) % CAM_DRAW_BUF_COUNT;
 }
 
-static esp_err_t start_ov2710_preview(void)
+// 摄像头型号不写死：sdkconfig 里 OV2710 与 SC2336 的驱动都编进固件，
+// esp_video 启动时按 SCCB 地址探测（OV2710=0x36 / SC2336=0x30），谁在用谁。
+static esp_err_t start_camera_preview(void)
 {
     vTaskDelay(pdMS_TO_TICKS(200));
 
-    ESP_LOGI(TAG, "初始化 OV2710：SCCB=I2C%d SDA=GPIO%d SCL=GPIO%d",
+    ESP_LOGI(TAG, "初始化摄像头（自动探测 OV2710/SC2336）：SCCB=I2C%d SDA=GPIO%d SCL=GPIO%d",
              CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_PORT,
              CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_SDA_PIN,
              CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_SCL_PIN);
@@ -253,7 +312,7 @@ static esp_err_t start_ov2710_preview(void)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "ESP32-P4 AXP2101 ALDO2 单路诊断启动");
+    ESP_LOGI(TAG, "ESP32-P4 AXP2101 摄像头电源初始化");
 
     i2c_master_bus_handle_t touch_pmu_i2c_bus = create_touch_pmu_i2c_bus();
     if (touch_pmu_i2c_bus == NULL) {
@@ -262,28 +321,31 @@ void app_main(void)
 
     esp_err_t ret = axp2101_init(touch_pmu_i2c_bus);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "AXP2101 单路诊断启动失败：原因=%s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "AXP2101 摄像头电源开启失败：原因=%s", esp_err_to_name(ret));
     } else {
-        ESP_LOGI(TAG, "AXP2101 单路诊断已就绪：ALDO2=%dmV，ALDO3/ALDO4关闭",
-                 PMU_ALDO2_MV);
+        ESP_LOGI(TAG, "AXP2101 摄像头电源已就绪：ALDO2=%dmV ALDO3=%dmV ALDO4=%dmV",
+                 PMU_ALDO2_MV, PMU_ALDO3_MV, PMU_ALDO4_MV);
     }
 
-    ESP_LOGW(TAG, "诊断模式已停止后续初始化：屏幕与OV2710均未启动，请直接测量整机电流");
-    return;
+    s_panel = lcd_panel_get_selected();
 
     esp_lcd_panel_handle_t panel = NULL;
     esp_lcd_panel_io_handle_t io = NULL;
-    if (st7701_lcd_init(&panel, &io) != ESP_OK) {
-        ESP_LOGE(TAG, "ST7701 2.76寸圆屏初始化失败");
+    if (s_panel->init(&panel, &io) != ESP_OK) {
+        ESP_LOGE(TAG, "面板初始化失败：%s", s_panel->name);
         return;
     }
     (void)io;
     s_lcd_panel = panel;
 
-    ret = start_ov2710_preview();
+#if PANEL_COLOR_TEST_ENABLE
+    panel_color_test(panel);
+#endif
+
+    ret = start_camera_preview();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "OV2710 视频预览启动失败：原因=%s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "摄像头预览启动失败：原因=%s", esp_err_to_name(ret));
     } else {
-        ESP_LOGI(TAG, "OV2710 视频预览已启动");
+        ESP_LOGI(TAG, "摄像头视频预览已启动");
     }
 }
