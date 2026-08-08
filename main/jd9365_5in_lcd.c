@@ -380,8 +380,6 @@ static esp_err_t jd9365_5in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     return ESP_OK;
 }
 
-
-
 // ------------------------------------------------------------------
 // FT6336U 触摸（自定义 API，手工挂 LVGL indev）
 // ------------------------------------------------------------------
@@ -423,7 +421,9 @@ static void jd9365_5in_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *
     // 🔒 只探测已知触摸地址后再初始化。
     //    原因：esp_touch_ft6336u_new 在芯片无应答时仍返回 ESP_OK，且随后会往目标
     //    地址写复位/灵敏度寄存器——若把扫到的未知芯片当触摸用，会写坏它。本板
-    //    IO28/29 上还挂着 0x34（疑似 AXP 系 PMIC），实测写它会立刻 Brownout 断电。
+    //    IO28/29 上还挂着 0x34 = **AXP2101 PMIC**（已只读确认：寄存器 0x03 读出
+//    0x4A，正是 AXP2101 的 IC_TYPE；且 10 秒触摸测试中数据完全不变）。它给整板
+//    供电，实测按 FT6336 格式写它会立刻 Brownout 断电，务必不要写。
     //    probe 只发地址不写数据，安全。
     int found_addr = -1;
     {
