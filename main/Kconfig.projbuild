@@ -18,6 +18,21 @@ endmenu
 
 menu "Camera Preview Configuration"
 
+    choice CAMERA_FALLBACK_MODEL
+        prompt "Camera model to assume if SCCB probe finds nothing"
+        default CAMERA_FALLBACK_SC2336
+        help
+            正常情况下摄像头由 SCCB 地址自动认板（OV2710=0x36 / SC2336=0x30），
+            这个选项只在探测不到任何地址时决定按哪个型号供电。
+            选错不会损坏器件：探测阶段用的是两个型号的逐路最小电压。
+
+        config CAMERA_FALLBACK_SC2336
+            bool "SC2336 (ALDO3=2.8V ALDO4=2.8V)"
+
+        config CAMERA_FALLBACK_OV2710
+            bool "OV2710 (ALDO3=1.5V ALDO4=3.3V)"
+    endchoice
+
     config EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
         bool "Enable MIPI CSI Camera Sensor"
         default y

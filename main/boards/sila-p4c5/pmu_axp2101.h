@@ -8,6 +8,8 @@
 
 #include "esp_err.h"
 #include <driver/i2c_master.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,6 +21,18 @@ extern "C" {
  * @return ESP_OK 成功
  */
 esp_err_t axp2101_init(i2c_master_bus_handle_t i2c_bus);
+
+/**
+ * @brief ⚡ 认出摄像头型号后把 ALDO3/ALDO4 调到该型号的标称电压
+ *
+ * axp2101_init() 只会给探测用的安全欠压，必须在 SCCB 认板之后调用本函数，
+ * 否则摄像头一直工作在欠压状态。
+ *
+ * @param aldo3_mv ALDO3(C1V5 网络) 目标电压，单位 mV，须为 100 的整数倍
+ * @param aldo4_mv ALDO4(C3V3 网络) 目标电压，单位 mV，须为 100 的整数倍
+ * @return ESP_OK 成功
+ */
+esp_err_t axp2101_set_camera_rails(uint16_t aldo3_mv, uint16_t aldo4_mv);
 
 /**
  * @brief ⚡ 获取电池电量百分比

@@ -75,13 +75,14 @@ static esp_err_t pmu_expect(bool ok, const char *step)
     return ESP_OK;
 }
 
+// 初始上电只给探测用的安全电压，认出摄像头型号后再由
+// axp2101_set_camera_rails() 调到标称值。见 config.h 的顺序说明。
 static esp_err_t pmu_configure_ldo(void)
 {
-    // 摄像头供电三路，电压值随型号在 config.h 中定义（OV2710 为 1.8/1.5/3.3V）。
     // 先设电压再使能，避免上电瞬间输出到上一次残留的电压值。
     if (pmu_expect(s_pmu->setALDO2Voltage(PMU_ALDO2_MV), "设置ALDO2电压") != ESP_OK ||
-        pmu_expect(s_pmu->setALDO3Voltage(PMU_ALDO3_MV), "设置ALDO3电压") != ESP_OK ||
-        pmu_expect(s_pmu->setALDO4Voltage(PMU_ALDO4_MV), "设置ALDO4电压") != ESP_OK ||
+        pmu_expect(s_pmu->setALDO3Voltage(PMU_CAM_PROBE_ALDO3_MV), "设置ALDO3探测电压") != ESP_OK ||
+        pmu_expect(s_pmu->setALDO4Voltage(PMU_CAM_PROBE_ALDO4_MV), "设置ALDO4探测电压") != ESP_OK ||
         pmu_expect(s_pmu->enableALDO2(), "使能ALDO2") != ESP_OK ||
         pmu_expect(s_pmu->enableALDO3(), "使能ALDO3") != ESP_OK ||
         pmu_expect(s_pmu->enableALDO4(), "使能ALDO4") != ESP_OK) {
@@ -91,10 +92,29 @@ static esp_err_t pmu_configure_ldo(void)
     // 摄像头上电后需要一段稳定时间，之后 sensor 才会应答 SCCB 探测。
     vTaskDelay(pdMS_TO_TICKS(PMU_CAM_POWER_SETTLE_MS));
 
-    ESP_LOGI(TAG, "⚡ AXP2101 摄像头电源已就绪：ALDO2=%umV ALDO3=%umV ALDO4=%umV",
+    ESP_LOGI(TAG, "⚡ AXP2101 摄像头探测电压已就绪：ALDO2=%umV ALDO3=%umV ALDO4=%umV（安全欠压，待认板后调整）",
              s_pmu->getALDO2Voltage(),
              s_pmu->getALDO3Voltage(),
              s_pmu->getALDO4Voltage());
+    return ESP_OK;
+}
+
+extern "C" esp_err_t axp2101_set_camera_rails(uint16_t aldo3_mv, uint16_t aldo4_mv)
+{
+    if (!s_ready || s_pmu == nullptr) {
+        ESP_LOGE(TAG, "❌ AXP2101 未就绪，无法调整摄像头电源");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (pmu_expect(s_pmu->setALDO3Voltage(aldo3_mv), "调整ALDO3电压") != ESP_OK ||
+        pmu_expect(s_pmu->setALDO4Voltage(aldo4_mv), "调整ALDO4电压") != ESP_OK) {
+        return ESP_FAIL;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(PMU_CAM_POWER_SETTLE_MS));
+
+    ESP_LOGI(TAG, "⚡ 摄像头电源已切到标称值：ALDO3=%umV ALDO4=%umV",
+             s_pmu->getALDO3Voltage(), s_pmu->getALDO4Voltage());
     return ESP_OK;
 }
 

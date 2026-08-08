@@ -53,15 +53,30 @@
 // ============================================================================
 #define PMU_I2C_FREQ_HZ           400000
 #define PMU_IRQ_PIN               GPIO_NUM_6    // AXP_IRQ，低电平有效
-// 三路 ALDO 对应板级网络 C1V8/C1V5/C3V3，随摄像头型号改压：
-//   OV2710：ALDO2=1.8V(C1V8) ALDO3=1.5V(C1V5) ALDO4=3.3V(C3V3)
-//   SC2336：ALDO2=1.8V(C1V8) ALDO3=2.8V ALDO4=2.8V
-// 已验证：黑屏与这三路电压无关（根因是当时接的 ST7701 驱动配错了面板）。
-// ALDO4 暂留 3.3V，等确认 SC2336 在 2.8V 下是否必须再定。
-#define PMU_ALDO2_MV              1800          // C1V8
-#define PMU_ALDO3_MV              2800          // C1V5 网络，SC2336 下抬到 2.8V
-#define PMU_ALDO4_MV              3300          // C3V3 网络，排查期间暂回 3.3V
+// 三路 ALDO 对应板级网络 C1V8/C1V5/C3V3。ALDO2(C1V8) 两颗摄像头通用，
+// ALDO3/ALDO4 随型号不同，必须跟着实际插的摄像头切换：
+//   OV2710：ALDO3=1.5V(C1V5)  ALDO4=3.3V(C3V3)
+//   SC2336：ALDO3=2.8V        ALDO4=2.8V
+//
+// 上电顺序：先给「逐路最小值」这个安全点（欠压只会不工作，过压才会损伤器件），
+// 在此探测 SCCB 地址认出型号，再把电压调到该型号的标称值。绝不能反过来先上
+// 高压再探测——2.8V 打在 OV2710 的 1.5V DVDD 上是近 90% 过压。
+#define PMU_ALDO2_MV              1800          // C1V8，两颗摄像头通用
+
+#define PMU_CAM_OV2710_ALDO3_MV   1500
+#define PMU_CAM_OV2710_ALDO4_MV   3300
+#define PMU_CAM_SC2336_ALDO3_MV   2800
+#define PMU_CAM_SC2336_ALDO4_MV   2800
+
+// 探测阶段的安全电压 = 各路取两者较小值
+#define PMU_CAM_PROBE_ALDO3_MV    1500          // min(1500, 2800)
+#define PMU_CAM_PROBE_ALDO4_MV    2800          // min(3300, 2800)
+
 #define PMU_CAM_POWER_SETTLE_MS   20            // 摄像头电源建立到可 SCCB 探测的等待
+
+// 摄像头 SCCB 地址（用于认板）
+#define CAM_SCCB_ADDR_OV2710      0x36
+#define CAM_SCCB_ADDR_SC2336      0x30
 
 // ============================================================================
 // SD 卡（SDMMC 4 线）

@@ -151,37 +151,67 @@ static esp_err_t prepare_draw_buffers(void)
     return ESP_OK;
 }
 
-// 首帧时按相机实际分辨率初始化 PPA 裁切通路。摄像头型号由 SCCB 自动探测，
-// 分辨率是运行期从 V4L2 读回来的，所以这里对任意「摄像头 x 面板」组合都成立：
-// 摄像头够大就中心裁切（scale=1，接近硬件拷贝），不够大则整帧等比缩放。
+// 首帧时按相机实际分辨率初始化 PPA 通路。摄像头型号由 SCCB 自动探测，分辨率是
+// 运行期从 V4L2 读回来的，所以这里对任意「摄像头 x 面板」组合都成立。
+//
+// 策略：按面板宽高比，在源图里取「能容纳的最大区域」，再缩放到面板尺寸。
+// 这样视野始终最大化；源图比面板大时是缩小（多个源像素合成一个显示像素，
+// 相当于超采样，噪点更少、观感更锐），比面板小时才是放大。
+//
+// 早期版本在源图大于面板时一律 1:1 裁切，视野被白白裁掉一大块——1920x1080
+// 的源只用中心 720x720，等于把画面又"放大"了一次，既丢视野也丢超采样收益。
 static esp_err_t camera_scaler_init(uint32_t src_w, uint32_t src_h)
 {
     const uint32_t dst_w = s_panel->h_res;
     const uint32_t dst_h = s_panel->v_res;
 
-    if (src_w >= dst_w && src_h >= dst_h) {
-        s_crop_w = dst_w;
-        s_crop_h = dst_h;
-        s_ppa_scale_x = 1.0f;
-        s_ppa_scale_y = 1.0f;
-    } else {
-        // 摄像头比屏小：取源图能覆盖的最大同比例区域，再由 PPA 放大到整屏。
-        const float scale = (float)dst_w / (float)src_w > (float)dst_h / (float)src_h
-                                ? (float)dst_w / (float)src_w
-                                : (float)dst_h / (float)src_h;
-        s_crop_w = (uint32_t)(dst_w / scale);
-        s_crop_h = (uint32_t)(dst_h / scale);
-        if (s_crop_w > src_w) {
-            s_crop_w = src_w;
-        }
-        if (s_crop_h > src_h) {
-            s_crop_h = src_h;
-        }
-        s_ppa_scale_x = (float)dst_w / (float)s_crop_w;
-        s_ppa_scale_y = (float)dst_h / (float)s_crop_h;
+    // PPA 的缩放系数是「整数部分 + 小数部分/16」，只能取 1/16 的整数倍，所以不能
+    // 先定裁切区再算系数——多半算出个不可表示的比例，量化后输出尺寸对不上面板，
+    // 驱动会直接拒绝（scale does not fit in the out pic）。
+    //
+    // 反过来做：在 1/16 网格上从「刚好能覆盖面板」的最小系数往上找，取第一个能让
+    // dst 被整除的，这样 scale*crop 精确等于面板尺寸，不留黑边也不被拒绝。
+    // 系数越小裁切区越大、视野越广，所以从小往大找就是视野最大的那个。
+    const uint32_t min_num_w = (dst_w * 16 + src_w - 1) / src_w;   // ceil(dst_w/src_w*16)
+    const uint32_t min_num_h = (dst_h * 16 + src_h - 1) / src_h;
+    uint32_t num = min_num_w > min_num_h ? min_num_w : min_num_h;
+    if (num == 0) {
+        num = 1;
     }
-    s_crop_x = (src_w - s_crop_w) / 2;
-    s_crop_y = (src_h - s_crop_h) / 2;
+
+    uint32_t crop_w = 0;
+    uint32_t crop_h = 0;
+    for (uint32_t n = num; n <= 16 * 16; n++) {
+        if ((dst_w * 16) % n || (dst_h * 16) % n) {
+            continue;   // 除不尽会留下黑边，跳过
+        }
+        const uint32_t w = dst_w * 16 / n;
+        const uint32_t h = dst_h * 16 / n;
+        if (w <= src_w && h <= src_h) {
+            num = n;
+            crop_w = w;
+            crop_h = h;
+            break;
+        }
+    }
+
+    if (crop_w == 0) {
+        // 理论上不会走到：num=16(scale=1) 时 crop 就等于面板尺寸，而能跑到这里
+        // 说明源图比面板还小且找不到合适系数。退化成整幅拉伸，不追求精确。
+        crop_w = src_w;
+        crop_h = src_h;
+        s_ppa_scale_x = (float)dst_w / (float)src_w;
+        s_ppa_scale_y = (float)dst_h / (float)src_h;
+        ESP_LOGW(TAG, "未找到可整除的 PPA 缩放系数，退化为整幅拉伸");
+    } else {
+        s_ppa_scale_x = (float)num / 16.0f;
+        s_ppa_scale_y = (float)num / 16.0f;
+    }
+
+    s_crop_w = crop_w;
+    s_crop_h = crop_h;
+    s_crop_x = ((src_w - crop_w) / 2) & ~1u;   // 起点取偶，避免拜耳相位错位导致边缘偏色
+    s_crop_y = ((src_h - crop_h) / 2) & ~1u;
 
     ESP_RETURN_ON_ERROR(prepare_draw_buffers(), TAG, "视频绘制缓冲准备失败");
 
@@ -272,18 +302,87 @@ static void camera_frame_cb(uint8_t *camera_buf,
     s_draw_idx = (s_draw_idx + 1) % CAM_DRAW_BUF_COUNT;
 }
 
-// 摄像头型号不写死：sdkconfig 里 OV2710 与 SC2336 的驱动都编进固件，
-// esp_video 启动时按 SCCB 地址探测（OV2710=0x36 / SC2336=0x30），谁在用谁。
-static esp_err_t start_camera_preview(void)
+// SCCB 总线由本文件创建并持有，这样在交给 esp_video 之前能先自己探地址认板，
+// 据此决定摄像头供电电压。esp_video 会复用同一个句柄（init_sccb=false）。
+static i2c_master_bus_handle_t create_sccb_i2c_bus(void)
 {
-    vTaskDelay(pdMS_TO_TICKS(200));
+    i2c_master_bus_config_t cfg = {
+        .i2c_port = CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_PORT,
+        .sda_io_num = CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_SDA_PIN,
+        .scl_io_num = CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_SCL_PIN,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags = { .enable_internal_pullup = 1 },
+    };
 
-    ESP_LOGI(TAG, "初始化摄像头（自动探测 OV2710/SC2336）：SCCB=I2C%d SDA=GPIO%d SCL=GPIO%d",
+    i2c_master_bus_handle_t bus = NULL;
+    esp_err_t ret = i2c_new_master_bus(&cfg, &bus);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "SCCB I2C 总线创建失败：原因=%s", esp_err_to_name(ret));
+        return NULL;
+    }
+    ESP_LOGI(TAG, "SCCB I2C 总线已创建：I2C%d SDA=GPIO%d SCL=GPIO%d",
              CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_PORT,
              CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_SDA_PIN,
              CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_SCL_PIN);
+    return bus;
+}
 
-    esp_err_t ret = app_video_main(NULL);
+// 在探测用的安全欠压下认出摄像头型号，然后把 ALDO3/ALDO4 调到该型号标称值。
+// 两颗片子地址不冲突（OV2710=0x36 / SC2336=0x30），谁应答就按谁供电。
+static void apply_camera_power_by_probe(i2c_master_bus_handle_t sccb_bus)
+{
+    const bool has_ov2710 =
+        i2c_master_probe(sccb_bus, CAM_SCCB_ADDR_OV2710, 100) == ESP_OK;
+    const bool has_sc2336 =
+        i2c_master_probe(sccb_bus, CAM_SCCB_ADDR_SC2336, 100) == ESP_OK;
+
+    const char *model;
+    uint16_t aldo3, aldo4;
+
+    if (has_ov2710 && has_sc2336) {
+        // 两个地址都应答说明总线上不止一颗，或有地址冲突的其他器件。
+        // 无法判定该给谁供电，保持安全欠压，交由 esp_video 自己去认。
+        ESP_LOGW(TAG, "⚠️ SCCB 上 0x%02X 与 0x%02X 同时应答，无法判定型号，"
+                      "保持探测电压（摄像头可能欠压工作）",
+                 CAM_SCCB_ADDR_OV2710, CAM_SCCB_ADDR_SC2336);
+        return;
+    } else if (has_ov2710) {
+        model = "OV2710";
+        aldo3 = PMU_CAM_OV2710_ALDO3_MV;
+        aldo4 = PMU_CAM_OV2710_ALDO4_MV;
+    } else if (has_sc2336) {
+        model = "SC2336";
+        aldo3 = PMU_CAM_SC2336_ALDO3_MV;
+        aldo4 = PMU_CAM_SC2336_ALDO4_MV;
+    } else {
+#if CONFIG_CAMERA_FALLBACK_OV2710
+        model = "OV2710（探测失败，按 menuconfig 兜底）";
+        aldo3 = PMU_CAM_OV2710_ALDO3_MV;
+        aldo4 = PMU_CAM_OV2710_ALDO4_MV;
+#else
+        model = "SC2336（探测失败，按 menuconfig 兜底）";
+        aldo3 = PMU_CAM_SC2336_ALDO3_MV;
+        aldo4 = PMU_CAM_SC2336_ALDO4_MV;
+#endif
+        ESP_LOGW(TAG, "⚠️ SCCB 上 0x%02X/0x%02X 均无应答，可能是摄像头未插好或在"
+                      "探测电压下不应答",
+                 CAM_SCCB_ADDR_OV2710, CAM_SCCB_ADDR_SC2336);
+    }
+
+    ESP_LOGI(TAG, "SCCB 认板结果：%s，切换供电 ALDO3=%umV ALDO4=%umV", model, aldo3, aldo4);
+    if (axp2101_set_camera_rails(aldo3, aldo4) != ESP_OK) {
+        ESP_LOGE(TAG, "摄像头供电切换失败，将在探测电压下继续（可能不稳定）");
+    }
+}
+
+// 摄像头型号不写死：sdkconfig 里 OV2710 与 SC2336 的驱动都编进固件，
+// 先由本文件按 SCCB 地址认板并对齐供电，再交给 esp_video 走它自己的探测。
+static esp_err_t start_camera_preview(i2c_master_bus_handle_t sccb_bus)
+{
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    esp_err_t ret = app_video_main(sccb_bus);
     if (ret != ESP_OK) {
         return ret;
     }
@@ -322,9 +421,15 @@ void app_main(void)
     esp_err_t ret = axp2101_init(touch_pmu_i2c_bus);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "AXP2101 摄像头电源开启失败：原因=%s", esp_err_to_name(ret));
-    } else {
-        ESP_LOGI(TAG, "AXP2101 摄像头电源已就绪：ALDO2=%dmV ALDO3=%dmV ALDO4=%dmV",
-                 PMU_ALDO2_MV, PMU_ALDO3_MV, PMU_ALDO4_MV);
+    }
+
+    // 摄像头供电分两步：axp2101_init 已给出探测用的安全欠压，这里认板后调到标称值。
+    i2c_master_bus_handle_t sccb_i2c_bus = create_sccb_i2c_bus();
+    if (sccb_i2c_bus == NULL) {
+        return;
+    }
+    if (ret == ESP_OK) {
+        apply_camera_power_by_probe(sccb_i2c_bus);
     }
 
     s_panel = lcd_panel_get_selected();
@@ -342,7 +447,7 @@ void app_main(void)
     panel_color_test(panel);
 #endif
 
-    ret = start_camera_preview();
+    ret = start_camera_preview(sccb_i2c_bus);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "摄像头预览启动失败：原因=%s", esp_err_to_name(ret));
     } else {
