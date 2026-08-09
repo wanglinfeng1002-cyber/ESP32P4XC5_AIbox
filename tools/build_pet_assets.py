@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""把 Codex Desktop 抠出来的 spritesheet 转成 LVGL 9 可用的 C 数组.
+"""把 Codex Desktop spritesheet 转成 LVGL C 数组或设备动态素材包。
 
 每张 sheet = 8 列 x 9 行, 原始帧 192x208, 默认下采样到 48x52.
-输出: components/codex_pet/src/codex_pet_assets_<pet>.c
+输出:
+- components/codex_pet/src/generated/codex_pet_assets_<pet>.c
+- assets/codex_pets/packages/<pet>.cpet
 
 像素格式: LV_COLOR_FORMAT_ARGB8888 (内存字节序 B,G,R,A).
 帧索引 (state, frame_in_state) → 全局帧号 的映射由 codex-avatar.js 决定.
@@ -11,7 +13,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import struct
 import sys
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,12 +27,24 @@ ASSETS = ROOT / "assets" / "codex_pets"
 OUT_DIR = ROOT / "components" / "codex_pet" / "src" / "generated"
 DEFAULT_PETS = [
     "codex",
+    "dewey",
+    "fireball",
+    "rocky",
+    "seedy",
+    "stacky",
+    "bsod",
+    "null-signal",
 ]
 
 GRID_COLS = 8
 GRID_ROWS = 9
 SRC_FRAME_W = 192
 SRC_FRAME_H = 208
+PACKAGE_MAGIC = b"CPET"
+PACKAGE_VERSION = 1
+PACKAGE_HEADER_SIZE = 256
+PACKAGE_PIXEL_ARGB8888 = 1
+PACKAGE_HEADER_FORMAT = "<4sHHIIHHHHHHIIIIII64s32s108s"
 
 
 @dataclass(frozen=True)
@@ -100,7 +117,7 @@ def _emit_pixel_array(name: str, data: bytes, cols_per_line: int = 16) -> str:
     return "\n".join(lines)
 
 
-def convert_pet(pet_name: str, frame_w: int, frame_h: int) -> Path:
+def _render_frames(pet_name: str, frame_w: int, frame_h: int) -> tuple[list[tuple[int, int]], list[bytes]]:
     src = ASSETS / f"{pet_name}.webp"
     if not src.exists():
         raise FileNotFoundError(src)
@@ -109,8 +126,19 @@ def convert_pet(pet_name: str, frame_w: int, frame_h: int) -> Path:
     assert sheet.size == (GRID_COLS * SRC_FRAME_W, GRID_ROWS * SRC_FRAME_H), (
         f"unexpected sheet size {sheet.size}"
     )
-
     cells = _used_cells(ANIMATIONS)
+    frames: list[bytes] = []
+    for row, col in cells:
+        frame = sheet.crop(
+            (col * SRC_FRAME_W, row * SRC_FRAME_H,
+             (col + 1) * SRC_FRAME_W, (row + 1) * SRC_FRAME_H)
+        ).resize((frame_w, frame_h), Image.NEAREST)
+        frames.append(_argb8888_bytes(frame))
+    return cells, frames
+
+
+def convert_pet(pet_name: str, frame_w: int, frame_h: int) -> Path:
+    cells, rendered_frames = _render_frames(pet_name, frame_w, frame_h)
     # 帧 → 全局索引
     cell_to_idx = {cell: i for i, cell in enumerate(cells)}
 
@@ -133,14 +161,7 @@ def convert_pet(pet_name: str, frame_w: int, frame_h: int) -> Path:
     ]
 
     # 每帧一个像素数组, 命名 pet_<pet>_frame_<idx>
-    for idx, (row, col) in enumerate(cells):
-        frame = sheet.crop(
-            (col * SRC_FRAME_W, row * SRC_FRAME_H,
-             (col + 1) * SRC_FRAME_W, (row + 1) * SRC_FRAME_H)
-        )
-        # 像素艺术: NEAREST 避免糊
-        frame = frame.resize((frame_w, frame_h), Image.NEAREST)
-        data = _argb8888_bytes(frame)
+    for idx, data in enumerate(rendered_frames):
         assert len(data) == bytes_per_frame
         parts.append(_emit_pixel_array(f"pet_{pet_sym}_frame_{idx}_data", data))
         parts.append("")
@@ -202,6 +223,62 @@ def convert_pet(pet_name: str, frame_w: int, frame_h: int) -> Path:
     return out_path
 
 
+def build_package(pet_name: str, frame_w: int, frame_h: int,
+                  package_dir: Path) -> Path:
+    """生成设备可直接 mmap 播放的 CPET v1 素材包。"""
+    cells, rendered_frames = _render_frames(pet_name, frame_w, frame_h)
+    cell_to_idx = {cell: i for i, cell in enumerate(cells)}
+
+    states = bytearray()
+    entries = bytearray()
+    entry_count = 0
+    for frames in ANIMATIONS.values():
+        states.extend(struct.pack("<HH", entry_count, len(frames)))
+        for frame in frames:
+            entries.extend(struct.pack(
+                "<HH", cell_to_idx[(frame.row, frame.col)], frame.duration_ms
+            ))
+        entry_count += len(frames)
+
+    state_offset = PACKAGE_HEADER_SIZE
+    frame_offset = state_offset + len(states)
+    pixel_offset = (frame_offset + len(entries) + 15) & ~15
+    padding = bytes(pixel_offset - frame_offset - len(entries))
+    pixels = b"".join(rendered_frames)
+    payload = bytes(states) + bytes(entries) + padding + pixels
+    total_size = PACKAGE_HEADER_SIZE + len(payload)
+    payload_crc = zlib.crc32(payload) & 0xFFFFFFFF
+    content_sha = hashlib.sha256(payload).digest()
+    avatar_bytes = pet_name.encode("ascii")
+    if len(avatar_bytes) >= 64:
+        raise ValueError(f"avatar id too long: {pet_name}")
+    avatar_field = avatar_bytes + bytes(64 - len(avatar_bytes))
+
+    values = (
+        PACKAGE_MAGIC, PACKAGE_VERSION, PACKAGE_HEADER_SIZE,
+        total_size, 0,
+        frame_w, frame_h, len(cells), entry_count, len(ANIMATIONS),
+        PACKAGE_PIXEL_ARGB8888,
+        state_offset, frame_offset, pixel_offset, len(pixels),
+        payload_crc, 0,
+        avatar_field, content_sha, bytes(108),
+    )
+    header = struct.pack(PACKAGE_HEADER_FORMAT, *values)
+    assert len(header) == PACKAGE_HEADER_SIZE
+    header_crc = zlib.crc32(header) & 0xFFFFFFFF
+    values = values[:16] + (header_crc,) + values[17:]
+    header = struct.pack(PACKAGE_HEADER_FORMAT, *values)
+
+    package_dir.mkdir(parents=True, exist_ok=True)
+    out_path = package_dir / f"{pet_name}.cpet"
+    out_path.write_bytes(header + payload)
+    print(
+        f"[{pet_name}] package={total_size / 1024:.1f} KiB "
+        f"sha256={content_sha.hex()} -> {out_path.relative_to(ROOT)}"
+    )
+    return out_path
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument(
@@ -210,10 +287,21 @@ def main() -> int:
     )
     p.add_argument("--w", type=int, default=48, help="output frame width")
     p.add_argument("--h", type=int, default=52, help="output frame height")
+    p.add_argument(
+        "--format", choices=("c", "package", "both"), default="c",
+        help="生成 C 数组、动态素材包，或两者都生成",
+    )
+    p.add_argument(
+        "--package-dir", type=Path, default=ASSETS / "packages",
+        help="动态素材包输出目录",
+    )
     args = p.parse_args()
 
     for pet in args.pets:
-        convert_pet(pet, args.w, args.h)
+        if args.format in {"c", "both"}:
+            convert_pet(pet, args.w, args.h)
+        if args.format in {"package", "both"}:
+            build_package(pet, args.w, args.h, args.package_dir)
     return 0
 
 

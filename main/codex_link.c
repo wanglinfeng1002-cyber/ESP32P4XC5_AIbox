@@ -12,6 +12,7 @@
 #include "codex_bubble.h"
 #include "codex_feed.h"
 #include "codex_pet.h"
+#include "codex_pet_storage.h"
 #include "codex_sound.h"
 #include "esp_app_desc.h"
 #include "esp_check.h"
@@ -34,10 +35,10 @@ extern void codex_demo_stop(void);
 static const char *TAG = "codex_link";
 
 #define LINE_BUF_SIZE 32768
-#define CODEX_LINK_PROTOCOL_VERSION 1
+#define CODEX_LINK_PROTOCOL_VERSION 2
 #define CODEX_USB_TOTAL_LEN \
     (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_MSC_DESC_LEN)
-#define TX_LINE_MAX_LEN 192  // 反向短消息上限 (hello / version_mismatch 等)
+#define TX_LINE_MAX_LEN 384  // 反向短消息上限 (hello / 素材同步应答等)
 #define TX_QUEUE_DEPTH 8
 
 /* 反向 TX 队列项: 一行 JSON 字符串 (含末尾 '\n'). 不超过 TX_LINE_MAX_LEN. */
@@ -129,6 +130,7 @@ typedef struct {
     bool stop_demo;
     bool update_usage;
     bool update_avatar;
+    bool reload_avatar_asset;
 } ui_event_t;
 
 static char *dup_lv_text(const char *text) {
@@ -264,6 +266,12 @@ static void update_usage(const ui_event_t *ev) {
 }
 
 static void update_avatar(const ui_event_t *ev) {
+    if (ev->reload_avatar_asset && s_ui.pet) {
+        if (!codex_pet_reload_external(s_ui.pet)) {
+            ESP_LOGE(TAG, "❌ 新宠物素材热加载失败");
+        }
+        return;
+    }
     if (!ev->update_avatar || !s_ui.pet || !ev->avatar_id) return;
     if (!codex_pet_set_avatar_by_id(s_ui.pet, ev->avatar_id)) {
         ESP_LOGW(TAG, "⚠️ 不支持的宠物形象: %s", ev->avatar_id);
@@ -387,6 +395,46 @@ static void post_avatar_event(const char *avatar_id) {
     ESP_LOGI(TAG, "🖼️ 同步宠物形象 avatar=%s", avatar_id ? avatar_id : "(空)");
 
     post_event_async(ev, "宠物形象");
+}
+
+static void post_avatar_reload_event(void) {
+    ui_event_t *ev = lv_malloc_zeroed(sizeof(*ev));
+    if (!ev) {
+        ESP_LOGE(TAG, "❌ 宠物素材热加载事件内存分配失败");
+        return;
+    }
+    ev->reload_avatar_asset = true;
+    ev->stop_demo = true;
+    post_event_async(ev, "宠物素材热加载");
+}
+
+static void send_avatar_reply(const char *type, bool ok, esp_err_t err) {
+    char line[TX_LINE_MAX_LEN];
+    int n = snprintf(line, sizeof(line),
+                     "{\"type\":\"%s\",\"ok\":%s,\"error\":\"%s\"}\n",
+                     type, ok ? "true" : "false",
+                     ok ? "" : esp_err_to_name(err));
+    if (n > 0 && (size_t)n < sizeof(line)) {
+        enqueue_tx_line(line, (size_t)n);
+    }
+}
+
+static void send_avatar_status(void) {
+    codex_pet_storage_status_t status;
+    codex_pet_storage_get_status(&status);
+    char line[TX_LINE_MAX_LEN];
+    int n = snprintf(
+        line, sizeof(line),
+        "{\"type\":\"avatar_status\",\"proto\":1,\"available\":%s,"
+        "\"avatar\":\"%s\",\"sha256\":\"%s\",\"size\":%u,"
+        "\"slot\":%d,\"receiving\":%s,\"received\":%u,\"expected\":%u}\n",
+        status.available ? "true" : "false", status.avatar_id, status.sha256,
+        (unsigned)status.active_size, status.active_slot,
+        status.receiving ? "true" : "false",
+        (unsigned)status.received_size, (unsigned)status.expected_size);
+    if (n > 0 && (size_t)n < sizeof(line)) {
+        enqueue_tx_line(line, (size_t)n);
+    }
 }
 
 static void post_usage_event(int64_t total_tokens, int primary_percent,
@@ -563,6 +611,32 @@ static void handle_line(const char *line) {
     } else if (strcmp(t, "pet_avatar") == 0) {
         codex_sound_play(CODEX_SOUND_AVATAR);
         post_avatar_event(json_string_or(root, "avatar", "codex"));
+    } else if (strcmp(t, "avatar_status") == 0) {
+        send_avatar_status();
+    } else if (strcmp(t, "avatar_begin") == 0) {
+        if (codex_pet_storage_is_receiving()) {
+            codex_pet_storage_abort();
+        }
+        int64_t size = json_i64_or(root, "size", 0);
+        esp_err_t err = size > 0
+                            ? codex_pet_storage_begin(
+                                  (size_t)size,
+                                  json_string_or(root, "avatar", ""),
+                                  json_string_or(root, "sha256", ""))
+                            : ESP_ERR_INVALID_ARG;
+        send_avatar_reply("avatar_ready", err == ESP_OK, err);
+    } else if (strcmp(t, "avatar_commit") == 0) {
+        esp_err_t err = codex_pet_storage_commit();
+        send_avatar_reply("avatar_committed", err == ESP_OK, err);
+        if (err == ESP_OK) {
+            codex_sound_play(CODEX_SOUND_AVATAR);
+            post_avatar_reload_event();
+        } else {
+            codex_pet_storage_abort();
+        }
+    } else if (strcmp(t, "avatar_abort") == 0) {
+        codex_pet_storage_abort();
+        send_avatar_reply("avatar_aborted", true, ESP_OK);
     } else if (strcmp(t, "bubble") == 0) {
         // 伪打字机增量帧: 只更新气泡, 不动其他 UI / 宠物状态
         const char *role = json_string_or(root, "role", "thinking");
@@ -581,12 +655,37 @@ typedef struct {
 } rx_line_state_t;
 
 static rx_line_state_t s_rx_line_state = {0};
+static size_t s_binary_discard_remaining;
 
 static void process_rx_bytes(rx_line_state_t *st, const uint8_t *buf, size_t n) {
     if (!st || !buf || n == 0) return;
 
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n;) {
+        if (s_binary_discard_remaining > 0) {
+            size_t chunk = n - i;
+            if (chunk > s_binary_discard_remaining) chunk = s_binary_discard_remaining;
+            s_binary_discard_remaining -= chunk;
+            i += chunk;
+            continue;
+        }
+        size_t remaining = codex_pet_storage_remaining();
+        if (codex_pet_storage_is_receiving() && remaining > 0) {
+            size_t chunk = n - i;
+            if (chunk > remaining) chunk = remaining;
+            esp_err_t err = codex_pet_storage_write(buf + i, chunk);
+            i += chunk;
+            if (err != ESP_OK) {
+                s_binary_discard_remaining = remaining - chunk;
+                codex_pet_storage_abort();
+                send_avatar_reply("avatar_received", false, err);
+            } else if (codex_pet_storage_remaining() == 0) {
+                send_avatar_reply("avatar_received", true, ESP_OK);
+                ESP_LOGI(TAG, "✅ 宠物素材二进制数据接收完成");
+            }
+            continue;
+        }
         uint8_t c = buf[i];
+        ++i;
         if (c == '\n' || c == '\r') {
             if (st->dropping_line) {
                 ESP_LOGW(TAG, "⚠️ 丢弃超长事件行");
@@ -617,7 +716,9 @@ static void drain_cdc_rx(rx_line_state_t *st) {
             return;
         }
         if (rx == 0) return;
-        ESP_LOGI(TAG, "📡 CDC RX %u 字节", (unsigned)rx);
+        if (!codex_pet_storage_is_receiving()) {
+            ESP_LOGI(TAG, "📡 CDC RX %u 字节", (unsigned)rx);
+        }
         process_rx_bytes(st, buf, rx);
     }
 }
@@ -631,11 +732,17 @@ static void request_hello(void) {
 
 static void send_hello(void) {
     const esp_app_desc_t *desc = esp_app_get_description();
+    codex_pet_storage_status_t status;
+    codex_pet_storage_get_status(&status);
     char line[TX_LINE_MAX_LEN];
     int n = snprintf(line, sizeof(line),
-                     "{\"type\":\"hello\",\"v\":%d,\"fw_ver\":\"%s\",\"name\":\"Codex Pet CDC\"}\n",
+                     "{\"type\":\"hello\",\"v\":%d,\"fw_ver\":\"%s\","
+                     "\"name\":\"Codex Pet CDC\",\"avatar_proto\":1,"
+                     "\"avatar\":\"%s\",\"avatar_sha256\":\"%s\","
+                     "\"avatar_size\":%u}\n",
                      CODEX_LINK_PROTOCOL_VERSION,
-                     desc ? desc->version : "unknown");
+                     desc ? desc->version : "unknown", status.avatar_id,
+                     status.sha256, (unsigned)status.active_size);
     if (n <= 0 || (size_t)n >= sizeof(line)) {
         ESP_LOGW(TAG, "⚠️ hello 事件生成失败 n=%d", n);
         return;

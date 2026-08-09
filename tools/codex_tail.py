@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -32,10 +33,12 @@ import queue
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -79,7 +82,14 @@ STATE_DB = CODEX_HOME / "state_5.sqlite"
 CODEX_CONFIG = CODEX_HOME / "config.toml"
 CODEX_USB_VID = 0x303A
 CODEX_USB_PID = 0x4001
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+AVATAR_PROTOCOL_VERSION = 1
+PET_PACKAGE_MAGIC = b"CPET"
+PET_PACKAGE_VERSION = 1
+PET_PACKAGE_HEADER_SIZE = 256
+PET_PACKAGE_HEADER_FORMAT = "<4sHHIIHHHHHHIIIIII64s32s108s"
+PET_PACKAGE_HEADER_CRC_OFFSET = 48
+PET_PACKAGE_CHUNK_SIZE = 8192
 SESSION_NAME_RE = re.compile(r"^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})")
 SESSION_BACKFILL_BYTES = 64 * 1024
 TOKEN_EVENT_SCAN_BYTES = 512 * 1024
@@ -210,12 +220,72 @@ def pet_display_name(avatar_id: str | None) -> str:
 
 
 def available_pet_avatars() -> dict[str, str]:
-    """返回当前固件本地内置的宠物形象。
+    """返回内置素材包和用户自定义素材包中可同步的形象。"""
+    avatars = dict(AVATAR_NAMES)
+    for directory in pet_package_dirs():
+        if not directory.is_dir():
+            continue
+        for path in directory.glob("*.cpet"):
+            avatar_id = normalize_avatar_id(path.stem)
+            avatars.setdefault(avatar_id, pet_display_name(avatar_id))
+    return avatars
 
-    设备端已恢复为本地资源模式，上位机只发送 pet_avatar ID，不再下载或传输
-    spritesheet。第三方远程主题需要先生成进固件后才能加入这里。
-    """
-    return dict(AVATAR_NAMES)
+
+def pet_package_dirs() -> tuple[Path, ...]:
+    """用户包优先于程序内置包，便于替换同 ID 的形象。"""
+    return (
+        CODEX_HOME / "avatar_assets",
+        ROOT / "assets" / "codex_pets" / "packages",
+    )
+
+
+def pet_package_path(avatar_id: str | None) -> Path | None:
+    avatar_id = normalize_avatar_id(avatar_id)
+    for directory in pet_package_dirs():
+        path = directory / f"{avatar_id}.cpet"
+        if path.is_file():
+            return path
+    return None
+
+
+def pet_package_info(avatar_id: str | None) -> dict | None:
+    """读取并完整验证 CPET 包，返回同步所需元数据。"""
+    path = pet_package_path(avatar_id)
+    if path is None:
+        return None
+    data = path.read_bytes()
+    if len(data) < PET_PACKAGE_HEADER_SIZE:
+        raise ValueError(f"宠物素材包过短: {path}")
+    header = data[:PET_PACKAGE_HEADER_SIZE]
+    values = struct.unpack(PET_PACKAGE_HEADER_FORMAT, header)
+    package_avatar = values[17].split(b"\0", 1)[0].decode("ascii", "strict")
+    total_size = int(values[3])
+    payload_crc = int(values[15])
+    header_crc = int(values[16])
+    content_sha = bytes(values[18])
+    if (values[0] != PET_PACKAGE_MAGIC or values[1] != PET_PACKAGE_VERSION or
+            values[2] != PET_PACKAGE_HEADER_SIZE or total_size != len(data)):
+        raise ValueError(f"宠物素材包头无效: {path}")
+    header_for_crc = bytearray(header)
+    struct.pack_into("<I", header_for_crc, PET_PACKAGE_HEADER_CRC_OFFSET, 0)
+    if zlib.crc32(header_for_crc) & 0xFFFFFFFF != header_crc:
+        raise ValueError(f"宠物素材包头 CRC 错误: {path}")
+    payload = data[PET_PACKAGE_HEADER_SIZE:]
+    if zlib.crc32(payload) & 0xFFFFFFFF != payload_crc:
+        raise ValueError(f"宠物素材包载荷 CRC 错误: {path}")
+    if hashlib.sha256(payload).digest() != content_sha:
+        raise ValueError(f"宠物素材包 SHA-256 错误: {path}")
+    if normalize_avatar_id(package_avatar) != normalize_avatar_id(avatar_id):
+        raise ValueError(f"宠物素材包 ID 不匹配: {path}")
+    stat = path.stat()
+    return {
+        "path": path,
+        "avatar": package_avatar,
+        "size": total_size,
+        "sha256": content_sha.hex(),
+        "asset_key": (str(path), stat.st_mtime_ns, total_size, content_sha.hex()),
+        "data": data,
+    }
 
 
 def available_avatar_or_codex(avatar_id: str | None) -> str:
@@ -1327,14 +1397,104 @@ def event_log_summary(event: dict) -> str:
     return json.dumps(event, ensure_ascii=False)
 
 
+def write_control_event(ser: serial.Serial, event: dict) -> None:
+    """发送不附带用量快照的短控制消息。"""
+    message = dict(event)
+    message.setdefault("v", PROTOCOL_VERSION)
+    data = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    ser.write(data)
+    ser.flush()
+
+
+def require_device_event(ser: serial.Serial, event_type: str,
+                         timeout_seconds: float) -> dict:
+    event = read_device_event(ser, wanted_type=event_type,
+                              timeout_seconds=timeout_seconds)
+    if event is None:
+        raise serial.SerialException(f"等待设备 {event_type} 应答超时")
+    if event.get("ok") is False:
+        raise serial.SerialException(
+            f"设备 {event_type} 失败: {event.get('error') or 'unknown'}"
+        )
+    return event
+
+
+def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
+                          *, force: bool = False,
+                          progress=None) -> tuple[str, tuple | None, bool]:
+    """必要时上传动态素材包，返回 (avatar, asset_key, uploaded)。"""
+    avatar = available_avatar_or_codex(avatar_id)
+    package = pet_package_info(avatar)
+    if package is None:
+        write_control_event(ser, pet_avatar_event(avatar))
+        return avatar, None, False
+
+    write_control_event(ser, {"type": "avatar_status"})
+    status = require_device_event(ser, "avatar_status", 3.0)
+    same_asset = (
+        status.get("avatar") == avatar and
+        str(status.get("sha256") or "").lower() == package["sha256"] and
+        int(status.get("size") or 0) == package["size"]
+    )
+    if same_asset:
+        write_control_event(ser, pet_avatar_event(avatar))
+        return avatar, package["asset_key"], False
+
+    begin_event = {
+        "type": "avatar_begin",
+        "proto": AVATAR_PROTOCOL_VERSION,
+        "avatar": avatar,
+        "size": package["size"],
+        "sha256": package["sha256"],
+    }
+    for attempt in range(10):
+        write_control_event(ser, begin_event)
+        ready = read_device_event(ser, wanted_type="avatar_ready",
+                                  timeout_seconds=15.0)
+        if ready is None:
+            raise serial.SerialException("等待设备 avatar_ready 应答超时")
+        if ready.get("ok") is not False:
+            break
+        if ready.get("error") != "ESP_ERR_INVALID_STATE" or attempt == 9:
+            raise serial.SerialException(
+                f"设备 avatar_ready 失败: {ready.get('error') or 'unknown'}"
+            )
+        time.sleep(0.1)
+
+    data = package["data"]
+    try:
+        total = len(data)
+        for offset in range(0, total, PET_PACKAGE_CHUNK_SIZE):
+            chunk = data[offset:offset + PET_PACKAGE_CHUNK_SIZE]
+            ser.write(chunk)
+            if progress is not None:
+                progress(min(offset + len(chunk), total), total)
+        ser.flush()
+        require_device_event(ser, "avatar_received", 30.0)
+        write_control_event(ser, {
+            "type": "avatar_commit",
+            "avatar": avatar,
+            "sha256": package["sha256"],
+        })
+        require_device_event(ser, "avatar_committed", 15.0)
+    except Exception:
+        try:
+            write_control_event(ser, {"type": "avatar_abort"})
+        except Exception:
+            pass
+        raise
+
+    write_control_event(ser, pet_avatar_event(avatar))
+    return avatar, package["asset_key"], True
+
+
 def send_pet_avatar(ser: serial.Serial, avatar_id: str | None,
                     *, echo: bool = True,
                     project_meta: dict | None = None) -> str:
-    avatar = available_avatar_or_codex(avatar_id)
-    event = pet_avatar_event(avatar)
-    if project_meta:
-        event.update(project_meta)
-    send(ser, event, echo=echo)
+    avatar, _, uploaded = sync_pet_avatar_asset(ser, avatar_id)
+    if echo:
+        action = "上传并切换" if uploaded else "切换"
+        LOG.info("宠物形象已%s: %s", action, pet_display_name(avatar))
     return avatar
 
 
@@ -1367,7 +1527,10 @@ def read_device_event(ser: serial.Serial, wanted_type: str | None = None,
             if wanted_type is None or event.get("type") == wanted_type:
                 return event
     finally:
-        ser.timeout = old_timeout
+        try:
+            ser.timeout = old_timeout
+        except (OSError, getattr(serial, "SerialException", OSError)):
+            pass
     return None
 
 

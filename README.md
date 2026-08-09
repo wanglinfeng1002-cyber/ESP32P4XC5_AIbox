@@ -5,8 +5,9 @@
 ## 当前功能
 
 - AXS15260D 6.2 寸 MIPI-DSI 显示，物理分辨率 452×1280，应用横屏 1280×452。
-- LVGL 9.5 Codex Pet 界面，内置 8 套宠物形象、消息中心和一周剩余额度显示；不再显示已取消的 5 小时窗口，横屏左侧宠物及其右上气泡已同步下移 16 像素。
-- USB CDC + MSC 复合设备：上位机通过 CDC 推送 Codex 事件，同时向 Windows 提供内置驱动 U 盘。
+- LVGL 9.5 Codex Pet 界面，内置 8 套兜底形象、消息中心和一周剩余额度显示；不再显示已取消的 5 小时窗口，横屏左侧宠物及其右上气泡已同步下移 16 像素。
+- USB CDC + MSC 复合设备：上位机通过 CDC 推送 Codex 事件和动态宠物素材，同时向 Windows 提供内置驱动 U 盘。
+- 独立 `pet_assets` A/B 素材分区：电脑切换形象后按 SHA-256 判断是否需要上传，完整 CRC 校验通过后热切换，传输中断继续使用旧槽。
 - AXS15260D 触摸使用 GPIO27 INT 唤醒独立任务，LVGL 回调只读取缓存；触摸与 AXP2101 复用 I2C1。
 - ES8389 提示音输出，单声道 Opus 解码后复制到左右两个输出通道。
 - Windows 和 macOS 上位机源码、安装脚本及自检工具位于 `tools/`。
@@ -48,9 +49,9 @@ GPIO27 INT
 | :--- | :--- |
 | `main/main.c` | AXP2101、LCD、LVGL、触摸和 Codex Pet 启动顺序 |
 | `main/axs15260_lcd.c` | AIbox AXS15260D 板级显示实现 |
-| `main/codex_link.c` | USB CDC JSON 事件接收与界面更新 |
+| `main/codex_link.c` | USB CDC JSON 事件、宠物素材二进制流接收与界面更新 |
 | `main/codex_sound.cpp` | ES8389 提示音解码与双通道输出 |
-| `components/codex_pet/` | 宠物、消息流、气泡、字体和内置图像资源 |
+| `components/codex_pet/` | 宠物、A/B 素材存储、消息流、气泡、字体和内置图像资源 |
 | `components/esp_lcd_axs15260/` | AXS15260D LCD 与稳定触摸底层驱动 |
 | `main/boards/sila-p4c5/` | AXP2101 和 AIbox 板级引脚配置 |
 | `tools/` | Codex 会话跟踪、图形上位机、安装和自检工具 |
@@ -97,10 +98,27 @@ python tools\codex_tail.py
 
 上位机默认查找 `VID:PID=303A:4001` 的 USB CDC 设备。生成的 `dist/CodexPetHost.exe` 和 `dist/CodexPetHost` 不纳入源码分支，可分别通过 `tools/build_exe.ps1 -Clean` 和 `tools/build_exe.sh --clean` 重建。
 
+## 动态宠物素材
+
+- 内置的 8 个 `.cpet` 包位于 `assets/codex_pets/packages/`，上位机成品会将其一并打包。
+- 电脑切换形象时先读取设备上报的形象 ID、SHA-256 和大小；三者一致只发送切换命令，不重复写 Flash。
+- 素材不一致时，先擦写非活动槽，再通过 CDC 发送原始二进制包；设备校验包头、载荷 CRC32、ID 和 SHA-256 后，最后写入有效头并切换槽。
+- 设备启动时选择 generation 最大的有效槽；两个槽都无效时使用固件内置 Codex 形象。
+- 自定义素材包可放到 `%USERPROFILE%\.codex\avatar_assets\<形象ID>.cpet`，同名用户包优先于程序内置包。
+
+从 `assets/codex_pets/<形象ID>.webp` 生成设备包：
+
+```powershell
+python tools\build_pet_assets.py --format package --pets codex seedy
+```
+
+动态分区表第一次启用时必须执行完整 `idf.py flash`，只烧应用程序无法创建新的驱动盘和宠物素材分区。
+
 ## 驱动 U 盘
 
 - 设备保持 `VID:PID=303A:4001`，接口 0/1 为 CDC，接口 2 为 MSC 大容量存储。
-- `assets` FAT 分区位于 `0x810000`，大小 `0x7F0000`，随 `idf.py flash` 自动烧录。
+- `assets` FAT 分区位于 `0x810000`，大小 `0x400000`（4 MiB），随 `idf.py flash` 自动烧录。2 MiB 布局在 Windows 首次写入系统卷信息后实测不稳定，因此没有继续采用。
+- 私有 `pet_assets` 分区位于 `0xC10000`，大小 `0x3F0000`；不会作为盘符暴露给 Windows，设备按分区容量动态划分为两个约 1.94 MiB 的原子更新槽。
 - U 盘镜像只取 `usb_driver_disk/`，不会把 `assets/codex_pets/` 等开发素材打进 Flash。
 - 盘内直接包含 `xfz1986_usb_graphic.inf`、已签名的 CAT、UMDF DLL、`install_driver.cmd`、安装说明和图标，不再使用来源口径不清晰的外层 EXE 安装包。
 - 副屏驱动只匹配 `USB\VID_303A&PID_2987` 或 `USB\VID_303A&PID_2986&MI_00`；当前 Codex Pet 的 `PID_4001` 使用 Windows 内置 CDC/MSC 驱动，不会绑定副屏驱动。
@@ -114,6 +132,8 @@ python tools\codex_tail.py
 - COM10 烧录：已通过，ESP32-P4 rev v1.3，Bootloader、分区表和应用镜像哈希校验通过。
 - 串口启动：已确认 32 MiB PSRAM、AXP2101、MIPI DSI、AXS15260D、LVGL 场景、触摸固件 `0x0013`、GPIO27 INT、USB CDC 和 ES8389/I2S 初始化成功。
 - USB CDC：已收到电脑端 `token_count`、`pet_avatar`、`ping` 和 `function_call` 事件，界面刷新日志正常。
-- 周额度：2026-08-09 实测官方账号周剩余为 95%，重置日期为 8 月 16 日；板端串口已确认 `weekly=95%/8月16日`。
-- USB MSC：Windows 已将同一 `VID:PID=303A:4001` 的接口 2 枚举为 8.22 MB FAT 可移动盘；旧 EXE 已移除，盘内 INF/CAT/DLL 与源文件 SHA-256 一致，CAT 签名状态为 `Valid`。
+- 周额度：2026-08-09 12:46 实测读取官方账号 `Codex Weekly` 10080 分钟窗口，板端收到剩余 91%、重置日期 8 月 16 日；模型专属第二窗口不可用时显示未知，不再冒充账号周额度。
+- 动态素材：实机连续执行 `Seedy → Codex → Seedy` 三次完整上传，A/B/A 槽 generation 递增至 5，全程无 HP WDT；硬件复位后从槽 A 自动恢复 Seedy 57 帧素材。
+- USB MSC：Windows 枚举为 4,116,480 字节 FAT 可移动盘，剩余 3,575,808 字节；动态素材连续写入和设备复位后，盘内 7 个 INF/CAT/DLL/脚本/说明/图标文件与 `usb_driver_disk/` 源文件的大小及 SHA-256 均一致。
+- 上位机成品：最终 `CodexPetHost.exe` 大小 13,854,909 字节，归档内包含 8 个 `.cpet` 包；部署副本 SHA-256 与构建产物一致，PM2 已通过协议 v2 连接设备并确认 Seedy 素材。
 - 屏幕方向与颜色、实际触摸坐标、左右喇叭出声效果仍需人工观察或操作确认；不能仅凭初始化日志判定物理效果。

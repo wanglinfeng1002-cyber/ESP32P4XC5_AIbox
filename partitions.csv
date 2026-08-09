@@ -1,6 +1,7 @@
-# Codex Pet 固件使用 8M factory；剩余空间作为内置 Windows 驱动 U 盘。
+# Codex Pet 固件使用 8M factory；驱动 U 盘保留 4M，剩余空间用于 A/B 宠物素材。
 # Name,   Type, SubType, Offset,  Size
 nvs,      data, nvs,     0x9000,  0x6000,
 phy_init, data, phy,     0xf000,  0x1000,
 factory,  app,  factory, 0x10000, 8M,
-assets,   data, fat,     0x810000, 0x7F0000,
+assets,   data, fat,     0x810000, 0x400000,
+pet_assets,data, 0x40,   0xC10000, 0x3F0000,

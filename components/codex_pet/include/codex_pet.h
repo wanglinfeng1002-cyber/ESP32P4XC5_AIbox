@@ -24,6 +24,10 @@ codex_pet_state_t codex_pet_get_state(lv_obj_t *pet);
 /* 切换宠物形象. id 与 Codex 客户端保持一致: codex/dewey/fireball/... */
 bool codex_pet_set_avatar(lv_obj_t *pet, codex_pet_avatar_t avatar);
 bool codex_pet_set_avatar_by_id(lv_obj_t *pet, const char *avatar_id);
+
+/* 重新加载刚提交到 A/B 素材分区的活动形象，并立即切换。必须在 LVGL 锁内调用。 */
+bool codex_pet_reload_external(lv_obj_t *pet);
+
 codex_pet_avatar_t codex_pet_get_avatar(lv_obj_t *pet);
 const char *codex_pet_avatar_id(codex_pet_avatar_t avatar);
 const char *codex_pet_avatar_name(codex_pet_avatar_t avatar);

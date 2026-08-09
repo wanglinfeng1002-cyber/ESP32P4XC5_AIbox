@@ -560,7 +560,17 @@ class HostWorker(threading.Thread):
 
     def sync_avatar(self, ser, avatar_id: str | None = None, *, force: bool = False) -> None:
         avatar = self.desired_avatar_id(avatar_id)
-        asset_key = None
+        try:
+            package = codex_tail.pet_package_info(avatar)
+        except (OSError, ValueError) as exc:
+            asset_key = ("invalid", str(exc))
+            failure_key = (avatar, asset_key)
+            if failure_key != self.last_avatar_failure_key:
+                self.log(f"宠物素材包无效: {exc}")
+            self.last_avatar_failure_key = failure_key
+            self.last_avatar_retry_after = time.time() + 30.0
+            return
+        asset_key = package["asset_key"] if package else None
         failure_key = (avatar, asset_key)
         if (not force and self.last_avatar_failure_key == failure_key and
                 time.time() < self.last_avatar_retry_after):
@@ -568,19 +578,30 @@ class HostWorker(threading.Thread):
         if (not force and avatar == self.last_avatar_id and
                 asset_key == self.last_avatar_asset_key):
             return
-        event = codex_tail.pet_avatar_event(avatar)
-        if self.current_project_meta:
-            event.update(self.current_project_meta)
-        synced = self.safe_send(ser, event)
-        if not synced:
+        if package:
+            self.log(
+                f"检查设备素材: {codex_tail.pet_display_name(avatar)} "
+                f"{package['size'] / 1024:.1f} KiB"
+            )
+        try:
+            avatar, synced_key, uploaded = codex_tail.sync_pet_avatar_asset(
+                ser, avatar, force=force
+            )
+        except (SERIAL_EXCEPTION, OSError) as exc:
+            raise HostConnectionLost(f"宠物素材同步失败: {exc}") from exc
+        except (ValueError, RuntimeError) as exc:
+            self.log(f"宠物素材同步失败: {exc}")
+            self.last_avatar_failure_key = failure_key
+            self.last_avatar_retry_after = time.time() + 30.0
             return
         self.last_avatar_failure_key = None
         self.last_avatar_retry_after = 0.0
         self.last_avatar_id = avatar
-        self.last_avatar_asset_key = asset_key
+        self.last_avatar_asset_key = synced_key
         self.config["avatar_id"] = avatar
         save_config(self.config)
-        self.log(f"宠物形象已同步: {codex_tail.pet_display_name(avatar)}")
+        action = "已上传并切换" if uploaded else "已确认并切换"
+        self.log(f"宠物形象{action}: {codex_tail.pet_display_name(avatar)}")
 
     def sync_avatar_periodic(self, ser) -> None:
         if time.time() - self.last_avatar_check < 10.0:

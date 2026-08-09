@@ -10,6 +10,7 @@ VENV="$ROOT/.host_venv"
 VENV_PYTHON="$VENV/bin/python"
 BUILD_REQ="$ROOT/tools/requirements-build.txt"
 ENTRY="$ROOT/tools/codex_host_ui.py"
+PACKAGE_DIR="$ROOT/assets/codex_pets/packages"
 DIST_DIR="$ROOT/dist"
 BUILD_DIR="$ROOT/.cache/pyinstaller"
 
@@ -70,6 +71,10 @@ if [[ "${1:-}" == "--clean" ]]; then
 fi
 
 echo "运行 PyInstaller..."
+if [[ ! -f "$PACKAGE_DIR/codex.cpet" ]]; then
+    echo "缺少宠物素材包，请先运行 tools/build_pet_assets.py --format package" >&2
+    exit 1
+fi
 "$VENV_PYTHON" -m PyInstaller \
     --noconfirm --clean --onefile --windowed \
     --name "CodexPetHost" \
@@ -78,6 +83,7 @@ echo "运行 PyInstaller..."
     --specpath "$ROOT" \
     --collect-submodules "serial.tools" \
     --hidden-import "tomllib" \
+    --add-data "$PACKAGE_DIR:assets/codex_pets/packages" \
     "$ENTRY"
 
 # macOS 上 PyInstaller --windowed 会同时生成 .app bundle, 这里也提示一下

@@ -15,11 +15,12 @@ set(GENERATED_SRCS
 idf_component_register(
     SRCS
         "src/codex_pet.c"
+        "src/codex_pet_storage.c"
         "src/codex_bubble.c"
         "src/codex_feed.c"
         "src/fonts/font_dingtalk_20.c"
         "src/fonts/font_dingtalk_40.c"
         ${GENERATED_SRCS}
     INCLUDE_DIRS "include"
-    REQUIRES lvgl__lvgl esp_timer
+    REQUIRES lvgl__lvgl esp_timer esp_partition
 )

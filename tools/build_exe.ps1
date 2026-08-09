@@ -16,6 +16,7 @@ $Venv = Join-Path $Root ".host_venv"
 $VenvPython = Join-Path $Venv "Scripts\python.exe"
 $BuildReq = Join-Path $Root "tools\requirements-build.txt"
 $Entry = Join-Path $Root "tools\codex_host_ui.py"
+$PackageDir = Join-Path $Root "assets\codex_pets\packages"
 $DistDir = Join-Path $Root "dist"
 $BuildDir = Join-Path $Root ".cache\pyinstaller"
 
@@ -53,6 +54,10 @@ if ($Clean) {
 }
 
 Write-Host "Running PyInstaller..."
+if (-not (Test-Path (Join-Path $PackageDir "codex.cpet"))) {
+    throw "Pet packages are missing. Run tools\build_pet_assets.py --format package first."
+}
+$PackageData = "$PackageDir$([IO.Path]::PathSeparator)assets/codex_pets/packages"
 $Args = @(
     "-m", "PyInstaller",
     "--noconfirm",
@@ -65,6 +70,7 @@ $Args = @(
     "--specpath", $Root,
     "--collect-submodules", "serial.tools",
     "--hidden-import", "tomllib",
+    "--add-data", $PackageData,
     $Entry
 )
 & $VenvPython @Args
