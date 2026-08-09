@@ -109,6 +109,7 @@ python tools\codex_tail.py
 - 设备启动时选择 generation 最大的有效槽；两个槽都无效时使用固件内置 Codex 形象。
 - 自定义素材包可放到 `%USERPROFILE%\.codex\avatar_assets\<形象ID>.cpet`，同名用户包优先于程序内置包。
 - Codex Desktop 社区形象安装在 `%USERPROFILE%\.codex\pets\<形象ID>\`；设置项写入的 `custom:<形象ID>` 会由上位机规范化为设备素材 ID，再自动查找并同步同名 `.cpet` 包。
+- Codex Desktop 当前选择是自动同步的优先信息源，上位机保存的形象只在客户端未写入选择时回退；配置变化每 0.5 秒检查一次，已缓存或内置形象通常 1 秒内生效，首次上传还需约 2～3 秒。
 
 从 `assets/codex_pets/<形象ID>.webp` 生成设备包：
 
@@ -139,7 +140,7 @@ python tools\build_pet_assets.py --format package --pets codex seedy
 - USB CDC：已收到电脑端 `token_count`、`pet_avatar`、`ping` 和 `function_call` 事件，界面刷新日志正常。
 - 周额度：2026-08-09 13:55 实测读取官方账号 `Codex Weekly` 10080 分钟窗口，板端收到剩余 89%、重置日期 8 月 16 日；模型专属第二窗口不可用时显示未知，不再冒充账号周额度。
 - 动态素材：协议 v4、素材协议 v2 实测 613.3 KiB 高清素材首次上传 2.467～2.483 秒，A/B 已缓存素材复用 47 ms；Dewey 与 Fireball 两次真实擦写后连续动画无 Guru、panic 或 WDT，硬件复位可从槽 A 恢复 Dewey 57 帧 `96x104` I8 素材。
-- 社区形象：2026-08-09 从 `codexpet.xyz` 安装 GUGUGAGA、ikunchick 和 Usagi，三个 ZIP 的 SHA-256 均与网站 API 一致；转换后的 CPET v2 首次上传耗时 2.566～2.627 秒，设备重启可恢复 `custom:ikunchick`，连续运行无 Guru、panic 或 WDT。
+- 社区形象：2026-08-09 已移除 GUGUGAGA、ikunchick 和 Usagi，改为安装 Snoopy & Woodstock、Lucky Cat 和 Azukisan；三个网站 V2 包均通过 8×11、1536×2288 与透明度校验，设备 CPET 包已逐个真实上传和切换，硬件复位可从素材分区恢复 `snoopy-woodstock` 57 帧素材。
 - USB MSC：4 MiB `assets.bin` 已解包校验，根目录、`Mac/`、`Windows/` 内共 13 个文件，文件大小和 SHA-256 与 `usb_driver_disk/` 源文件全部一致。
-- 上位机成品：协议 v4 `CodexPetHost.exe` 大小 13,415,398 字节，归档内包含 8 个 CPET v2 素材包；构建产物与部署副本 SHA-256 均为 `84FECB4B6CB3D5F55FFEB2B7AA59EF5F9FFF96879F0A47714E5EFD7522ECE37D`，PM2 已确认可识别并同步 Codex Desktop 的 `custom:<形象ID>` 设置。
+- 上位机成品：协议 v4 `CodexPetHost.exe` 大小 13,415,332 字节，归档内包含 8 个 CPET v2 素材包；构建产物与部署副本 SHA-256 均为 `ED10010D6B77ED3E00B7DF399A9EE0A6B886A6A0100EBE8573430E90F935A961`。2026-08-09 实测旧上位机仍保存 `snoopy-woodstock` 时，PM2 新版启动后以 Codex Desktop 的 `custom:azukisan` 为准，连接设备至完成缓存切换共 2 秒；运行期间设置变化每 0.5 秒检查一次。
 - 屏幕方向与颜色、实际触摸坐标、左右喇叭出声效果仍需人工观察或操作确认；不能仅凭初始化日志判定物理效果。

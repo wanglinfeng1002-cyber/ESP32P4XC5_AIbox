@@ -50,6 +50,7 @@ INSTANCE_LOCK_HOST = "127.0.0.1"
 INSTANCE_LOCK_PORT = 40321
 AGENT_DEDUPE_SECONDS = 10 * 60
 AGENT_DEDUPE_LIMIT = 128
+AVATAR_CHECK_INTERVAL_SECONDS = 0.5
 DEFAULT_CONFIG = {
     "port": "",
     "baud": 115200,
@@ -546,17 +547,15 @@ class HostWorker(threading.Thread):
     def desired_avatar_id(self, avatar_id: str | None = None) -> str:
         if avatar_id:
             return codex_tail.available_avatar_or_codex(avatar_id)
+        codex_avatar = codex_tail.selected_avatar_from_codex_config()
+        if codex_avatar:
+            # Codex 客户端设置是自动同步的唯一信息源；上位机配置只用于
+            # 客户端尚未写入选择时的兼容回退，避免旧的第三方形象锁死后续切换。
+            return codex_tail.available_avatar_or_codex(codex_avatar)
         host_avatar = codex_tail.normalize_avatar_id(
             str(self.config.get("avatar_id") or "")
         )
-        if (host_avatar not in codex_tail.AVATAR_NAMES and
-                host_avatar in codex_tail.available_pet_avatars()):
-            return host_avatar
-        return codex_tail.available_avatar_or_codex(
-            codex_tail.selected_avatar_from_codex_config() or
-            host_avatar or
-            "codex"
-        )
+        return codex_tail.available_avatar_or_codex(host_avatar or "codex")
 
     def sync_avatar(self, ser, avatar_id: str | None = None, *, force: bool = False) -> None:
         avatar = self.desired_avatar_id(avatar_id)
@@ -606,7 +605,7 @@ class HostWorker(threading.Thread):
         self.log(f"宠物形象{action}: {codex_tail.pet_display_name(avatar)}")
 
     def sync_avatar_periodic(self, ser) -> None:
-        if time.time() - self.last_avatar_check < 10.0:
+        if time.time() - self.last_avatar_check < AVATAR_CHECK_INTERVAL_SECONDS:
             return
         self.last_avatar_check = time.time()
         self.sync_avatar(ser)
