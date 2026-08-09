@@ -1,7 +1,5 @@
-# P4 屏幕 + OV2710 视频流固件分区表。esp_video/ISP 组件较大，factory 放大到 8M。
-# assets：FAT 分区经 USB MSC 曝露为 U 盘，预置 Windows IDD 驱动安装包。
+# Codex Pet 固件包含多套宠物图像和字体资源，factory 分区放大到 8M。
 # Name,   Type, SubType, Offset,  Size
 nvs,      data, nvs,     0x9000,  0x6000,
 phy_init, data, phy,     0xf000,  0x1000,
-factory,  app,  factory, ,        8M,
-assets,   data, fat,     ,        0x7F0000,
+factory,  app,  factory, 0x10000, 8M,

@@ -1,88 +1,59 @@
-# ESP32-P4 AXS15260D 6.2 寸 USB 副屏
+# Sila P4+C5 Codex Pet USB 终端
 
-本分支用于把 Sila P4+C5 AIbox 的 AXS15260D 6.2 寸 MIPI-DSI 屏作为 Windows USB 扩展显示器（含触摸回传与驱动 U 盘：设备以 MSC 曝露内置的 Windows 驱动安装包，插上即装）。默认启动 USB 副屏模式；关闭该模式后，可运行 OV2710 MIPI-CSI 摄像头直显。
+本分支把参考工程 `E:\ESP32P4\esp32p4_6.2in_axs15260d` 的 Codex Pet USB 应用移植到 Sila P4+C5 AIbox。参考基线为 `codex-pet-usb` 分支提交 `e576444`；显示、触摸、电源和音频按当前 AIbox 硬件重新适配，没有直接沿用参考板 GPIO。
 
-## 默认 USB 副屏路径
+## 当前功能
+
+- AXS15260D 6.2 寸 MIPI-DSI 显示，物理分辨率 452×1280，应用横屏 1280×452。
+- LVGL 9.5 Codex Pet 界面，内置 8 套宠物形象、消息中心和 Token 配额显示。
+- USB CDC 事件链路，上位机自动跟踪 Codex 会话并把状态和正式回复推送到屏幕。
+- AXS15260D 触摸使用 GPIO27 INT 唤醒独立任务，LVGL 回调只读取缓存；触摸与 AXP2101 复用 I2C1。
+- ES8389 提示音输出，单声道 Opus 解码后复制到左右两个输出通道。
+- Windows 和 macOS 上位机源码、安装脚本及自检工具位于 `tools/`。
+
+## 移植边界
+
+参考工程和 AIbox 的板级差异如下：
+
+| 功能 | 参考工程 | 当前 AIbox |
+| :--- | :--- | :--- |
+| LCD 复位 | GPIO24 | GPIO26 |
+| LCD 背光 | GPIO29 | GPIO30 |
+| 触摸总线 | I2C0，GPIO26/27 | I2C1，GPIO28/29 |
+| 触摸中断 | GPIO25 | GPIO27 |
+| 触摸复位 | GPIO28 | 与 LCD 复位共线，驱动按未连接处理 |
+| 电源管理 | 无 AXP2101 前置初始化 | AXP2101：ALDO2=1.8V、ALDO3=1.5V、ALDO4=3.3V |
+| 音频 Codec | ES8311 | ES8389，无 MCLK，PA_CTRL=GPIO31 |
+| 方向按键 | GPIO47 | 未引出，固定横屏 |
+
+## 显示与触摸链路
+
+显示沿用已知可用 AXS15260D 组合：LVGL 内部色深 16 位，面板和显示层使用 RGB888；显示缓冲位于 PSRAM，双缓冲、软件旋转，`avoid_tearing=false`。应用在创建界面前设置 `LV_DISPLAY_ROTATION_90`。
+
+触摸链路为：
 
 ```text
-Windows IDD 虚拟显示器 1280x452
-    -> JPEG 压缩
-    -> USB HS Vendor Bulk（最新帧优先，积压即丢）
-    -> ESP32-P4 硬件 JPEG 解码为 RGB888（流水线级1）
-    -> PPA 硬件旋转 90 度直写 DPI 双 framebuffer（流水线级2，零拷贝切换）
-    -> AXS15260D 452x1280 面板扫描输出
-
-触摸：AXS15260 INT(GPIO27) -> 防抖滤波 -> 旋转映射 -> HID 触摸屏 -> Windows
+GPIO27 INT
+    -> codex_touch 独立任务读取 AXS15260D
+    -> 严格验帧与 I2C 恢复
+    -> 更新最近坐标和按压状态
+    -> LVGL 事件模式读取缓存
 ```
 
-AXS15260D 的面板原生坐标是 452×1280，Windows 侧使用横屏 1280×452。全程 RGB888，旋转由 PPA 硬件完成，解码与旋转两级流水线并行。触摸坐标映射与显示旋转互逆。详见 `main/usb_screen/README.md`。
+全 `FF` 空闲帧和“没有新事件”不会伪造松开动作；持续非法帧由现有触摸驱动执行 I2C 总线恢复。
 
-## 组成
+## 主要目录
 
-| 文件 | 作用 |
+| 路径 | 作用 |
 | :--- | :--- |
-| `main/main.c` | 初始化 AXP2101、AXS15260D，并按配置启动 USB 副屏或 OV2710 预览 |
-| `main/axs15260_lcd.c/.h` | AXS15260D MIPI DSI、RGB888 双 framebuffer、背光初始化 |
-| `components/esp_lcd_axs15260` | AXS15260D 面板初始化命令、DPI 包装层和触摸底层驱动 |
-| `main/usb_screen/` | TinyUSB Vendor+HID、帧缓冲、JPEG 解码、PPA 旋转与触摸回传 |
-| `main/app_video.c/.h` | 非 USB 模式下的 OV2710 V4L2 取帧路径 |
-| `main/boards/sila-p4c5/pmu_axp2101.cc/.h` | AXP2101 初始化与外设电源配置 |
-| `components/XPowersLib` | AXP2101 驱动依赖 |
-
-## 面板参数与硬件依据
-
-当前 AXS15260D 链路参数：
-
-- 物理分辨率：452×1280。
-- 应用横屏分辨率：1280×452。
-- MIPI DSI：2 Lane，Lane 速率 1000Mbps。
-- DPI 像素时钟：48MHz。
-- 像素格式：RGB888，24bpp。
-- framebuffer：2 个。
-- 面板初始化与 DPI 时序来源：`components/esp_lcd_axs15260/include/esp_lcd_axs15260.h` 及组件内厂家初始化序列。
-- 移植基线：本机已知可用工程 `E:\ESP32P4\esp32p4_6.2in_axs15260d`。
-
-## 引脚与电源
-
-| 信号 | P4 GPIO |
-| :--- | :--- |
-| LCD_RST | IO26 |
-| LCD_BL（高电平点亮） | IO30 |
-| AXS15260D TP_INT | IO27 |
-| AXS15260D TP_SDA / AXP2101 SDA | IO28 |
-| AXS15260D TP_SCL / AXP2101 SCL | IO29 |
-| OV2710 SCCB SDA | IO7 |
-| OV2710 SCCB SCL | IO8 |
-
-MIPI DSI 与 MIPI CSI 数据、时钟使用 ESP32-P4 专用 PHY 引脚。
-
-触摸注意事项（本板已验证）：TP_RST 与 LCD_RST 共用 IO26，触摸驱动必须传 rst=NC；触摸与 AXP2101 共享 I2C1 总线；触摸任务为 INT 事件驱动，空闲期不读 I2C。Windows 侧首次使用需在"控制面板 -> 平板电脑设置 -> 设置"把触摸映射到副屏。
-
-AXP2101 上电配置：
-
-| 电源 | 电压 |
-| :--- | :--- |
-| ALDO2 | 1.8V |
-| ALDO3 | 1.5V |
-| ALDO4 | 3.3V |
-
-## 关键配置
-
-主要默认配置位于 `sdkconfig.defaults`：
-
-- `CONFIG_APP_USB_SCREEN_MODE=y`：默认启用 USB 副屏。
-- `CONFIG_APP_USB_TOUCH_ENABLE=y`：触摸回传（复合设备，PID 0x2986；关闭则纯显示，PID 0x2987）。
-- `CONFIG_USB_EXTEND_SCREEN_WIDTH=1280`。
-- `CONFIG_USB_EXTEND_SCREEN_HEIGHT=452`。
-- `CONFIG_USB_EXTEND_SCREEN_MAX_FPS=40`。
-- `CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B=2000000`。
-- ESP32-P4 v1.x、16MB Flash、HEX 200MHz PSRAM。
-- `CONFIG_IDF_EXPERIMENTAL_FEATURES=y`：**必需**。200MHz PSRAM + XIP 缺此项时 MSPI 时序偏差
-  会静默损坏 DSI framebuffer（整屏不显示/花屏且无任何报错），本板已两次实测踩坑。
-- PSRAM XIP、L2 Cache 256KB、Cache Line 128B，与已知可用 AXS15260D 工程保持一致。
-- OV2710 备用路径使用 1280×720 RAW10 25fps，`esp_video` 输出 RGB565。
-
-关闭 `CONFIG_APP_USB_SCREEN_MODE` 后，摄像头路径从 1280×720 中心裁出 1280×452，使用 PPA 旋转并转换为 452×1280 RGB888 后写入 DSI framebuffer。
+| `main/main.c` | AXP2101、LCD、LVGL、触摸和 Codex Pet 启动顺序 |
+| `main/axs15260_lcd.c` | AIbox AXS15260D 板级显示实现 |
+| `main/codex_link.c` | USB CDC JSON 事件接收与界面更新 |
+| `main/codex_sound.cpp` | ES8389 提示音解码与双通道输出 |
+| `components/codex_pet/` | 宠物、消息流、气泡、字体和内置图像资源 |
+| `components/esp_lcd_axs15260/` | AXS15260D LCD 与稳定触摸底层驱动 |
+| `main/boards/sila-p4c5/` | AXP2101 和 AIbox 板级引脚配置 |
+| `tools/` | Codex 会话跟踪、图形上位机、安装和自检工具 |
 
 ## 构建
 
@@ -95,10 +66,40 @@ $env:IDF_PYTHON_ENV_PATH = 'C:\Espressif\python_env\idf5.5_py3.11_env'
 cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 ```
 
-构建成功标志：
+构建成功以输出包含 `Project build complete` 为准。构建成功只能证明固件可编译；烧录后仍需通过串口日志和实机确认供电、方向、颜色、触摸及左右声道。
 
-```text
-Project build complete.
+## 上位机
+
+Windows 一键入口：
+
+```powershell
+tools\run_host_windows.cmd
 ```
 
-烧录后需要继续通过串口日志和实际画面确认面板初始化、首帧方向、颜色与完整显示区域；仅构建成功不能证明硬件显示已经正常。
+Windows 调试入口：
+
+```powershell
+tools\run_host_debug_windows.cmd
+```
+
+macOS 入口：
+
+```bash
+chmod +x tools/install_mac.sh tools/run_host_mac.command
+./tools/run_host_mac.command
+```
+
+命令行会话跟踪：
+
+```powershell
+python tools\codex_tail.py
+```
+
+上位机默认查找 `VID:PID=303A:4001` 的 USB CDC 设备。生成的 `dist/CodexPetHost.exe` 和 `dist/CodexPetHost` 不纳入源码分支，可分别通过 `tools/build_exe.ps1 -Clean` 和 `tools/build_exe.sh --clean` 重建。
+
+## 验证状态
+
+- 源码与板级适配：已移植。
+- ESP-IDF 5.5.4 构建：已通过，输出包含 `Project build complete`。
+- 固件大小：`0x6820a0` 字节，8 MiB factory 分区剩余 19%。
+- 实机显示、触摸和 ES8389 双喇叭：需要烧录后确认，不能仅凭构建成功判定。

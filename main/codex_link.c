@@ -1,0 +1,737 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include "codex_link.h"
+
+#include <stdbool.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "codex_bubble.h"
+#include "codex_feed.h"
+#include "codex_pet.h"
+#include "codex_sound.h"
+#include "esp_app_desc.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "esp_lvgl_port.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "tinyusb.h"
+#include "tinyusb_cdc_acm.h"
+
+extern void codex_demo_stop(void);
+
+static const char *TAG = "codex_link";
+
+#define LINE_BUF_SIZE 32768
+#define CODEX_LINK_PROTOCOL_VERSION 1
+#define CODEX_USB_CDC_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN)
+#define TX_LINE_MAX_LEN 192  // 反向短消息上限 (hello / version_mismatch 等)
+#define TX_QUEUE_DEPTH 8
+
+/* 反向 TX 队列项: 一行 JSON 字符串 (含末尾 '\n'). 不超过 TX_LINE_MAX_LEN. */
+typedef struct {
+    char line[TX_LINE_MAX_LEN];
+    size_t len;
+} tx_item_t;
+
+static codex_link_ui_t s_ui = {0};
+static TaskHandle_t s_rx_task_handle = NULL;
+static volatile bool s_hello_requested = false;
+static QueueHandle_t s_tx_queue = NULL;
+
+static const tusb_desc_device_t s_usb_device_desc = {
+    .bLength = sizeof(s_usb_device_desc),
+    .bDescriptorType = TUSB_DESC_DEVICE,
+    .bcdUSB = 0x0200,
+    .bDeviceClass = TUSB_CLASS_MISC,
+    .bDeviceSubClass = MISC_SUBCLASS_COMMON,
+    .bDeviceProtocol = MISC_PROTOCOL_IAD,
+    .bMaxPacketSize0 = 64,
+    .idVendor = TINYUSB_ESPRESSIF_VID,
+    .idProduct = 0x4001,
+    .bcdDevice = 0x0100,
+    .iManufacturer = 0x01,
+    .iProduct = 0x02,
+    .iSerialNumber = 0x03,
+    .bNumConfigurations = 0x01,
+};
+
+static const tusb_desc_device_qualifier_t s_usb_qualifier_desc = {
+    .bLength = sizeof(tusb_desc_device_qualifier_t),
+    .bDescriptorType = TUSB_DESC_DEVICE_QUALIFIER,
+    .bcdUSB = 0x0200,
+    .bDeviceClass = TUSB_CLASS_MISC,
+    .bDeviceSubClass = MISC_SUBCLASS_COMMON,
+    .bDeviceProtocol = MISC_PROTOCOL_IAD,
+    .bMaxPacketSize0 = 64,
+    .bNumConfigurations = 0x01,
+    .bReserved = 0,
+};
+
+static const uint8_t s_usb_fs_config_desc[] = {
+    TUD_CONFIG_DESCRIPTOR(1, 2, 0, CODEX_USB_CDC_TOTAL_LEN,
+                          TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+    TUD_CDC_DESCRIPTOR(0, 4, 0x81, 8, 0x02, 0x82, 64),
+};
+
+static const uint8_t s_usb_hs_config_desc[] = {
+    TUD_CONFIG_DESCRIPTOR(1, 2, 0, CODEX_USB_CDC_TOTAL_LEN,
+                          TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+    TUD_CDC_DESCRIPTOR(0, 4, 0x81, 8, 0x02, 0x82, 512),
+};
+
+static const char s_usb_langid[] = {0x09, 0x04};
+static const char *s_usb_string_desc[] = {
+    s_usb_langid,
+    "sila",
+    "Codex Pet CDC",
+    "0001",
+    "Codex Link",
+};
+
+typedef struct {
+    char *body;            /* lv_malloc, 在 cb 中释放 */
+    char *title;
+    char *bubble_role;
+    char *bubble_text;
+    char *time_text;
+    char *project_icon;
+    uint32_t project_color;
+    codex_pet_state_t next_state;
+    codex_feed_kind_t kind;
+    int64_t total_tokens;
+    int primary_percent;
+    int secondary_percent;
+    char *avatar_id;
+    char *primary_reset;
+    char *secondary_reset;
+    bool change_state;
+    bool add_card;
+    bool show_bubble;
+    bool hide_bubble;
+    bool stop_demo;
+    bool update_usage;
+    bool update_avatar;
+} ui_event_t;
+
+static char *dup_lv_text(const char *text) {
+    if (!text || !text[0]) return NULL;
+    size_t n = strlen(text);
+    char *out = lv_malloc(n + 1);
+    if (out) memcpy(out, text, n + 1);
+    return out;
+}
+
+/* 把一行 JSON 入 TX 队列, 由 rx_task 负责实际 USB 发送. 不阻塞调用方. */
+static bool enqueue_tx_line(const char *line, size_t len) {
+    if (!s_tx_queue || !line || len == 0 || len >= TX_LINE_MAX_LEN) return false;
+    tx_item_t item;
+    memcpy(item.line, line, len);
+    item.line[len] = '\0';
+    item.len = len;
+    if (xQueueSend(s_tx_queue, &item, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "⚠️ TX 队列满, 丢弃: %.40s", line);
+        return false;
+    }
+    if (s_rx_task_handle) xTaskNotifyGive(s_rx_task_handle);
+    return true;
+}
+
+static void drain_tx_queue(void) {
+    if (!s_tx_queue) return;
+    tx_item_t item;
+    while (xQueueReceive(s_tx_queue, &item, 0) == pdTRUE) {
+        size_t queued = tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0,
+                                                   (const uint8_t *)item.line,
+                                                   item.len);
+        if (queued != item.len) {
+            ESP_LOGW(TAG, "⚠️ TX 写入不完整: %u/%u",
+                     (unsigned)queued, (unsigned)item.len);
+        }
+        // 非阻塞 flush, 不等待 USB 主机消费
+        tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0);
+    }
+}
+
+/* 百分比协议: 0-100 为真实剩余比例 (0 = 已耗尽), 负值 = 未知 (上位机
+ * 无快照时省略字段或发 -1). 两端共用这一定义, 不再用 0 兼作未知. */
+#define PERCENT_UNKNOWN (-1)
+
+static int clamp_percent(int value) {
+    if (value < 0) return 0;
+    if (value > 100) return 100;
+    return value;
+}
+
+static void format_grouped_i64(int64_t value, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    if (value < 0) value = 0;
+
+    char raw[32];
+    snprintf(raw, sizeof(raw), "%" PRId64, value);
+    size_t len = strlen(raw);
+    size_t commas = len > 0 ? (len - 1) / 3 : 0;
+    size_t need = len + commas + 1;
+    if (need > out_size) {
+        snprintf(out, out_size, "%" PRId64, value);
+        return;
+    }
+
+    size_t ri = len;
+    size_t oi = need - 1;
+    out[oi--] = '\0';
+    int group = 0;
+    while (ri > 0) {
+        if (group == 3) {
+            out[oi--] = ',';
+            group = 0;
+        }
+        out[oi--] = raw[--ri];
+        group++;
+    }
+}
+
+static void format_tokens(int64_t value, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    if (value < 0) value = 0;
+
+    if (value < 100000000LL) {
+        int64_t tenths = (value + 50000LL) / 100000LL;
+        snprintf(out, out_size, "%" PRId64 ".%" PRId64 "M",
+                 tenths / 10, tenths % 10);
+        return;
+    }
+
+    int64_t millions = (value + 500000LL) / 1000000LL;
+    char grouped[24];
+    format_grouped_i64(millions, grouped, sizeof(grouped));
+    snprintf(out, out_size, "%sM", grouped);
+}
+
+static void update_usage(const ui_event_t *ev) {
+    if (!ev->update_usage) return;
+
+    char tokens[24];
+    format_tokens(ev->total_tokens, tokens, sizeof(tokens));
+    if (s_ui.token_total_label) {
+        lv_label_set_text(s_ui.token_total_label, tokens);
+    }
+
+    /* 未知 (负值) 时保留上一次的显示, 不把 0 当真实数据画上去 */
+    if (ev->primary_percent >= 0) {
+        int primary = clamp_percent(ev->primary_percent);
+        if (s_ui.primary_quota_bar) {
+            lv_bar_set_value(s_ui.primary_quota_bar, primary, LV_ANIM_ON);
+        }
+        if (s_ui.primary_quota_label) {
+            lv_label_set_text_fmt(s_ui.primary_quota_label, "%d%%", primary);
+        }
+    }
+    if (ev->secondary_percent >= 0) {
+        int secondary = clamp_percent(ev->secondary_percent);
+        if (s_ui.secondary_quota_bar) {
+            lv_bar_set_value(s_ui.secondary_quota_bar, secondary, LV_ANIM_ON);
+        }
+        if (s_ui.secondary_quota_label) {
+            lv_label_set_text_fmt(s_ui.secondary_quota_label, "%d%%", secondary);
+        }
+    }
+    if (ev->primary_percent >= 0 && s_ui.primary_reset_label && ev->primary_reset) {
+        lv_label_set_text(s_ui.primary_reset_label, ev->primary_reset);
+    }
+    if (ev->secondary_percent >= 0 && s_ui.secondary_reset_label && ev->secondary_reset) {
+        lv_label_set_text(s_ui.secondary_reset_label, ev->secondary_reset);
+    }
+    ESP_LOGI(TAG, "📊 用量 UI 已刷新 total=%s primary=%d%% secondary=%d%%",
+             tokens, ev->primary_percent, ev->secondary_percent);
+}
+
+static void update_avatar(const ui_event_t *ev) {
+    if (!ev->update_avatar || !s_ui.pet || !ev->avatar_id) return;
+    if (!codex_pet_set_avatar_by_id(s_ui.pet, ev->avatar_id)) {
+        ESP_LOGW(TAG, "⚠️ 不支持的宠物形象: %s", ev->avatar_id);
+    }
+}
+
+static void free_ui_event(ui_event_t *ev) {
+    if (!ev) return;
+    if (ev->body) lv_free(ev->body);
+    if (ev->title) lv_free(ev->title);
+    if (ev->bubble_role) lv_free(ev->bubble_role);
+    if (ev->bubble_text) lv_free(ev->bubble_text);
+    if (ev->avatar_id) lv_free(ev->avatar_id);
+    if (ev->time_text) lv_free(ev->time_text);
+    if (ev->project_icon) lv_free(ev->project_icon);
+    if (ev->primary_reset) lv_free(ev->primary_reset);
+    if (ev->secondary_reset) lv_free(ev->secondary_reset);
+    lv_free(ev);
+}
+
+static void apply_ui_event(void *arg) {
+    ui_event_t *ev = arg;
+    if (!ev) return;
+
+    if (ev->stop_demo) codex_demo_stop();
+    update_usage(ev);
+    update_avatar(ev);
+
+    if (ev->change_state && s_ui.pet) {
+        codex_pet_set_state(s_ui.pet, ev->next_state);
+    }
+    if (ev->add_card && s_ui.feed) {
+        codex_feed_add_project(s_ui.feed, ev->kind, ev->title,
+                               ev->body, ev->time_text,
+                               ev->project_icon, ev->project_color);
+    }
+    if (ev->show_bubble && s_ui.bubble) {
+        codex_bubble_show(s_ui.bubble, ev->bubble_role, ev->bubble_text);
+    } else if (ev->hide_bubble && s_ui.bubble) {
+        codex_bubble_hide(s_ui.bubble);
+    }
+
+    free_ui_event(ev);
+}
+
+/* 从 codex_rx 任务投递到 LVGL 任务. lv_async_call 会向 LVGL 全局 timer
+ * 链表插入节点, 与 LVGL 任务的 lv_timer_handler 并发, 必须持 LVGL 锁. */
+static void post_event_async(ui_event_t *ev, const char *what) {
+    lvgl_port_lock(0);
+    lv_result_t res = lv_async_call(apply_ui_event, ev);
+    lvgl_port_unlock();
+    if (res != LV_RESULT_OK) {
+        ESP_LOGW(TAG, "⚠️ %s 异步事件投递失败", what);
+        free_ui_event(ev);
+    }
+}
+
+/* 状态卡 UI 已下线, post_ui_event 现在只负责: 宠物状态 / 消息卡 / 气泡 / 项目色. */
+static void post_ui_event(codex_feed_kind_t kind, const char *title,
+                          const char *text, bool add_card,
+                          bool change_state, codex_pet_state_t st,
+                          const char *bubble_role,
+                          const char *bubble_text,
+                          const char *time_text,
+                          const char *project_icon,
+                          uint32_t project_color) {
+    ui_event_t *ev = lv_malloc_zeroed(sizeof(*ev));
+    if (!ev) {
+        ESP_LOGE(TAG, "❌ UI 事件内存分配失败");
+        return;
+    }
+
+    ev->body = dup_lv_text(text);
+    ev->title = dup_lv_text(title);
+    ev->kind = kind;
+    ev->add_card = add_card;
+    ev->change_state = change_state;
+    ev->next_state = st;
+    ev->bubble_role = dup_lv_text(bubble_role ? bubble_role : "system");
+    ev->time_text = dup_lv_text(time_text);
+    ev->project_icon = dup_lv_text(project_icon);
+    ev->project_color = project_color;
+    /* 气泡作为持久状态牌使用: 有新状态就替换, 不因普通状态流转自动隐藏。 */
+    const char *bt = bubble_text && bubble_text[0] ? bubble_text : text;
+    ev->bubble_text = dup_lv_text(bt);
+    ev->show_bubble = change_state && ev->bubble_text && ev->bubble_text[0];
+    ev->hide_bubble = false;
+    ev->stop_demo = add_card || change_state;
+
+    post_event_async(ev, "UI");
+}
+
+/* 只更新气泡, 不切宠物状态、不创建消息卡 (伪打字机增量帧). */
+static void post_bubble_event(const char *role, const char *text) {
+    if (!text || !text[0]) return;
+    ui_event_t *ev = lv_malloc_zeroed(sizeof(*ev));
+    if (!ev) {
+        ESP_LOGE(TAG, "❌ 气泡事件内存分配失败");
+        return;
+    }
+    /* role 指向 cJSON 树内部, handle_line 返回前会被释放, 必须复制 */
+    ev->bubble_role = dup_lv_text(role ? role : "thinking");
+    ev->bubble_text = dup_lv_text(text);
+    ev->show_bubble = ev->bubble_text != NULL;
+    // kind/change_state/add_card 等保持 0/false, apply_ui_event 只走 bubble 分支
+
+    post_event_async(ev, "气泡");
+}
+
+static void post_avatar_event(const char *avatar_id) {
+    ui_event_t *ev = lv_malloc_zeroed(sizeof(*ev));
+    if (!ev) {
+        ESP_LOGE(TAG, "❌ 宠物形象事件内存分配失败");
+        return;
+    }
+
+    ev->avatar_id = dup_lv_text(avatar_id);
+    ev->kind = CODEX_FEED_TASK_DONE;
+    ev->update_avatar = true;
+    ev->stop_demo = true;
+    ESP_LOGI(TAG, "🖼️ 同步宠物形象 avatar=%s", avatar_id ? avatar_id : "(空)");
+
+    post_event_async(ev, "宠物形象");
+}
+
+static void post_usage_event(int64_t total_tokens, int primary_percent,
+                             int secondary_percent,
+                             const char *primary_reset,
+                             const char *secondary_reset) {
+    ui_event_t *ev = lv_malloc_zeroed(sizeof(*ev));
+    if (!ev) {
+        ESP_LOGE(TAG, "❌ Token 事件内存分配失败");
+        return;
+    }
+
+    ev->kind = CODEX_FEED_TASK_DONE;
+    ev->total_tokens = total_tokens;
+    ev->primary_percent = primary_percent;
+    ev->secondary_percent = secondary_percent;
+    ev->primary_reset = dup_lv_text(primary_reset ? primary_reset : "--");
+    ev->secondary_reset = dup_lv_text(secondary_reset ? secondary_reset : "--");
+    ev->update_usage = true;
+    ESP_LOGI(TAG, "📊 用量同步 total=%" PRId64 " primary=%d%%/%s secondary=%d%%/%s",
+             total_tokens, primary_percent, primary_reset ? primary_reset : "--",
+             secondary_percent, secondary_reset ? secondary_reset : "--");
+
+    post_event_async(ev, "Token");
+}
+
+static int json_number_or(const cJSON *root, const char *name, int fallback) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
+    return cJSON_IsNumber(item) ? item->valueint : fallback;
+}
+
+static int64_t json_i64_or(const cJSON *root, const char *name, int64_t fallback) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
+    return cJSON_IsNumber(item) ? (int64_t)item->valuedouble : fallback;
+}
+
+static uint32_t json_color_or(const cJSON *root, const char *name,
+                              uint32_t fallback) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
+    if (cJSON_IsNumber(item)) {
+        return (uint32_t)item->valuedouble & 0xFFFFFFu;
+    }
+    if (cJSON_IsString(item) && item->valuestring) {
+        const char *s = item->valuestring;
+        if (s[0] == '#') s++;
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+        unsigned value = 0;
+        if (sscanf(s, "%x", &value) == 1) {
+            return value & 0xFFFFFFu;
+        }
+    }
+    return fallback;
+}
+
+static const char *json_string_or(const cJSON *root, const char *name,
+                                  const char *fallback) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
+    return cJSON_IsString(item) ? item->valuestring : fallback;
+}
+
+static void play_quota_alert_if_needed(int primary_percent,
+                                       int secondary_percent) {
+    /* 0% (彻底耗尽) 也要提醒; 未知用负值表示, 不会误触发 */
+    if ((primary_percent >= 0 && primary_percent <= 20) ||
+        (secondary_percent >= 0 && secondary_percent <= 20)) {
+        codex_sound_play(CODEX_SOUND_LOW_QUOTA);
+    }
+}
+
+static void handle_line(const char *line) {
+    cJSON *root = cJSON_Parse(line);
+    if (!root) {
+        ESP_LOGW(TAG, "⚠️ JSON 解析失败: %.80s", line);
+        return;
+    }
+
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
+    const cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "v");
+    const char *t = cJSON_IsString(type) ? type->valuestring : "";
+    const char *msg = cJSON_IsString(text) ? text->valuestring : NULL;
+    const char *time_text = json_string_or(root, "time", NULL);
+    const char *project = json_string_or(root, "project", NULL);
+    const char *project_icon = json_string_or(root, "project_icon", NULL);
+    uint32_t project_color = json_color_or(root, "project_color", 0);
+    bool has_usage_snapshot = cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(root, "total_tokens"));
+    if (cJSON_IsNumber(version) && version->valueint != CODEX_LINK_PROTOCOL_VERSION) {
+        ESP_LOGW(TAG, "⚠️ 协议版本不匹配: PC=%d 板端=%d",
+                 version->valueint, CODEX_LINK_PROTOCOL_VERSION);
+        codex_sound_play(CODEX_SOUND_ERROR);
+        // 反向告警: PC 端 GUI 可据此提示用户刷固件 / 更新上位机
+        char line[TX_LINE_MAX_LEN];
+        int n = snprintf(line, sizeof(line),
+                         "{\"type\":\"version_mismatch\",\"v\":%d,"
+                         "\"board_v\":%d,\"pc_v\":%d}\n",
+                         CODEX_LINK_PROTOCOL_VERSION,
+                         CODEX_LINK_PROTOCOL_VERSION, version->valueint);
+        if (n > 0 && (size_t)n < sizeof(line)) {
+            enqueue_tx_line(line, (size_t)n);
+        }
+    }
+    ESP_LOGI(TAG, "📡 收到事件 type=%s text=%.40s", t, msg ? msg : "(空)");
+    /* 用量快照统一在这里处理: 既覆盖随事件附带的快照, 也覆盖纯 token_count */
+    if (has_usage_snapshot || strcmp(t, "token_count") == 0) {
+        int primary_percent =
+            json_number_or(root, "primary_percent", PERCENT_UNKNOWN);
+        int secondary_percent =
+            json_number_or(root, "secondary_percent", PERCENT_UNKNOWN);
+        post_usage_event(json_i64_or(root, "total_tokens", 0),
+                         primary_percent,
+                         secondary_percent,
+                         json_string_or(root, "primary_reset", "--"),
+                         json_string_or(root, "secondary_reset", "--"));
+        play_quota_alert_if_needed(primary_percent, secondary_percent);
+    }
+
+    if (strcmp(t, "user_message") == 0) {
+        post_ui_event(CODEX_FEED_USER, "你", msg, false, true,
+                      CODEX_PET_STATE_WAITING, "user",
+                      "等待回复", time_text,
+                      project_icon, project_color);
+    } else if (strcmp(t, "agent_message") == 0) {
+        codex_sound_play(CODEX_SOUND_MESSAGE);
+        post_ui_event(CODEX_FEED_AGENT,
+                      project && project[0] ? project : "Codex",
+                      msg, true, true,
+                      CODEX_PET_STATE_REVIEW, "agent",
+                      "Codex 已返回回复", time_text,
+                      project_icon, project_color);
+    } else if (strcmp(t, "reasoning") == 0) {
+        codex_sound_play(CODEX_SOUND_WORKING);
+        const char *body = msg ? msg : "正在思考";
+        post_ui_event(CODEX_FEED_AGENT, "思考",
+                      body, false, true,
+                      CODEX_PET_STATE_WAITING, "thinking",
+                      body, time_text,
+                      project_icon, project_color);
+    } else if (strcmp(t, "function_call") == 0) {
+        codex_sound_play(CODEX_SOUND_WORKING);
+        const char *body = msg ? msg : "正在运行";
+        post_ui_event(CODEX_FEED_TOOL, "工具",
+                      body, false, true,
+                      CODEX_PET_STATE_RUNNING, "thinking",
+                      body, time_text,
+                      project_icon, project_color);
+    } else if (strcmp(t, "tool_result") == 0) {
+        post_ui_event(CODEX_FEED_TOOL, "工具返回",
+                      msg ? msg : "工具已返回结果", false, true,
+                      CODEX_PET_STATE_REVIEW, "system",
+                      "正在整理结果", time_text,
+                      project_icon, project_color);
+    } else if (strcmp(t, "task_started") == 0) {
+        codex_sound_play(CODEX_SOUND_WORKING);
+        post_ui_event(CODEX_FEED_TASK_START, "任务", "新任务已开始",
+                      false, true, CODEX_PET_STATE_WAVING, "system",
+                      "正在准备", time_text,
+                      project_icon, project_color);
+    } else if (strcmp(t, "task_complete") == 0) {
+        codex_sound_play(CODEX_SOUND_SUCCESS);
+        post_ui_event(CODEX_FEED_TASK_DONE, "完成", "任务已完成",
+                      false, true, CODEX_PET_STATE_JUMPING, "system",
+                      "已完成", time_text,
+                      project_icon, project_color);
+    } else if (strcmp(t, "failed") == 0) {
+        codex_sound_play(CODEX_SOUND_ERROR);
+        post_ui_event(CODEX_FEED_FAILED, "出错",
+                      msg ? msg : "任务执行失败", false, true,
+                      CODEX_PET_STATE_FAILED, "system",
+                      "请查看电脑端日志", time_text,
+                      project_icon, project_color);
+    } else if (strcmp(t, "token_count") == 0) {
+        // 用量快照已在上方统一处理
+    } else if (strcmp(t, "pet_avatar") == 0) {
+        codex_sound_play(CODEX_SOUND_AVATAR);
+        post_avatar_event(json_string_or(root, "avatar", "codex"));
+    } else if (strcmp(t, "bubble") == 0) {
+        // 伪打字机增量帧: 只更新气泡, 不动其他 UI / 宠物状态
+        const char *role = json_string_or(root, "role", "thinking");
+        if (msg) post_bubble_event(role, msg);
+    } else {
+        ESP_LOGD(TAG, "🔍 忽略未知事件 type=%s", t);
+    }
+
+    cJSON_Delete(root);
+}
+
+typedef struct {
+    char line[LINE_BUF_SIZE];
+    size_t line_len;
+    bool dropping_line;
+} rx_line_state_t;
+
+static rx_line_state_t s_rx_line_state = {0};
+
+static void process_rx_bytes(rx_line_state_t *st, const uint8_t *buf, size_t n) {
+    if (!st || !buf || n == 0) return;
+
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t c = buf[i];
+        if (c == '\n' || c == '\r') {
+            if (st->dropping_line) {
+                ESP_LOGW(TAG, "⚠️ 丢弃超长事件行");
+                st->dropping_line = false;
+                st->line_len = 0;
+            } else if (st->line_len > 0) {
+                st->line[st->line_len] = 0;
+                handle_line(st->line);
+                st->line_len = 0;
+            }
+        } else if (!st->dropping_line && st->line_len < sizeof(st->line) - 1) {
+            st->line[st->line_len++] = (char)c;
+        } else {
+            st->dropping_line = true;
+            st->line_len = 0;
+        }
+    }
+}
+
+static void drain_cdc_rx(rx_line_state_t *st) {
+    uint8_t buf[256];
+
+    for (;;) {
+        size_t rx = 0;
+        esp_err_t err = tinyusb_cdcacm_read(TINYUSB_CDC_ACM_0, buf, sizeof(buf), &rx);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "⚠️ USB CDC 读取失败: %s", esp_err_to_name(err));
+            return;
+        }
+        if (rx == 0) return;
+        ESP_LOGI(TAG, "📡 CDC RX %u 字节", (unsigned)rx);
+        process_rx_bytes(st, buf, rx);
+    }
+}
+
+static void request_hello(void) {
+    s_hello_requested = true;
+    if (s_rx_task_handle) {
+        xTaskNotifyGive(s_rx_task_handle);
+    }
+}
+
+static void send_hello(void) {
+    const esp_app_desc_t *desc = esp_app_get_description();
+    char line[TX_LINE_MAX_LEN];
+    int n = snprintf(line, sizeof(line),
+                     "{\"type\":\"hello\",\"v\":%d,\"fw_ver\":\"%s\",\"name\":\"Codex Pet CDC\"}\n",
+                     CODEX_LINK_PROTOCOL_VERSION,
+                     desc ? desc->version : "unknown");
+    if (n <= 0 || (size_t)n >= sizeof(line)) {
+        ESP_LOGW(TAG, "⚠️ hello 事件生成失败 n=%d", n);
+        return;
+    }
+    if (enqueue_tx_line(line, (size_t)n)) {
+        ESP_LOGI(TAG, "✅ hello 已入队");
+    }
+}
+
+static void cdc_rx_cb(int itf, cdcacm_event_t *event) {
+    (void)itf;
+    (void)event;
+
+    if (s_rx_task_handle) {
+        xTaskNotifyGive(s_rx_task_handle);
+    }
+}
+
+static void cdc_line_state_cb(int itf, cdcacm_event_t *event) {
+    (void)itf;
+    if (!event) return;
+
+    bool dtr = event->line_state_changed_data.dtr;
+    bool rts = event->line_state_changed_data.rts;
+    ESP_LOGI(TAG, "🔌 CDC 主机线路状态: DTR=%d RTS=%d", dtr ? 1 : 0, rts ? 1 : 0);
+    if (dtr || rts) {
+        codex_sound_play(CODEX_SOUND_CONNECT);
+        request_hello();
+    } else if (s_rx_task_handle) {
+        xTaskNotifyGive(s_rx_task_handle);
+    }
+}
+
+static void rx_task(void *arg) {
+    (void)arg;
+
+    for (;;) {
+        // 每 200ms 唤醒一次足够覆盖 30s 超时; 真有数据/反向消息时 notify 会立即唤醒
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+        if (s_hello_requested) {
+            s_hello_requested = false;
+            send_hello();
+        }
+        drain_cdc_rx(&s_rx_line_state);
+        drain_tx_queue();
+    }
+}
+
+static void set_link_ui(const codex_link_ui_t *ui, bool log_update) {
+    if (!ui) {
+        memset(&s_ui, 0, sizeof(s_ui));
+        return;
+    }
+    s_ui = *ui;
+    if (log_update) ESP_LOGI(TAG, "✅ UI 目标已刷新");
+}
+
+void codex_link_update_ui(const codex_link_ui_t *ui) {
+    set_link_ui(ui, true);
+}
+
+void codex_link_start(const codex_link_ui_t *ui) {
+    set_link_ui(ui, false);
+
+    const tinyusb_config_t tusb_cfg = {
+#if (SOC_USB_OTG_PERIPH_NUM > 1)
+        .port = TINYUSB_PORT_HIGH_SPEED_0,
+#else
+        .port = TINYUSB_PORT_FULL_SPEED_0,
+#endif
+        .phy = { .skip_setup = false, .self_powered = false, .vbus_monitor_io = 0 },
+        .task = { .size = 4096, .priority = 5, .xCoreID = 0 },
+        .descriptor = {
+            .device = &s_usb_device_desc,
+            .qualifier = &s_usb_qualifier_desc,
+            .string = s_usb_string_desc,
+            .string_count = sizeof(s_usb_string_desc) / sizeof(s_usb_string_desc[0]),
+            .full_speed_config = s_usb_fs_config_desc,
+            .high_speed_config = s_usb_hs_config_desc,
+        },
+        .event_cb = NULL,
+        .event_arg = NULL,
+    };
+    ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
+
+    const tinyusb_config_cdcacm_t acm_cfg = {
+        .cdc_port = TINYUSB_CDC_ACM_0,
+        .callback_rx = &cdc_rx_cb,
+        .callback_rx_wanted_char = NULL,
+        .callback_line_state_changed = &cdc_line_state_cb,
+        .callback_line_coding_changed = NULL,
+    };
+    ESP_ERROR_CHECK(tinyusb_cdcacm_init(&acm_cfg));
+
+    s_tx_queue = xQueueCreate(TX_QUEUE_DEPTH, sizeof(tx_item_t));
+    if (!s_tx_queue) {
+        ESP_LOGE(TAG, "❌ TX 队列创建失败");
+        return;
+    }
+
+    BaseType_t ok = xTaskCreate(rx_task, "codex_rx", 6144, NULL, 5,
+                                &s_rx_task_handle);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "❌ RX 任务创建失败");
+        vQueueDelete(s_tx_queue);
+        s_tx_queue = NULL;
+        return;
+    }
+    request_hello();
+    ESP_LOGI(TAG, "✅ USB CDC 已启动, 等待 PC 推送");
+}

@@ -31,6 +31,11 @@ void axs15260_lcd_set_backlight(bool on)
     gpio_set_level(PIN_LCD_BL, on ? 1 : 0);
 }
 
+esp_lcd_panel_handle_t axs15260_lcd_get_control_panel(void)
+{
+    return s_control_panel;
+}
+
 esp_err_t axs15260_lcd_init(esp_lcd_panel_handle_t *out_panel,
                             esp_lcd_panel_io_handle_t *out_io)
 {

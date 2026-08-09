@@ -1,313 +1,592 @@
-// -*- coding: utf-8 -*-
-// ESP32-P4 + AXS15260D 6.2 寸 MIPI-DSI 屏幕 + USB 副屏或 OV2710 视频直显。
+/**
+ * @file main.c
+ * @brief ESP32-P4 + AXS15260D 的 Codex Pet USB 终端
+ * @note 物理分辨率: 452x1280, 2 Lane MIPI DSI, RGB888 24位色
+ * @note Sila P4+C5 板固定使用横屏 1280x452
+ * @note AXS15260 触摸与 AXP2101 共用 I2C1
+ *
+ * SPDX-FileCopyrightText: 2025
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
-#include "app_video.h"
-#include "axs15260_lcd.h"
-#include "config.h"
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
-#include "driver/ppa.h"
 #include "esp_check.h"
 #include "esp_err.h"
-#include "esp_heap_caps.h"
-#include "esp_lcd_mipi_dsi.h"
-#include "esp_lcd_panel_ops.h"
-#include "esp_lcd_types.h"
 #include "esp_log.h"
-#include "esp_private/esp_cache_private.h"
-#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "pmu_axp2101.h"
-#include "sdkconfig.h"
-#if CONFIG_APP_USB_SCREEN_MODE
-#include "usb_screen.h"
-#endif
-
-#include <inttypes.h>
-#include <stdbool.h>
-#include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
-static const char *TAG = "Axs15260Display";
+// 🖥️ LCD 和触摸屏驱动
+#include "esp_lcd_axs15260.h"
+#include "esp_lcd_touch_axs15260.h"
+#include "axs15260_lcd.h"
+#include "boards/sila-p4c5/config.h"
+#include "boards/sila-p4c5/pmu_axp2101.h"
 
-#if !CONFIG_APP_USB_SCREEN_MODE
+// 🖥️ LVGL
+#include "esp_lvgl_port.h"
+#include "lvgl.h"
 
-#define CAM_FB_COUNT CONFIG_EXAMPLE_CAM_BUF_COUNT
+// 🧩 Codex 宠物
+#include "codex_feed.h"
+#include "codex_link.h"
+#include "codex_bubble.h"
+#include "codex_pet.h"
+#include "codex_pet_font.h"
+#include "codex_sound.h"
 
-// 官方 camera->DSI 示例的关键思路是让视频热路径绕过 LVGL，直接更新 DSI framebuffer。
-// AXS15260D 使用 RGB888 双 framebuffer，PPA 把摄像头 RGB565 裁切、旋转并转换后直写。
-#define CAM_DRAW_BUF_COUNT 2
-#define CAM_LCD_DRAW_BYTES (AXS15260_LCD_H_RES * AXS15260_LCD_V_RES * 3)
+static const char *TAG = "CodexPet";
 
-static esp_lcd_panel_handle_t s_lcd_panel = NULL;
-static ppa_client_handle_t s_ppa_client = NULL;
-static uint8_t *s_draw_buf[CAM_DRAW_BUF_COUNT] = {NULL};
-static size_t s_draw_buf_size = CAM_LCD_DRAW_BYTES;
-static bool s_draw_buf_is_panel_fb = false;
-static uint8_t s_draw_idx = 1;          // panel 初始化默认从 fb0 输出，首帧写 fb1 避免边写边扫。
-static uint32_t s_crop_x = 0;
-static uint32_t s_crop_y = 0;
-static uint32_t s_crop_w = AXS15260_LCD_V_RES;
-static uint32_t s_crop_h = AXS15260_LCD_H_RES;
-static float s_ppa_scale_x = 1.0f;
-static float s_ppa_scale_y = 1.0f;
-static int s_scaler_state = 0;          // 0=未初始化 1=就绪 2=失败放弃
+// ============================================================================
+// 🔧 硬件配置
+// ============================================================================
 
-#endif // !CONFIG_APP_USB_SCREEN_MODE
+#define TOUCH_I2C_PORT I2C_NUM_1
+#define TOUCH_TASK_STACK_SIZE 4096
+#define TOUCH_TASK_PRIORITY 5
+#define LVGL_TASK_STACK_SIZE (16 * 1024)
 
-// I2C1 总线：AXP2101 电源管理（两种模式共用，副屏也需要给面板/背光相关电源域上电）
-static i2c_master_bus_handle_t create_touch_pmu_i2c_bus(void)
-{
-    i2c_master_bus_config_t i2c_cfg = {
-        .i2c_port = I2C_NUM_1,
-        .sda_io_num = TOUCH_I2C_SDA_PIN,
-        .scl_io_num = TOUCH_I2C_SCL_PIN,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags = { .enable_internal_pullup = 1 },
-    };
+// ============================================================================
+// ⚙️ 显示方向配置
+// ============================================================================
+#define DEFAULT_ORIENTATION 1
 
-    i2c_master_bus_handle_t bus = NULL;
-    esp_err_t ret = i2c_new_master_bus(&i2c_cfg, &bus);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "I2C1 总线创建失败：动作=初始化AXP2101总线，原因=%s", esp_err_to_name(ret));
-        return NULL;
-    }
+// ============================================================================
+// 🧱 全局变量
+// ============================================================================
 
-    ESP_LOGI(TAG, "I2C1 总线已创建：SDA=GPIO%d SCL=GPIO%d，用于 AXP2101",
-             TOUCH_I2C_SDA_PIN, TOUCH_I2C_SCL_PIN);
-    return bus;
+static esp_lcd_panel_handle_t s_panel = NULL;
+static esp_lcd_panel_handle_t s_dpi_panel = NULL;
+static esp_lcd_panel_io_handle_t s_mipi_io = NULL;
+static i2c_master_bus_handle_t s_touch_pmu_i2c_bus = NULL;
+static axs15260_touch_handle_t s_touch = NULL;
+static TaskHandle_t s_touch_task = NULL;
+static lv_indev_t *s_indev = NULL;
+static lv_display_t *s_disp = NULL;
+static bool s_is_landscape = (DEFAULT_ORIENTATION == 1);
+static lv_obj_t *s_pet = NULL;
+static lv_obj_t *s_feed = NULL;
+static lv_obj_t *s_bubble = NULL;
+static lv_obj_t *s_sound_button = NULL;
+static lv_obj_t *s_sound_icon = NULL;
+static lv_obj_t *s_token_total = NULL;
+static lv_obj_t *s_primary_quota_bar = NULL;
+static lv_obj_t *s_primary_quota_label = NULL;
+static lv_obj_t *s_primary_reset_label = NULL;
+static lv_obj_t *s_secondary_quota_bar = NULL;
+static lv_obj_t *s_secondary_quota_label = NULL;
+static lv_obj_t *s_secondary_reset_label = NULL;
+static codex_link_ui_t s_link_ui = {0};
+
+static void sync_codex_link_ui(void) {
+  s_link_ui = (codex_link_ui_t){
+      .pet = s_pet,
+      .feed = s_feed,
+      .bubble = s_bubble,
+      .token_total_label = s_token_total,
+      .primary_quota_bar = s_primary_quota_bar,
+      .primary_quota_label = s_primary_quota_label,
+      .primary_reset_label = s_primary_reset_label,
+      .secondary_quota_bar = s_secondary_quota_bar,
+      .secondary_quota_label = s_secondary_quota_label,
+      .secondary_reset_label = s_secondary_reset_label,
+  };
+  codex_link_update_ui(&s_link_ui);
 }
 
-#if !CONFIG_APP_USB_SCREEN_MODE
-
-static esp_err_t prepare_draw_buffers(void)
-{
-    if (s_lcd_panel == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    void *fb0 = NULL;
-    void *fb1 = NULL;
-    esp_err_t ret = esp_lcd_dpi_panel_get_frame_buffer(s_lcd_panel, CAM_DRAW_BUF_COUNT, &fb0, &fb1);
-    if (ret == ESP_OK && fb0 != NULL && fb1 != NULL) {
-        s_draw_buf[0] = (uint8_t *)fb0;
-        s_draw_buf[1] = (uint8_t *)fb1;
-        s_draw_buf_is_panel_fb = true;
-        s_draw_idx = 1;
-        ESP_LOGI(TAG, "DSI 双 framebuffer 已接入视频直刷：fb0=%p fb1=%p", fb0, fb1);
-        return ESP_OK;
-    }
-
-    ESP_LOGW(TAG, "获取 DSI framebuffer 失败：原因=%s，退回独立 PPA 缓冲+DMA2D刷屏",
-             esp_err_to_name(ret));
-
-    size_t align = 64;
-    if (esp_cache_get_alignment(MALLOC_CAP_SPIRAM, &align) != ESP_OK || align == 0) {
-        align = 64;
-    }
-    s_draw_buf_size = (CAM_LCD_DRAW_BYTES + align - 1) & ~(align - 1);
-    for (int i = 0; i < CAM_DRAW_BUF_COUNT; i++) {
-        s_draw_buf[i] = heap_caps_aligned_calloc(align, 1, s_draw_buf_size,
-                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-        if (s_draw_buf[i] == NULL) {
-            ESP_LOGE(TAG, "视频绘制缓冲分配失败：index=%d size=%u", i, (unsigned)s_draw_buf_size);
-            return ESP_ERR_NO_MEM;
-        }
-    }
-    s_draw_buf_is_panel_fb = false;
-    s_draw_idx = 0;
-    ESP_LOGI(TAG, "独立 PPA 视频缓冲已就绪：size=%u x%d", (unsigned)s_draw_buf_size, CAM_DRAW_BUF_COUNT);
-    return ESP_OK;
+static void refresh_sound_button(void) {
+  if (!s_sound_button || !s_sound_icon) return;
+  bool enabled = codex_sound_is_enabled();
+  lv_obj_set_style_bg_color(s_sound_button,
+                            lv_color_hex(enabled ? 0xFFFFFF : 0xE2E8F0), 0);
+  lv_obj_set_style_border_color(s_sound_button,
+                                lv_color_hex(enabled ? 0x93C5FD : 0xCBD5E1), 0);
+  lv_image_set_src(s_sound_icon,
+                   enabled ? &codex_sound_icon_on_28 : &codex_sound_icon_off_28);
 }
 
-// 首帧时按相机实际分辨率初始化 PPA 裁切通路。AXS15260D 原生坐标为 452x1280，
-// 先从横屏相机画面中心裁出 1280x452，再逆时针旋转为面板原生方向。
-static esp_err_t camera_scaler_init(uint32_t src_w, uint32_t src_h)
-{
-    if (src_w < AXS15260_LCD_V_RES || src_h < AXS15260_LCD_H_RES) {
-        ESP_LOGE(TAG, "摄像头分辨率过小：%lux%lu，无法裁切旋转到 %dx%d",
-                 (unsigned long)src_w, (unsigned long)src_h,
-                 AXS15260_LCD_H_RES, AXS15260_LCD_V_RES);
-        return ESP_FAIL;
-    }
-
-    s_crop_w = AXS15260_LCD_V_RES;
-    s_crop_h = AXS15260_LCD_H_RES;
-    s_crop_x = (src_w - s_crop_w) / 2;
-    s_crop_y = (src_h - s_crop_h) / 2;
-    s_ppa_scale_x = 1.0f;
-    s_ppa_scale_y = 1.0f;
-
-    ESP_RETURN_ON_ERROR(prepare_draw_buffers(), TAG, "视频绘制缓冲准备失败");
-
-    ppa_client_config_t ppa_cfg = {
-        .oper_type = PPA_OPERATION_SRM,
-        .max_pending_trans_num = 1,
-    };
-    esp_err_t ret = ppa_register_client(&ppa_cfg, &s_ppa_client);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "PPA 客户端注册失败：%s", esp_err_to_name(ret));
-        return ret;
-    }
-
-    ESP_LOGI(TAG, "PPA 中心裁切直显就绪：src=%lux%lu crop=(%lu,%lu %lux%lu) out=%dx%d panel_fb=%s",
-             (unsigned long)src_w, (unsigned long)src_h,
-             (unsigned long)s_crop_x, (unsigned long)s_crop_y,
-             (unsigned long)s_crop_w, (unsigned long)s_crop_h,
-             AXS15260_LCD_H_RES, AXS15260_LCD_V_RES,
-             s_draw_buf_is_panel_fb ? "是" : "否");
-    return ESP_OK;
+static void sound_button_event_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  bool enabled = codex_sound_toggle_enabled();
+  refresh_sound_button();
+  if (enabled) {
+    codex_sound_play(CODEX_SOUND_CONNECT);
+  }
 }
 
-static void camera_frame_cb(uint8_t *camera_buf,
-                            uint8_t camera_buf_index,
-                            uint32_t camera_width,
-                            uint32_t camera_height,
-                            size_t camera_buf_len,
-                            void *user_data)
-{
-    (void)user_data;
-    (void)camera_buf_index;
-    (void)camera_buf_len;
-    if (camera_buf == NULL || s_lcd_panel == NULL) {
-        return;
-    }
+// ============================================================================
+// ⚡ 板级电源与共享 I2C
+// ============================================================================
 
-    // 惰性初始化（首帧才知道相机实际分辨率）；失败则放弃，不再每帧重试。
-    if (s_scaler_state == 2) {
-        return;
-    }
-    if (s_scaler_state == 0) {
-        if (camera_scaler_init(camera_width, camera_height) == ESP_OK) {
-            s_scaler_state = 1;
-        } else {
-            s_scaler_state = 2;
-            return;
-        }
-    }
+static i2c_master_bus_handle_t create_touch_pmu_i2c_bus(void) {
+  const i2c_master_bus_config_t i2c_cfg = {
+      .i2c_port = TOUCH_I2C_PORT,
+      .sda_io_num = TOUCH_I2C_SDA_PIN,
+      .scl_io_num = TOUCH_I2C_SCL_PIN,
+      .clk_source = I2C_CLK_SRC_DEFAULT,
+      .glitch_ignore_cnt = 7,
+      .flags.enable_internal_pullup = true,
+  };
 
-    // PPA 将中心 1280x452 区域逆时针旋转为面板原生 452x1280，并转换成 RGB888。
-    const uint8_t out = s_draw_idx;
-    ppa_srm_oper_config_t srm = {
-        .in = {
-            .buffer = camera_buf,
-            .pic_w = camera_width,
-            .pic_h = camera_height,
-            .block_w = s_crop_w,
-            .block_h = s_crop_h,
-            .block_offset_x = s_crop_x,
-            .block_offset_y = s_crop_y,
-            .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
-        },
-        .out = {
-            .buffer = s_draw_buf[out],
-            .buffer_size = s_draw_buf_size,
-            .pic_w = AXS15260_LCD_H_RES,
-            .pic_h = AXS15260_LCD_V_RES,
-            .srm_cm = PPA_SRM_COLOR_MODE_RGB888,
-        },
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
-        .scale_x = s_ppa_scale_x,
-        .scale_y = s_ppa_scale_y,
-        .mode = PPA_TRANS_MODE_BLOCKING,
-    };
-    if (ppa_do_scale_rotate_mirror(s_ppa_client, &srm) != ESP_OK) {
-        return;
-    }
+  i2c_master_bus_handle_t bus = NULL;
+  esp_err_t ret = i2c_new_master_bus(&i2c_cfg, &bus);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "❌ 创建触摸与电源共享 I2C%d 失败：%s",
+             TOUCH_I2C_PORT, esp_err_to_name(ret));
+    return NULL;
+  }
 
-    esp_err_t ret = esp_lcd_panel_draw_bitmap(s_lcd_panel, 0, 0,
-                                              AXS15260_LCD_H_RES, AXS15260_LCD_V_RES,
-                                              s_draw_buf[out]);
-    if (ret != ESP_OK) {
-        return;
-    }
-
-    s_draw_idx = (s_draw_idx + 1) % CAM_DRAW_BUF_COUNT;
+  ESP_LOGI(TAG, "✅ 触摸与 AXP2101 共享 I2C%d 已就绪：SDA=%d SCL=%d",
+           TOUCH_I2C_PORT, TOUCH_I2C_SDA_PIN, TOUCH_I2C_SCL_PIN);
+  return bus;
 }
 
-static esp_err_t start_ov2710_preview(void)
-{
-    vTaskDelay(pdMS_TO_TICKS(200));
+// ============================================================================
+// 🖱️ 触摸屏
+// ============================================================================
 
-    ESP_LOGI(TAG, "初始化 OV2710：SCCB=I2C%d SDA=GPIO%d SCL=GPIO%d",
-             CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_PORT,
-             CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_SDA_PIN,
-             CONFIG_EXAMPLE_MIPI_CSI_SCCB_I2C_SCL_PIN);
+// LVGL 回调只读取缓存，I2C 访问全部收敛到 INT 唤醒的独立任务。
+static int16_t s_last_x = 0;
+static int16_t s_last_y = 0;
+static lv_indev_state_t s_touch_state = LV_INDEV_STATE_RELEASED;
 
-    esp_err_t ret = app_video_main(NULL);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-
-    int video_fd = app_video_open(APP_VIDEO_CAM_DEV_PATH, APP_VIDEO_FMT);
-    if (video_fd < 0) {
-        return ESP_FAIL;
-    }
-
-    ret = app_video_set_bufs(video_fd, CAM_FB_COUNT, NULL);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-
-    ESP_LOGI(TAG, "摄像头缓冲申请完成：count=%d buf_size=%" PRIu32 " free_heap=%lu",
-             CAM_FB_COUNT, app_video_get_buf_size(), esp_get_free_heap_size());
-
-    app_video_register_frame_operation_cb(camera_frame_cb);
-    ret = app_video_stream_task_start(video_fd, 1, NULL);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-
-    return ESP_OK;
+static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
+  (void)indev;
+  data->point.x = s_last_x;
+  data->point.y = s_last_y;
+  data->state = s_touch_state;
 }
 
-#endif // !CONFIG_APP_USB_SCREEN_MODE
+static void IRAM_ATTR touch_interrupt_cb(axs15260_touch_handle_t handle,
+                                         void *user_data) {
+  (void)handle;
+  (void)user_data;
+  if (s_touch_task != NULL) {
+    BaseType_t task_woken = pdFALSE;
+    vTaskNotifyGiveFromISR(s_touch_task, &task_woken);
+    portYIELD_FROM_ISR(task_woken);
+  }
+}
 
-void app_main(void)
-{
-#if CONFIG_APP_USB_SCREEN_MODE
-    ESP_LOGI(TAG, "ESP32-P4 AXS15260D 6.2 寸屏 + USB 扩展副屏启动");
-#else
-    ESP_LOGI(TAG, "ESP32-P4 AXS15260D 6.2 寸屏 + OV2710 视频直显启动");
-#endif
+static void touch_task(void *arg) {
+  (void)arg;
+  ESP_LOGI(TAG, "✅ 触摸 INT 任务已启动");
 
-    i2c_master_bus_handle_t touch_pmu_i2c_bus = create_touch_pmu_i2c_bus();
-    if (touch_pmu_i2c_bus == NULL) {
-        return;
-    }
+  while (true) {
+    ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
+    do {
+      axs15260_touch_data_t touch = {0};
+      esp_err_t ret = axs15260_touch_read(s_touch, &touch);
+      if (ret != ESP_OK || touch.point_num == 0) {
+        continue;
+      }
 
-    esp_err_t ret = pmu_axp2101_init(touch_pmu_i2c_bus);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "AXP2101 初始化失败：原因=%s，外设电源可能异常", esp_err_to_name(ret));
+      const axs15260_touch_point_t *point = &touch.points[0];
+      s_last_x = point->x;
+      s_last_y = point->y;
+      s_touch_state = point->event == AXS15260_TOUCH_EVT_UP
+                          ? LV_INDEV_STATE_RELEASED
+                          : LV_INDEV_STATE_PRESSED;
+
+      if (s_indev != NULL && lvgl_port_lock(0)) {
+        lv_indev_read(s_indev);
+        lvgl_port_unlock();
+      }
+    } while (ulTaskNotifyTake(pdFALSE, 0) > 0);
+  }
+}
+
+static esp_err_t touch_init(void) {
+  ESP_RETURN_ON_FALSE(s_touch_pmu_i2c_bus != NULL, ESP_ERR_INVALID_STATE, TAG,
+                      "❌ 触摸初始化失败：共享 I2C 总线未创建");
+  ESP_LOGI(TAG, "🖱️ 初始化 AXS15260D 触摸...");
+
+  axs15260_touch_config_t cfg = {
+      .i2c_bus = s_touch_pmu_i2c_bus,
+      .rst_gpio = GPIO_NUM_NC,
+      .int_gpio = TOUCH_INT_GPIO,
+      .i2c_freq_hz = AXS15260_TOUCH_I2C_FREQ_HZ,
+  };
+
+  esp_err_t ret = axs15260_touch_new(&cfg, &s_touch);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "❌ AXS15260D 触摸初始化失败：%s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  uint16_t ver = 0;
+  if (axs15260_touch_get_version(s_touch, &ver) == ESP_OK) {
+    ESP_LOGI(TAG, "✅ AXS15260D 触摸固件版本：0x%04X", ver);
+  }
+
+  BaseType_t task_ret = xTaskCreatePinnedToCore(
+      touch_task, "codex_touch", TOUCH_TASK_STACK_SIZE, NULL,
+      TOUCH_TASK_PRIORITY, &s_touch_task, 1);
+  if (task_ret != pdPASS) {
+    ESP_LOGE(TAG, "❌ 创建触摸 INT 任务失败：内存不足");
+    axs15260_touch_del(s_touch);
+    s_touch = NULL;
+    return ESP_ERR_NO_MEM;
+  }
+
+  return ESP_OK;
+}
+
+static esp_err_t touch_register_lvgl(void) {
+  s_indev = lv_indev_create();
+  if (!s_indev) {
+    ESP_LOGE(TAG, "❌ 创建输入设备失败");
+    return ESP_FAIL;
+  }
+  lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
+  lv_indev_set_display(s_indev, s_disp);
+  lv_indev_set_read_cb(s_indev, touch_read_cb);
+  lv_indev_set_mode(s_indev, LV_INDEV_MODE_EVENT);
+
+  esp_err_t ret = axs15260_touch_register_cb(s_touch, touch_interrupt_cb, NULL);
+  if (ret != ESP_OK) {
+    lv_indev_delete(s_indev);
+    s_indev = NULL;
+    ESP_LOGE(TAG, "❌ 注册触摸 INT 回调失败：%s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  ESP_LOGI(TAG, "✅ 触摸已按 INT 事件模式注册到 LVGL");
+  return ESP_OK;
+}
+
+// ============================================================================
+// 🧩 Codex 宠物场景
+// ============================================================================
+
+/* codex_link 兼容入口: 当前开机不再注入演示消息, 只接收电脑端真实事件. */
+void codex_demo_stop(void) {
+}
+
+/* ---- 两栏场景 ---- */
+
+/* 左下额度卡片: 替代旧状态卡, 只显示真实 Token 剩余额度. */
+static void build_quota_meter(lv_obj_t *parent) {
+  lv_obj_t *card = lv_obj_create(parent);
+  lv_obj_set_size(card, LV_PCT(100), 92);
+  lv_obj_set_style_radius(card, 14, 0);
+  lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(card, 1, 0);
+  lv_obj_set_style_border_color(card, lv_color_hex(0xD1D5DB), 0);
+  lv_obj_set_style_shadow_width(card, 8, 0);
+  lv_obj_set_style_shadow_opa(card, LV_OPA_20, 0);
+  lv_obj_set_style_shadow_color(card, lv_color_hex(0x93A8B8), 0);
+  lv_obj_set_style_pad_all(card, 10, 0);
+  lv_obj_align(card, LV_ALIGN_BOTTOM_MID, 0, -10);
+  lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(card, 8, 0);
+  lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+  struct {
+    const char *label;
+    lv_obj_t **bar;
+    lv_obj_t **pct_label;
+    lv_obj_t **reset_label;
+  } rows[] = {
+      {"5 小时剩余", &s_primary_quota_bar, &s_primary_quota_label,
+       &s_primary_reset_label},
+      {"1 周剩余", &s_secondary_quota_bar, &s_secondary_quota_label,
+       &s_secondary_reset_label},
+  };
+
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    lv_obj_t *row = lv_obj_create(card);
+    lv_obj_set_size(row, LV_PCT(100), 31);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lbl = lv_label_create(row);
+    lv_label_set_text(lbl, rows[i].label);
+    lv_obj_set_width(lbl, 112);
+    lv_obj_set_height(lbl, 22);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0x4B5563), 0);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 0, 0);
+
+    *rows[i].bar = lv_bar_create(row);
+    lv_obj_set_size(*rows[i].bar, LV_PCT(100), 6);
+    lv_obj_align(*rows[i].bar, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_set_style_bg_color(*rows[i].bar, lv_color_hex(0xE0E7FF), 0);
+    lv_obj_set_style_bg_color(*rows[i].bar, lv_color_hex(0x3B82F6),
+                              LV_PART_INDICATOR);
+    lv_obj_set_style_radius(*rows[i].bar, 5, 0);
+    lv_obj_set_style_radius(*rows[i].bar, 5, LV_PART_INDICATOR);
+    lv_bar_set_range(*rows[i].bar, 0, 100);
+    lv_bar_set_value(*rows[i].bar, 0, LV_ANIM_OFF);
+
+    *rows[i].pct_label = lv_label_create(row);
+    lv_label_set_text(*rows[i].pct_label, "--");
+    lv_obj_set_width(*rows[i].pct_label, 46);
+    lv_obj_set_style_text_align(*rows[i].pct_label, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_text_color(*rows[i].pct_label, lv_color_hex(0x111827), 0);
+    lv_obj_align(*rows[i].pct_label, LV_ALIGN_TOP_LEFT, 122, 0);
+
+    *rows[i].reset_label = lv_label_create(row);
+    lv_label_set_text(*rows[i].reset_label, "--");
+    lv_obj_set_width(*rows[i].reset_label, 92);
+    lv_label_set_long_mode(*rows[i].reset_label, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(*rows[i].reset_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_color(*rows[i].reset_label, lv_color_hex(0x475569), 0);
+    lv_obj_align(*rows[i].reset_label, LV_ALIGN_TOP_RIGHT, 0, 0);
+  }
+}
+
+static lv_obj_t *build_left_panel(lv_obj_t *root, int32_t w, int32_t h) {
+  lv_obj_t *panel = lv_obj_create(root);
+  lv_obj_set_size(panel, w, h);
+  if (!s_is_landscape) lv_obj_set_flex_grow(panel, 0);
+  lv_obj_set_style_pad_all(panel, 16, 0);
+  lv_obj_set_style_radius(panel, 0, 0);
+  lv_obj_set_style_border_width(panel, 0, 0);
+  /* 浅蓝渐变 */
+  lv_obj_set_style_bg_color(panel, lv_color_hex(0xDCEAFE), 0);
+  lv_obj_set_style_bg_grad_color(panel, lv_color_hex(0xBFD7FA), 0);
+  lv_obj_set_style_bg_grad_dir(panel, LV_GRAD_DIR_VER, 0);
+  lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *logo = lv_image_create(panel);
+  lv_image_set_src(logo, &codex_app_logo_36);
+  lv_image_set_scale(logo, 356);
+  lv_obj_align(logo, LV_ALIGN_TOP_LEFT, 8, 18);
+
+  lv_obj_t *title = lv_label_create(panel);
+  lv_label_set_text(title, "Codex");
+  lv_obj_set_style_text_font(title, &font_dingtalk_40, 0);
+  lv_obj_set_style_text_color(title, lv_color_hex(0x0F172A), 0);
+  lv_obj_align_to(title, logo, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
+
+  s_sound_button = lv_button_create(panel);
+  lv_obj_set_size(s_sound_button, 44, 44);
+  lv_obj_align(s_sound_button, LV_ALIGN_TOP_RIGHT, -8, 21);
+  lv_obj_set_style_radius(s_sound_button, 22, 0);
+  lv_obj_set_style_border_width(s_sound_button, 1, 0);
+  lv_obj_set_style_shadow_width(s_sound_button, 8, 0);
+  lv_obj_set_style_shadow_opa(s_sound_button, LV_OPA_20, 0);
+  lv_obj_set_style_shadow_color(s_sound_button, lv_color_hex(0x93A8B8), 0);
+  lv_obj_set_style_pad_all(s_sound_button, 0, 0);
+  lv_obj_set_style_bg_color(s_sound_button, lv_color_hex(0xDBEAFE), LV_STATE_PRESSED);
+  lv_obj_clear_flag(s_sound_button, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(s_sound_button, sound_button_event_cb, LV_EVENT_CLICKED, NULL);
+
+  s_sound_icon = lv_image_create(s_sound_button);
+  lv_obj_set_size(s_sound_icon, 28, 28);
+  lv_obj_set_style_bg_opa(s_sound_icon, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(s_sound_icon, 0, 0);
+  lv_obj_set_style_pad_all(s_sound_icon, 0, 0);
+  lv_obj_clear_flag(s_sound_icon, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(s_sound_icon, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_center(s_sound_icon);
+  refresh_sound_button();
+
+  /* 宠物: 上移后让出左下额度区. */
+  s_pet = codex_pet_create(panel);
+  lv_image_set_scale(s_pet, s_is_landscape ? 1024 : 640);
+  if (s_is_landscape) {
+    lv_obj_align(s_pet, LV_ALIGN_CENTER, 0, -8);
+  } else {
+    lv_obj_align(s_pet, LV_ALIGN_CENTER, 0, 8);
+  }
+
+  s_bubble = codex_bubble_create(panel);
+  if (s_bubble) {
+    lv_obj_add_flag(s_bubble, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    if (s_is_landscape) {
+      lv_obj_align(s_bubble, LV_ALIGN_CENTER, 70, -118);
     } else {
-        ESP_LOGI(TAG, "AXP2101 已开启外设电源：ALDO2=%dmV ALDO3=%dmV ALDO4=%dmV",
-                 PMU_ALDO2_MV, PMU_ALDO3_MV, PMU_ALDO4_MV);
+      lv_obj_align(s_bubble, LV_ALIGN_CENTER, 78, -76);
     }
+  }
 
-    esp_lcd_panel_handle_t panel = NULL;
-    esp_lcd_panel_io_handle_t io = NULL;
-    if (axs15260_lcd_init(&panel, &io) != ESP_OK) {
-        ESP_LOGE(TAG, "AXS15260D 屏幕初始化失败");
-        return;
-    }
-    (void)io;
+  build_quota_meter(panel);
 
-#if CONFIG_APP_USB_SCREEN_MODE
-    ret = usb_screen_start(panel, touch_pmu_i2c_bus);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "USB 副屏启动失败：原因=%s", esp_err_to_name(ret));
+  return panel;
+}
+
+/* Token 累计指标: 放在消息中心标题栏右侧, 不占用消息列表高度. */
+static void build_token_header_metric(lv_obj_t *feed) {
+  lv_obj_t *metric = lv_obj_create(feed);
+  lv_obj_add_flag(metric, LV_OBJ_FLAG_IGNORE_LAYOUT);
+  lv_obj_set_size(metric, 300, 32);
+  lv_obj_set_style_bg_opa(metric, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(metric, 0, 0);
+  lv_obj_set_style_pad_all(metric, 0, 0);
+  lv_obj_set_style_pad_column(metric, 8, 0);
+  lv_obj_set_flex_flow(metric, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(metric, LV_FLEX_ALIGN_END,
+                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_align(metric, LV_ALIGN_TOP_RIGHT, -4, 4);
+  lv_obj_clear_flag(metric, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *title = lv_label_create(metric);
+  lv_label_set_text(title, "Token 累计消耗");
+  lv_obj_set_style_text_font(title, &font_dingtalk_20, 0);
+  lv_obj_set_style_text_color(title, lv_color_hex(0x64748B), 0);
+
+  s_token_total = lv_label_create(metric);
+  lv_label_set_text(s_token_total, "0M");
+  lv_obj_set_width(s_token_total, 96);
+  lv_label_set_long_mode(s_token_total, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_text_font(s_token_total, &font_dingtalk_20, 0);
+  lv_obj_set_style_text_align(s_token_total, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_set_style_text_color(s_token_total, lv_color_hex(0x1E3A8A), 0);
+}
+
+static lv_obj_t *build_right_panel(lv_obj_t *root) {
+  lv_obj_t *panel = lv_obj_create(root);
+  if (s_is_landscape) {
+    lv_obj_set_size(panel, 0, LV_PCT(100));
+  } else {
+    lv_obj_set_size(panel, LV_PCT(100), 0);
+  }
+  lv_obj_set_flex_grow(panel, 1);
+  lv_obj_set_style_pad_all(panel, 12, 0);
+  lv_obj_set_style_pad_row(panel, 10, 0);
+  lv_obj_set_style_radius(panel, 0, 0);
+  lv_obj_set_style_border_width(panel, 0, 0);
+  lv_obj_set_style_bg_color(panel, lv_color_hex(0xF1F5FC), 0);
+  lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+  lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
+  lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+
+  s_feed = codex_feed_create(panel);
+  lv_obj_set_width(s_feed, LV_PCT(100));
+  lv_obj_set_flex_grow(s_feed, 1);
+  build_token_header_metric(s_feed);
+  return panel;
+}
+
+static void build_pet_scene(void) {
+  lv_obj_t *scr = lv_screen_active();
+  /* 全局默认字体: HarmonyOS Sans SC Black 20px, 完整中文 + 拉丁/俄/日 */
+  lv_obj_set_style_text_font(scr, &font_dingtalk_20, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(scr, lv_color_hex(0xE6F0FF), 0);
+  lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+  lv_obj_set_style_pad_all(scr, 0, 0);
+  lv_obj_set_flex_flow(scr, s_is_landscape ? LV_FLEX_FLOW_ROW
+                                           : LV_FLEX_FLOW_COLUMN);
+  lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+
+  /* 横屏: 左 400 + 右余; 竖屏: 顶部状态区 + 下方消息区. */
+  int32_t left_w = s_is_landscape ? 400 : LV_PCT(100);
+  int32_t left_h = s_is_landscape ? LV_PCT(100) : 260;
+  build_left_panel(scr, left_w, left_h);
+  build_right_panel(scr);
+  sync_codex_link_ui();
+
+  /* 开机保持安静, 后续只显示电脑端推送的真实 Codex 事件. */
+  codex_pet_set_state(s_pet, CODEX_PET_STATE_IDLE);
+}
+
+// ============================================================================
+// 🖥️ LVGL 初始化
+// ============================================================================
+
+static esp_err_t lvgl_init(void) {
+  ESP_LOGI(TAG, "🖥️ 初始化 LVGL...");
+
+  lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+  lvgl_cfg.task_stack = LVGL_TASK_STACK_SIZE;
+  ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "❌ LVGL Port 失败");
+
+  ESP_RETURN_ON_FALSE(s_panel != NULL && s_dpi_panel != NULL, ESP_FAIL, TAG,
+                      "❌ AXS15260D 面板句柄无效");
+
+  // ⚙️ 使用 SPIRAM + sw_rotate 配置 (支持运行时横竖屏切换)
+  // ⚠️ 不能用 avoid_tearing + DPI帧缓冲 (旋转时行宽不匹配会越界)
+  const lvgl_port_display_cfg_t disp_cfg = {
+      .io_handle = s_mipi_io,
+      .panel_handle = s_dpi_panel,
+      .control_handle = s_panel,
+      .buffer_size = AXS15260_LCD_H_RES * AXS15260_LCD_V_RES / 4,
+      .double_buffer = true,
+      .hres = AXS15260_LCD_H_RES,
+      .vres = AXS15260_LCD_V_RES,
+      .color_format = LV_COLOR_FORMAT_RGB888,
+      .flags =
+          {
+              .buff_spiram = true,
+              .sw_rotate = true,
+          },
+  };
+
+  const lvgl_port_display_dsi_cfg_t dsi_cfg = {
+      .flags.avoid_tearing = false,
+  };
+
+  s_disp = lvgl_port_add_disp_dsi(&disp_cfg, &dsi_cfg);
+  ESP_RETURN_ON_FALSE(s_disp, ESP_FAIL, TAG, "❌ LVGL 显示注册失败");
+
+  lv_display_set_rotation(s_disp, LV_DISPLAY_ROTATION_90);
+  ESP_LOGI(TAG, "✅ LVGL 初始化完成：横屏 %dx%d，SPIRAM 双缓冲，软件旋转",
+           AXS15260_LCD_V_RES, AXS15260_LCD_H_RES);
+  return ESP_OK;
+}
+
+// ============================================================================
+// 🚀 主函数
+// ============================================================================
+
+void app_main(void) {
+  ESP_LOGI(TAG, "🚀 Sila P4+C5 Codex Pet USB 终端启动");
+  ESP_LOGI(TAG, "🖥️ 面板物理分辨率：%dx%d，应用横屏：%dx%d",
+           AXS15260_LCD_H_RES, AXS15260_LCD_V_RES,
+           AXS15260_LCD_V_RES, AXS15260_LCD_H_RES);
+
+  s_touch_pmu_i2c_bus = create_touch_pmu_i2c_bus();
+  ESP_ERROR_CHECK(s_touch_pmu_i2c_bus != NULL ? ESP_OK : ESP_FAIL);
+  ESP_ERROR_CHECK(pmu_axp2101_init(s_touch_pmu_i2c_bus));
+  vTaskDelay(pdMS_TO_TICKS(20));
+
+  ESP_ERROR_CHECK(axs15260_lcd_init(&s_dpi_panel, &s_mipi_io));
+  s_panel = axs15260_lcd_get_control_panel();
+  ESP_ERROR_CHECK(s_panel != NULL ? ESP_OK : ESP_FAIL);
+
+  // 🖥️ LVGL
+  ESP_ERROR_CHECK(lvgl_init());
+
+  // 🖱️ 触摸注册必须等到 LVGL display 创建完成。
+  if (touch_init() == ESP_OK) {
+    lvgl_port_lock(0);
+    esp_err_t reg = touch_register_lvgl();
+    lvgl_port_unlock();
+    if (reg == ESP_OK) {
+      ESP_LOGI(TAG, "✅ 触摸屏已启用");
     } else {
-        ESP_LOGI(TAG, "USB 副屏已启动，PC 安装 IDD 驱动后即可作为扩展显示器");
+      ESP_LOGW(TAG, "⚠️ 触摸屏注册到 LVGL 失败");
     }
-#else
-    s_lcd_panel = panel;
+  } else {
+    ESP_LOGW(TAG, "⚠️ 触摸屏初始化失败");
+  }
 
-    ret = start_ov2710_preview();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "OV2710 视频预览启动失败：原因=%s", esp_err_to_name(ret));
-    } else {
-        ESP_LOGI(TAG, "OV2710 视频预览已启动");
-    }
-#endif
+  // 🧩 场景必须构建完成后再启动 USB 链路。
+  ESP_LOGI(TAG, "🧩 构建 Codex Pet 场景");
+  lvgl_port_lock(0);
+  build_pet_scene();
+  lvgl_port_unlock();
+
+  // 🔌 USB CDC 数据链路 (等 PC 端 codex_tail.py 推送)
+  // 提示音是非关键功能: 失败 (如内存不足) 只降级为静音, 不能拖垮整机
+  esp_err_t sound_err = codex_sound_start();
+  if (sound_err != ESP_OK) {
+    ESP_LOGW(TAG, "⚠️ 提示音启动失败 (%s), 继续无声运行",
+             esp_err_to_name(sound_err));
+  }
+  codex_link_start(&s_link_ui);
+  ESP_LOGI(TAG, "✅ Codex Pet USB 终端启动完成");
+
+  while (true) {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
 }

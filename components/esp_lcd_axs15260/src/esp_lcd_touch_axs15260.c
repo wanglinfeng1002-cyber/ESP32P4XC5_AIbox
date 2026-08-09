@@ -28,6 +28,8 @@ static const char *TAG = "axs15260_touch";
 //  寄存器定义
 // ============================================================================
 #define REG_VERSION             0x0C    //  固件版本寄存器
+#define AXS15260_I2C_TIMEOUT_MS 20
+#define AXS15260_ESD_INVALID_LIMIT 50
 
 // ============================================================================
 //  内部数据结构
@@ -44,12 +46,17 @@ struct axs15260_touch_dev {
     axs15260_touch_cb_t callback;       //  中断回调
     void *user_data;                    //  用户数据
     SemaphoreHandle_t lock;             //  互斥锁
+    uint16_t invalid_count;             // 连续异常帧计数
+    uint16_t last_x;                    // 最近一次有效 X 坐标
+    uint16_t last_y;                    // 最近一次有效 Y 坐标
     struct {
         uint8_t swap_xy: 1;
         uint8_t mirror_x: 1;
         uint8_t mirror_y: 1;
         uint8_t inited: 1;
         uint8_t bus_owned: 1;   //  总线由本驱动创建，删除时需一并销毁
+        uint8_t isr_registered: 1;
+        uint8_t last_pressed: 1;
     } flags;
 };
 
@@ -67,14 +74,96 @@ static void IRAM_ATTR touch_isr(void *arg)
 
 static esp_err_t touch_i2c_read(axs15260_touch_handle_t handle, uint8_t *data, size_t len)
 {
-    return i2c_master_receive(handle->i2c_dev, data, len, 100);
+    return i2c_master_receive(handle->i2c_dev, data, len, AXS15260_I2C_TIMEOUT_MS);
 }
 
 static esp_err_t touch_i2c_write_read(axs15260_touch_handle_t handle,
                                        uint8_t *cmd, size_t cmd_len,
                                        uint8_t *data, size_t data_len)
 {
-    return i2c_master_transmit_receive(handle->i2c_dev, cmd, cmd_len, data, data_len, 100);
+    return i2c_master_transmit_receive(handle->i2c_dev, cmd, cmd_len, data, data_len,
+                                       AXS15260_I2C_TIMEOUT_MS);
+}
+
+static bool touch_frame_is_all_ff(const uint8_t *buf)
+{
+    for (size_t i = 0; i < AXS15260_TOUCH_BUF_SIZE; i++) {
+        if (buf[i] != 0xFF) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void touch_fill_release(axs15260_touch_handle_t handle,
+                               axs15260_touch_data_t *data)
+{
+    memset(data, 0, sizeof(*data));
+    data->point_num = 1;
+    data->points[0].x = handle->last_x;
+    data->points[0].y = handle->last_y;
+    data->points[0].event = AXS15260_TOUCH_EVT_UP;
+}
+
+static esp_err_t touch_recover_locked(axs15260_touch_handle_t handle)
+{
+    esp_err_t ret;
+    if (handle->rst_gpio >= 0) {
+        ESP_LOGW(TAG, "⚠️ 触摸连续异常达到阈值，执行硬件复位");
+        gpio_set_level(handle->rst_gpio, 1);
+        vTaskDelay(pdMS_TO_TICKS(1));
+        gpio_set_level(handle->rst_gpio, 0);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        gpio_set_level(handle->rst_gpio, 1);
+        vTaskDelay(pdMS_TO_TICKS(110));
+        ret = ESP_OK;
+    } else {
+        ESP_LOGW(TAG, "⚠️ 触摸复位脚未连接，执行共享 I2C 总线复位");
+        ret = i2c_master_bus_reset(handle->i2c_bus);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "❌ 触摸 I2C 总线复位失败：%s", esp_err_to_name(ret));
+            return ret;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    uint8_t cmd = REG_VERSION;
+    uint8_t version_buf[2] = {0};
+    ret = touch_i2c_write_read(handle, &cmd, 1, version_buf, sizeof(version_buf));
+    if (ret == ESP_OK) {
+        uint16_t version = ((uint16_t)version_buf[0] << 8) | version_buf[1];
+        ESP_LOGI(TAG, "✅ 触摸恢复完成，固件版本：0x%04X", version);
+    } else {
+        ESP_LOGE(TAG, "❌ 触摸恢复后读取版本失败：%s", esp_err_to_name(ret));
+    }
+    return ret;
+}
+
+static bool touch_record_invalid(axs15260_touch_handle_t handle,
+                                 const char *reason, const uint8_t *buf)
+{
+    handle->invalid_count++;
+    if (handle->invalid_count <= 3 || (handle->invalid_count % 10) == 0) {
+        if (buf != NULL) {
+            ESP_LOGW(TAG,
+                     "⚠️ 丢弃触摸非法帧 #%u，原因：%s，原始数据："
+                     "%02X %02X %02X %02X %02X %02X %02X %02X",
+                     handle->invalid_count, reason,
+                     buf[0], buf[1], buf[2], buf[3],
+                     buf[4], buf[5], buf[6], buf[7]);
+        } else {
+            ESP_LOGW(TAG, "⚠️ 触摸读取异常 #%u，原因：%s",
+                     handle->invalid_count, reason);
+        }
+    }
+
+    if (handle->invalid_count < AXS15260_ESD_INVALID_LIMIT) {
+        return false;
+    }
+
+    touch_recover_locked(handle);
+    handle->invalid_count = 0;
+    return true;
 }
 
 // ============================================================================
@@ -214,7 +303,7 @@ esp_err_t axs15260_touch_del(axs15260_touch_handle_t handle)
     ESP_LOGI(TAG, " 删除 AXS15260 触摸屏驱动...");
 
     //  移除中断
-    if (handle->int_gpio >= 0) {
+    if (handle->int_gpio >= 0 && handle->flags.isr_registered) {
         gpio_isr_handler_remove(handle->int_gpio);
         gpio_reset_pin(handle->int_gpio);
     }
@@ -267,82 +356,118 @@ esp_err_t axs15260_touch_reset(axs15260_touch_handle_t handle)
 
 esp_err_t axs15260_touch_read(axs15260_touch_handle_t handle, axs15260_touch_data_t *data)
 {
-    ESP_RETURN_ON_FALSE(handle && data, ESP_ERR_INVALID_ARG, TAG, " 参数无效");
+    ESP_RETURN_ON_FALSE(handle && data, ESP_ERR_INVALID_ARG, TAG, "❌ 参数无效");
+    memset(data, 0, sizeof(*data));
 
-    //  获取互斥锁
     if (xSemaphoreTake(handle->lock, pdMS_TO_TICKS(100)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
 
-    //  读取触摸数据
     memset(handle->buf, 0xFF, AXS15260_TOUCH_BUF_SIZE);
     esp_err_t ret = touch_i2c_read(handle, handle->buf, AXS15260_TOUCH_BUF_SIZE);
     if (ret != ESP_OK) {
+        bool was_pressed = handle->flags.last_pressed;
+        bool recovered = touch_record_invalid(handle, esp_err_to_name(ret), NULL);
+        if (recovered) {
+            handle->flags.last_pressed = 0;
+            if (was_pressed) {
+                touch_fill_release(handle, data);
+                ret = ESP_OK;
+            }
+        }
         xSemaphoreGive(handle->lock);
         return ret;
     }
 
     uint8_t *buf = handle->buf;
+    if (touch_frame_is_all_ff(buf)) {
+        xSemaphoreGive(handle->lock);
+        return ESP_ERR_NOT_FOUND;
+    }
 
-    //  数据有效性校验
-    // 正常数据: buf[0]=手势ID(通常0x00), buf[1]低4位=触摸点数(0-5)
     uint8_t gesture = buf[0];
     uint8_t point_byte = buf[1];
     uint8_t point_num = point_byte & 0x0F;
-    
-    //  校验数据格式
-    // 1. 手势ID应该是 0x00-0x0F 范围
-    // 2. 触摸点数应该是 0-5
-    // 3. buf[1] 高4位是状态标志，不应该有异常值
-    if (gesture > 0x0F || point_num > AXS15260_TOUCH_MAX_POINTS) {
-        //  数据无效，可能是 I2C 通信错误
-        data->point_num = 0;
-        data->gesture_id = 0;
-        xSemaphoreGive(handle->lock);
-        return ESP_OK;
-    }
-
-    //  获取手势 ID
-    data->gesture_id = gesture;
-
-    //  检查 ESD 标志 (高 4 位)
     uint8_t esd_flag = point_byte >> 4;
-    if (esd_flag && esd_flag != 0x08 && esd_flag != 0x04) {
-        //  真正的 ESD 事件，忽略此次数据
-        data->point_num = 0;
+    if (gesture != 0 || esd_flag != 0 ||
+        point_num > AXS15260_TOUCH_MAX_POINTS) {
+        bool was_pressed = handle->flags.last_pressed;
+        bool recovered = touch_record_invalid(handle, "状态字段异常", buf);
+        if (recovered) {
+            handle->flags.last_pressed = 0;
+            if (was_pressed) {
+                touch_fill_release(handle, data);
+                xSemaphoreGive(handle->lock);
+                return ESP_OK;
+            }
+        }
         xSemaphoreGive(handle->lock);
-        return ESP_OK;
+        return ESP_ERR_INVALID_RESPONSE;
     }
 
-    //  限制触摸点数量
-    if (point_num > AXS15260_TOUCH_MAX_POINTS) {
-        point_num = AXS15260_TOUCH_MAX_POINTS;
+    handle->invalid_count = 0;
+    data->gesture_id = gesture;
+    if (point_num == 0) {
+        if (handle->flags.last_pressed) {
+            touch_fill_release(handle, data);
+            handle->flags.last_pressed = 0;
+            ESP_LOGD(TAG, "🔍 触摸抬起，来源：空点帧");
+            xSemaphoreGive(handle->lock);
+            return ESP_OK;
+        }
+        xSemaphoreGive(handle->lock);
+        return ESP_ERR_NOT_FOUND;
     }
-    data->point_num = point_num;
 
-    //  解析触摸点 (只解析第一个点，因为缓冲区只有 8 字节)
-    if (point_num > 0) {
-        uint16_t x = ((buf[2] & 0x0F) << 8) | buf[3];
-        uint16_t y = ((buf[4] & 0x0F) << 8) | buf[5];
-
-        //  坐标变换
-        if (handle->flags.swap_xy) {
-            uint16_t tmp = x; x = y; y = tmp;
+    uint16_t x = ((buf[2] & 0x0F) << 8) | buf[3];
+    uint16_t y = ((buf[4] & 0x0F) << 8) | buf[5];
+    uint8_t event = buf[2] >> 6;
+    if (x >= AXS15260_TOUCH_H_RES || y >= AXS15260_TOUCH_V_RES ||
+        event > AXS15260_TOUCH_EVT_CONTACT) {
+        bool was_pressed = handle->flags.last_pressed;
+        bool recovered = touch_record_invalid(
+            handle, event > AXS15260_TOUCH_EVT_CONTACT ?
+                        "事件字段异常" : "物理坐标越界", buf);
+        if (recovered) {
+            handle->flags.last_pressed = 0;
+            if (was_pressed) {
+                touch_fill_release(handle, data);
+                xSemaphoreGive(handle->lock);
+                return ESP_OK;
+            }
         }
-        if (handle->flags.mirror_x) {
-            x = handle->x_max - 1 - x;
-        }
-        if (handle->flags.mirror_y) {
-            y = handle->y_max - 1 - y;
-        }
-
-        data->points[0].x = x;
-        data->points[0].y = y;
-        data->points[0].event = buf[2] >> 6;
-        data->points[0].id = buf[4] >> 4;
-        data->points[0].weight = buf[6];
-        data->points[0].area = buf[7] >> 4;
+        xSemaphoreGive(handle->lock);
+        return ESP_ERR_INVALID_RESPONSE;
     }
+
+    if (handle->flags.swap_xy) {
+        uint16_t tmp = x;
+        x = y;
+        y = tmp;
+    }
+    if (handle->flags.mirror_x) {
+        x = handle->x_max - 1 - x;
+    }
+    if (handle->flags.mirror_y) {
+        y = handle->y_max - 1 - y;
+    }
+
+    data->point_num = 1;
+    data->points[0].x = x;
+    data->points[0].y = y;
+    data->points[0].event = event;
+    data->points[0].id = buf[4] >> 4;
+    data->points[0].weight = buf[6];
+    data->points[0].area = buf[7] >> 4;
+
+    bool pressed = event != AXS15260_TOUCH_EVT_UP;
+    if (pressed != handle->flags.last_pressed) {
+        ESP_LOGD(TAG, "🔍 触摸%s，事件=%u，坐标=(%u,%u)",
+                 pressed ? "按下" : "抬起", event, x, y);
+    }
+    handle->last_x = x;
+    handle->last_y = y;
+    handle->flags.last_pressed = pressed;
 
     xSemaphoreGive(handle->lock);
     return ESP_OK;
@@ -374,9 +499,15 @@ esp_err_t axs15260_touch_register_cb(axs15260_touch_handle_t handle,
     handle->user_data = user_data;
 
     if (handle->int_gpio >= 0 && callback) {
-        ESP_LOGI(TAG, " 启用触摸中断 (GPIO %d)", handle->int_gpio);
-        gpio_isr_handler_add(handle->int_gpio, touch_isr, handle);
-        gpio_intr_enable(handle->int_gpio);
+        ESP_LOGI(TAG, "📡 启用触摸中断：GPIO%d", handle->int_gpio);
+        esp_err_t ret = gpio_isr_handler_add(handle->int_gpio, touch_isr, handle);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "❌ 注册触摸 GPIO 中断失败：%s", esp_err_to_name(ret));
+            return ret;
+        }
+        handle->flags.isr_registered = 1;
+        ESP_RETURN_ON_ERROR(gpio_intr_enable(handle->int_gpio), TAG,
+                            "❌ 启用触摸 GPIO 中断失败");
     }
 
     return ESP_OK;
@@ -404,4 +535,3 @@ bool axs15260_touch_is_pressed(axs15260_touch_handle_t handle)
     //  中断引脚低电平表示有触摸
     return gpio_get_level(handle->int_gpio) == 0;
 }
-

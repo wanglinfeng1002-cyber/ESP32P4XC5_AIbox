@@ -20,6 +20,9 @@ esp_err_t axs15260_lcd_init(esp_lcd_panel_handle_t *out_panel,
 // 背光开关（true=亮）。
 void axs15260_lcd_set_backlight(bool on);
 
+// 获取 AXS15260D 控制面板句柄，供 esp_lvgl_port 绑定控制面板与 DPI 面板。
+esp_lcd_panel_handle_t axs15260_lcd_get_control_panel(void);
+
 #ifdef __cplusplus
 }
 #endif

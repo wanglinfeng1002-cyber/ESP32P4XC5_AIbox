@@ -8,3 +8,8 @@ releases/
 /*.exe
 .clangd
 .agents/
+__pycache__/
+*.py[cod]
+.host_venv/
+dist/
+sdkconfig.old

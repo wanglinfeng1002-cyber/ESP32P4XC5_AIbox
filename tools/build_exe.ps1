@@ -1,0 +1,78 @@
+# 把 tools/codex_host_ui.py 打包成 dist/CodexPetHost.exe (PyInstaller --onefile --windowed)
+# 用法:
+#   .\tools\build_exe.ps1           # 在 .host_venv 里跑 (无需先 activate)
+#   .\tools\build_exe.ps1 -Clean    # 先清 build/dist 缓存
+
+param(
+    [switch]$Clean
+)
+
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = "Stop"
+
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$Venv = Join-Path $Root ".host_venv"
+$VenvPython = Join-Path $Venv "Scripts\python.exe"
+$BuildReq = Join-Path $Root "tools\requirements-build.txt"
+$Entry = Join-Path $Root "tools\codex_host_ui.py"
+$DistDir = Join-Path $Root "dist"
+$BuildDir = Join-Path $Root ".cache\pyinstaller"
+
+function Invoke-BasePython {
+    param([string[]]$Args)
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        & py -3 @Args
+    } elseif (Get-Command python -ErrorAction SilentlyContinue) {
+        & python @Args
+    } else {
+        throw "Python 3 was not found. Please install Python 3.10 or newer."
+    }
+}
+
+if (-not (Test-Path $VenvPython)) {
+    Write-Host "Creating venv: $Venv"
+    Invoke-BasePython -Args @("-m", "venv", $Venv)
+}
+
+Write-Host "Installing build dependencies (pyinstaller + host requirements)..."
+& $VenvPython -m pip install --disable-pip-version-check --timeout 60 -r $BuildReq
+
+if ($Clean) {
+    Write-Host "Clean: removing dist/ and .cache/pyinstaller/"
+    Remove-Item $DistDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $BuildDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $Root "CodexPetHost.spec") -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host "Running PyInstaller..."
+$Args = @(
+    "-m", "PyInstaller",
+    "--noconfirm",
+    "--clean",
+    "--onefile",
+    "--windowed",
+    "--name", "CodexPetHost",
+    "--distpath", $DistDir,
+    "--workpath", $BuildDir,
+    "--specpath", $Root,
+    "--collect-submodules", "serial.tools",
+    "--hidden-import", "tomllib",
+    $Entry
+)
+& $VenvPython @Args
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller failed with exit $LASTEXITCODE"
+}
+
+$ExeOut = Join-Path $DistDir "CodexPetHost.exe"
+if (-not (Test-Path $ExeOut)) {
+    throw "Expected $ExeOut not generated."
+}
+$Size = (Get-Item $ExeOut).Length / 1MB
+Write-Host ("Build complete: {0} ({1:N1} MB)" -f $ExeOut, $Size)
+Write-Host "Customer usage:"
+Write-Host "  Double click $ExeOut      # deploy silently and start PM2 background host"
+Write-Host "Test commands:"
+Write-Host "  $ExeOut --self-test       # check environment"
+Write-Host "  $ExeOut --install-pm2     # deploy to PM2 silently"
