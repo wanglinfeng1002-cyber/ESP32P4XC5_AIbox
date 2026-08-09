@@ -204,7 +204,10 @@ def task_title(text: str) -> str:
 def normalize_avatar_id(avatar_id: str | None) -> str:
     if not avatar_id:
         return "codex"
-    avatar_id = avatar_id.strip().lower().replace("_", "-")
+    avatar_id = avatar_id.strip().lower()
+    if avatar_id.startswith("custom:"):
+        avatar_id = avatar_id.removeprefix("custom:")
+    avatar_id = avatar_id.replace("_", "-")
     return avatar_id if AVATAR_ID_RE.match(avatar_id) else "codex"
 
 

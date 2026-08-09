@@ -108,6 +108,7 @@ python tools\codex_tail.py
 - 两槽都未命中时，使用 64 KiB Block Erase 加速擦除非活动槽，再通过 CDC 发送原始二进制包；设备校验包头、载荷 CRC32、ID 和 SHA-256 后，最后写入有效头并切换槽。
 - 设备启动时选择 generation 最大的有效槽；两个槽都无效时使用固件内置 Codex 形象。
 - 自定义素材包可放到 `%USERPROFILE%\.codex\avatar_assets\<形象ID>.cpet`，同名用户包优先于程序内置包。
+- Codex Desktop 社区形象安装在 `%USERPROFILE%\.codex\pets\<形象ID>\`；设置项写入的 `custom:<形象ID>` 会由上位机规范化为设备素材 ID，再自动查找并同步同名 `.cpet` 包。
 
 从 `assets/codex_pets/<形象ID>.webp` 生成设备包：
 
@@ -137,6 +138,7 @@ python tools\build_pet_assets.py --format package --pets codex seedy
 - USB CDC：已收到电脑端 `token_count`、`pet_avatar`、`ping` 和 `function_call` 事件，界面刷新日志正常。
 - 周额度：2026-08-09 13:55 实测读取官方账号 `Codex Weekly` 10080 分钟窗口，板端收到剩余 89%、重置日期 8 月 16 日；模型专属第二窗口不可用时显示未知，不再冒充账号周额度。
 - 动态素材：协议 v4、素材协议 v2 实测 613.3 KiB 高清素材首次上传 2.467～2.483 秒，A/B 已缓存素材复用 47 ms；Dewey 与 Fireball 两次真实擦写后连续动画无 Guru、panic 或 WDT，硬件复位可从槽 A 恢复 Dewey 57 帧 `96x104` I8 素材。
+- 社区形象：2026-08-09 从 `codexpet.xyz` 安装 GUGUGAGA、ikunchick 和 Usagi，三个 ZIP 的 SHA-256 均与网站 API 一致；转换后的 CPET v2 首次上传耗时 2.566～2.627 秒，设备重启可恢复 `custom:ikunchick`，连续运行无 Guru、panic 或 WDT。
 - USB MSC：Windows 枚举为 4,116,480 字节 FAT 可移动盘，剩余 3,575,808 字节；动态素材连续写入和设备复位后，盘内 7 个 INF/CAT/DLL/脚本/说明/图标文件与 `usb_driver_disk/` 源文件的大小及 SHA-256 均一致。
-- 上位机成品：协议 v4 `CodexPetHost.exe` 大小 13,416,221 字节，归档内包含 8 个 CPET v2 素材包；构建产物与部署副本 SHA-256 均为 `D5560EA39FA551128734EBA1FDDC55C7A7E8DEEB0B90C1906C846C02621A5BCA`，PM2 已确认按内置直切策略连接设备。
+- 上位机成品：协议 v4 `CodexPetHost.exe` 大小 13,415,398 字节，归档内包含 8 个 CPET v2 素材包；构建产物与部署副本 SHA-256 均为 `84FECB4B6CB3D5F55FFEB2B7AA59EF5F9FFF96879F0A47714E5EFD7522ECE37D`，PM2 已确认可识别并同步 Codex Desktop 的 `custom:<形象ID>` 设置。
 - 屏幕方向与颜色、实际触摸坐标、左右喇叭出声效果仍需人工观察或操作确认；不能仅凭初始化日志判定物理效果。
