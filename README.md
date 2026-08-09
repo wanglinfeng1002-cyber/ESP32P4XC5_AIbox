@@ -5,8 +5,8 @@
 ## 当前功能
 
 - AXS15260D 6.2 寸 MIPI-DSI 显示，物理分辨率 452×1280，应用横屏 1280×452。
-- LVGL 9.5 Codex Pet 界面，内置 8 套宠物形象、消息中心和 Token 配额显示。
-- USB CDC 事件链路，上位机自动跟踪 Codex 会话并把状态和正式回复推送到屏幕。
+- LVGL 9.5 Codex Pet 界面，内置 8 套宠物形象、消息中心和一周剩余额度显示；不再显示已取消的 5 小时窗口。
+- USB CDC + MSC 复合设备：上位机通过 CDC 推送 Codex 事件，同时向 Windows 提供内置驱动 U 盘。
 - AXS15260D 触摸使用 GPIO27 INT 唤醒独立任务，LVGL 回调只读取缓存；触摸与 AXP2101 复用 I2C1。
 - ES8389 提示音输出，单声道 Opus 解码后复制到左右两个输出通道。
 - Windows 和 macOS 上位机源码、安装脚本及自检工具位于 `tools/`。
@@ -28,7 +28,7 @@
 
 ## 显示与触摸链路
 
-显示沿用已知可用 AXS15260D 组合：LVGL 内部色深 16 位，面板和显示层使用 RGB888；显示缓冲位于 PSRAM，双缓冲、软件旋转，`avoid_tearing=false`。应用在创建界面前设置 `LV_DISPLAY_ROTATION_90`。
+显示沿用已知可用 AXS15260D 组合：LVGL 内部色深 16 位，面板和显示层使用 RGB888；显示缓冲位于 PSRAM，双缓冲、软件旋转，`avoid_tearing=false`。应用在创建界面前设置 `LV_DISPLAY_ROTATION_90`。针对 `esp_lvgl_port 2.7.2` 显示注册返回后会释放内部递归锁的时序，主任务用外层 LVGL 锁覆盖“注册显示 + 初始旋转”，避免 LVGL 任务在两者之间抢占。
 
 触摸链路为：
 
@@ -97,9 +97,20 @@ python tools\codex_tail.py
 
 上位机默认查找 `VID:PID=303A:4001` 的 USB CDC 设备。生成的 `dist/CodexPetHost.exe` 和 `dist/CodexPetHost` 不纳入源码分支，可分别通过 `tools/build_exe.ps1 -Clean` 和 `tools/build_exe.sh --clean` 重建。
 
+## 驱动 U 盘
+
+- 设备保持 `VID:PID=303A:4001`，接口 0/1 为 CDC，接口 2 为 MSC 大容量存储。
+- `assets` FAT 分区位于 `0x810000`，大小 `0x7F0000`，随 `idf.py flash` 自动烧录。
+- U 盘镜像只取 `usb_driver_disk/`，不会把 `assets/codex_pets/` 等开发素材打进 Flash。
+- 盘内包含已通过 Authenticode 签名校验的 `usb_graphic_250224.exe`、安装说明和图标。
+- 配额协议继续兼容旧上位机：有 secondary 时取 secondary 作为一周额度；只有 primary 时直接把 primary 作为一周额度。
+
 ## 验证状态
 
 - 源码与板级适配：已移植。
 - ESP-IDF 5.5.4 构建：已通过，输出包含 `Project build complete`。
-- 固件大小：`0x6820a0` 字节，8 MiB factory 分区剩余 19%。
-- 实机显示、触摸和 ES8389 双喇叭：需要烧录后确认，不能仅凭构建成功判定。
+- COM10 烧录：已通过，ESP32-P4 rev v1.3，Bootloader、分区表和应用镜像哈希校验通过。
+- 串口启动：已确认 32 MiB PSRAM、AXP2101、MIPI DSI、AXS15260D、LVGL 场景、触摸固件 `0x0013`、GPIO27 INT、USB CDC 和 ES8389/I2S 初始化成功。
+- USB CDC：已收到电脑端 `token_count`、`pet_avatar`、`ping` 和 `function_call` 事件，界面刷新日志正常。
+- USB MSC：Windows 已将同一 `VID:PID=303A:4001` 的接口 2 枚举为 8.25 MB FAT16 可移动盘；盘内安装包与源文件 SHA-256 一致，Authenticode 状态为 `Valid`。
+- 屏幕方向与颜色、实际触摸坐标、左右喇叭出声效果仍需人工观察或操作确认；不能仅凭初始化日志判定物理效果。

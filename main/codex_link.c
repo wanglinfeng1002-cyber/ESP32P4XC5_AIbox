@@ -14,15 +14,20 @@
 #include "codex_pet.h"
 #include "codex_sound.h"
 #include "esp_app_desc.h"
+#include "esp_check.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
+#include "esp_partition.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "class/msc/msc.h"
 #include "tinyusb.h"
 #include "tinyusb_cdc_acm.h"
+#include "tinyusb_msc.h"
+#include "wear_levelling.h"
 
 extern void codex_demo_stop(void);
 
@@ -30,7 +35,8 @@ static const char *TAG = "codex_link";
 
 #define LINE_BUF_SIZE 32768
 #define CODEX_LINK_PROTOCOL_VERSION 1
-#define CODEX_USB_CDC_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN)
+#define CODEX_USB_TOTAL_LEN \
+    (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_MSC_DESC_LEN)
 #define TX_LINE_MAX_LEN 192  // 反向短消息上限 (hello / version_mismatch 等)
 #define TX_QUEUE_DEPTH 8
 
@@ -44,6 +50,8 @@ static codex_link_ui_t s_ui = {0};
 static TaskHandle_t s_rx_task_handle = NULL;
 static volatile bool s_hello_requested = false;
 static QueueHandle_t s_tx_queue = NULL;
+static wl_handle_t s_driver_disk_wl = WL_INVALID_HANDLE;
+static tinyusb_msc_storage_handle_t s_driver_disk_storage = NULL;
 
 static const tusb_desc_device_t s_usb_device_desc = {
     .bLength = sizeof(s_usb_device_desc),
@@ -75,24 +83,27 @@ static const tusb_desc_device_qualifier_t s_usb_qualifier_desc = {
 };
 
 static const uint8_t s_usb_fs_config_desc[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 2, 0, CODEX_USB_CDC_TOTAL_LEN,
+    TUD_CONFIG_DESCRIPTOR(1, 3, 0, CODEX_USB_TOTAL_LEN,
                           TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
     TUD_CDC_DESCRIPTOR(0, 4, 0x81, 8, 0x02, 0x82, 64),
+    TUD_MSC_DESCRIPTOR(2, 5, 0x03, 0x83, 64),
 };
 
 static const uint8_t s_usb_hs_config_desc[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 2, 0, CODEX_USB_CDC_TOTAL_LEN,
+    TUD_CONFIG_DESCRIPTOR(1, 3, 0, CODEX_USB_TOTAL_LEN,
                           TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
     TUD_CDC_DESCRIPTOR(0, 4, 0x81, 8, 0x02, 0x82, 512),
+    TUD_MSC_DESCRIPTOR(2, 5, 0x03, 0x83, 512),
 };
 
 static const char s_usb_langid[] = {0x09, 0x04};
 static const char *s_usb_string_desc[] = {
     s_usb_langid,
     "sila",
-    "Codex Pet CDC",
+    "Codex Pet CDC + Driver Disk",
     "0001",
     "Codex Link",
+    "Codex Driver Disk",
 };
 
 typedef struct {
@@ -214,6 +225,15 @@ static void format_tokens(int64_t value, char *out, size_t out_size) {
     snprintf(out, out_size, "%sM", grouped);
 }
 
+static int weekly_percent_from_raw(int primary_percent,
+                                   int secondary_percent) {
+    return secondary_percent >= 0 ? secondary_percent : primary_percent;
+}
+
+static const char *weekly_reset_from_raw(const ui_event_t *ev) {
+    return ev->secondary_percent >= 0 ? ev->secondary_reset : ev->primary_reset;
+}
+
 static void update_usage(const ui_event_t *ev) {
     if (!ev->update_usage) return;
 
@@ -223,33 +243,24 @@ static void update_usage(const ui_event_t *ev) {
         lv_label_set_text(s_ui.token_total_label, tokens);
     }
 
-    /* 未知 (负值) 时保留上一次的显示, 不把 0 当真实数据画上去 */
-    if (ev->primary_percent >= 0) {
-        int primary = clamp_percent(ev->primary_percent);
-        if (s_ui.primary_quota_bar) {
-            lv_bar_set_value(s_ui.primary_quota_bar, primary, LV_ANIM_ON);
+    /* 新版账号只有一周窗口时数据位于 primary；旧版双窗口优先取 secondary。 */
+    int weekly_raw = weekly_percent_from_raw(ev->primary_percent,
+                                             ev->secondary_percent);
+    const char *weekly_reset = weekly_reset_from_raw(ev);
+    if (weekly_raw >= 0) {
+        int weekly = clamp_percent(weekly_raw);
+        if (s_ui.weekly_quota_bar) {
+            lv_bar_set_value(s_ui.weekly_quota_bar, weekly, LV_ANIM_ON);
         }
-        if (s_ui.primary_quota_label) {
-            lv_label_set_text_fmt(s_ui.primary_quota_label, "%d%%", primary);
+        if (s_ui.weekly_quota_label) {
+            lv_label_set_text_fmt(s_ui.weekly_quota_label, "%d%%", weekly);
         }
-    }
-    if (ev->secondary_percent >= 0) {
-        int secondary = clamp_percent(ev->secondary_percent);
-        if (s_ui.secondary_quota_bar) {
-            lv_bar_set_value(s_ui.secondary_quota_bar, secondary, LV_ANIM_ON);
-        }
-        if (s_ui.secondary_quota_label) {
-            lv_label_set_text_fmt(s_ui.secondary_quota_label, "%d%%", secondary);
+        if (s_ui.weekly_reset_label && weekly_reset) {
+            lv_label_set_text(s_ui.weekly_reset_label, weekly_reset);
         }
     }
-    if (ev->primary_percent >= 0 && s_ui.primary_reset_label && ev->primary_reset) {
-        lv_label_set_text(s_ui.primary_reset_label, ev->primary_reset);
-    }
-    if (ev->secondary_percent >= 0 && s_ui.secondary_reset_label && ev->secondary_reset) {
-        lv_label_set_text(s_ui.secondary_reset_label, ev->secondary_reset);
-    }
-    ESP_LOGI(TAG, "📊 用量 UI 已刷新 total=%s primary=%d%% secondary=%d%%",
-             tokens, ev->primary_percent, ev->secondary_percent);
+    ESP_LOGI(TAG, "📊 一周用量 UI 已刷新 total=%s weekly=%d%%/%s",
+             tokens, weekly_raw, weekly_reset ? weekly_reset : "--");
 }
 
 static void update_avatar(const ui_event_t *ev) {
@@ -439,8 +450,9 @@ static const char *json_string_or(const cJSON *root, const char *name,
 static void play_quota_alert_if_needed(int primary_percent,
                                        int secondary_percent) {
     /* 0% (彻底耗尽) 也要提醒; 未知用负值表示, 不会误触发 */
-    if ((primary_percent >= 0 && primary_percent <= 20) ||
-        (secondary_percent >= 0 && secondary_percent <= 20)) {
+    int weekly_percent = weekly_percent_from_raw(primary_percent,
+                                                  secondary_percent);
+    if (weekly_percent >= 0 && weekly_percent <= 20) {
         codex_sound_play(CODEX_SOUND_LOW_QUOTA);
     }
 }
@@ -685,8 +697,56 @@ void codex_link_update_ui(const codex_link_ui_t *ui) {
     set_link_ui(ui, true);
 }
 
+static esp_err_t driver_disk_init(void) {
+    if (s_driver_disk_storage != NULL) {
+        return ESP_OK;
+    }
+
+    const esp_partition_t *partition = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "assets");
+    ESP_RETURN_ON_FALSE(partition != NULL, ESP_ERR_NOT_FOUND, TAG,
+                        "❌ 未找到驱动 U 盘 assets 分区");
+
+    esp_err_t ret = wl_mount(partition, &s_driver_disk_wl);
+    ESP_RETURN_ON_ERROR(ret, TAG, "❌ 挂载驱动 U 盘磨损均衡层失败");
+
+    const tinyusb_msc_storage_config_t storage_cfg = {
+        .medium.wl_handle = s_driver_disk_wl,
+        .fat_fs = {
+            .base_path = NULL,
+            .config = {
+                .format_if_mount_failed = false,
+                .max_files = 4,
+                .allocation_unit_size = 0,
+                .disk_status_check_enable = false,
+                .use_one_fat = false,
+            },
+            .do_not_format = true,
+            .format_flags = 0,
+        },
+        .mount_point = TINYUSB_MSC_STORAGE_MOUNT_USB,
+    };
+
+    ret = tinyusb_msc_new_storage_spiflash(&storage_cfg,
+                                            &s_driver_disk_storage);
+    if (ret != ESP_OK) {
+        wl_unmount(s_driver_disk_wl);
+        s_driver_disk_wl = WL_INVALID_HANDLE;
+        ESP_LOGE(TAG, "❌ 创建驱动 U 盘失败：%s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ESP_LOGI(TAG,
+             "✅ 驱动 U 盘已就绪：分区=%s 容量=%u 字节 扇区=%u 字节",
+             partition->label, (unsigned)wl_size(s_driver_disk_wl),
+             (unsigned)wl_sector_size(s_driver_disk_wl));
+    return ESP_OK;
+}
+
 void codex_link_start(const codex_link_ui_t *ui) {
     set_link_ui(ui, false);
+
+    ESP_ERROR_CHECK(driver_disk_init());
 
     const tinyusb_config_t tusb_cfg = {
 #if (SOC_USB_OTG_PERIPH_NUM > 1)
@@ -733,5 +793,5 @@ void codex_link_start(const codex_link_ui_t *ui) {
         return;
     }
     request_hello();
-    ESP_LOGI(TAG, "✅ USB CDC 已启动, 等待 PC 推送");
+    ESP_LOGI(TAG, "✅ USB CDC + 驱动 U 盘已启动，等待 PC 推送");
 }

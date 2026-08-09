@@ -13,6 +13,7 @@
 #include "driver/i2c_master.h"
 #include "esp_check.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -73,12 +74,9 @@ static lv_obj_t *s_bubble = NULL;
 static lv_obj_t *s_sound_button = NULL;
 static lv_obj_t *s_sound_icon = NULL;
 static lv_obj_t *s_token_total = NULL;
-static lv_obj_t *s_primary_quota_bar = NULL;
-static lv_obj_t *s_primary_quota_label = NULL;
-static lv_obj_t *s_primary_reset_label = NULL;
-static lv_obj_t *s_secondary_quota_bar = NULL;
-static lv_obj_t *s_secondary_quota_label = NULL;
-static lv_obj_t *s_secondary_reset_label = NULL;
+static lv_obj_t *s_weekly_quota_bar = NULL;
+static lv_obj_t *s_weekly_quota_label = NULL;
+static lv_obj_t *s_weekly_reset_label = NULL;
 static codex_link_ui_t s_link_ui = {0};
 
 static void sync_codex_link_ui(void) {
@@ -87,12 +85,9 @@ static void sync_codex_link_ui(void) {
       .feed = s_feed,
       .bubble = s_bubble,
       .token_total_label = s_token_total,
-      .primary_quota_bar = s_primary_quota_bar,
-      .primary_quota_label = s_primary_quota_label,
-      .primary_reset_label = s_primary_reset_label,
-      .secondary_quota_bar = s_secondary_quota_bar,
-      .secondary_quota_label = s_secondary_quota_label,
-      .secondary_reset_label = s_secondary_reset_label,
+      .weekly_quota_bar = s_weekly_quota_bar,
+      .weekly_quota_label = s_weekly_quota_label,
+      .weekly_reset_label = s_weekly_reset_label,
   };
   codex_link_update_ui(&s_link_ui);
 }
@@ -271,7 +266,7 @@ void codex_demo_stop(void) {
 /* 左下额度卡片: 替代旧状态卡, 只显示真实 Token 剩余额度. */
 static void build_quota_meter(lv_obj_t *parent) {
   lv_obj_t *card = lv_obj_create(parent);
-  lv_obj_set_size(card, LV_PCT(100), 92);
+  lv_obj_set_size(card, LV_PCT(100), 58);
   lv_obj_set_style_radius(card, 14, 0);
   lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF), 0);
   lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
@@ -292,10 +287,8 @@ static void build_quota_meter(lv_obj_t *parent) {
     lv_obj_t **pct_label;
     lv_obj_t **reset_label;
   } rows[] = {
-      {"5 小时剩余", &s_primary_quota_bar, &s_primary_quota_label,
-       &s_primary_reset_label},
-      {"1 周剩余", &s_secondary_quota_bar, &s_secondary_quota_label,
-       &s_secondary_reset_label},
+      {"1 周剩余", &s_weekly_quota_bar, &s_weekly_quota_label,
+       &s_weekly_reset_label},
   };
 
   for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
@@ -498,7 +491,10 @@ static esp_err_t lvgl_init(void) {
 
   lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
   lvgl_cfg.task_stack = LVGL_TASK_STACK_SIZE;
+  ESP_LOGI(TAG, "⏳ 创建 LVGL 任务：栈=%u 字节",
+           (unsigned)lvgl_cfg.task_stack);
   ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "❌ LVGL Port 失败");
+  ESP_LOGI(TAG, "✅ LVGL 任务创建完成");
 
   ESP_RETURN_ON_FALSE(s_panel != NULL && s_dpi_panel != NULL, ESP_FAIL, TAG,
                       "❌ AXS15260D 面板句柄无效");
@@ -525,10 +521,29 @@ static esp_err_t lvgl_init(void) {
       .flags.avoid_tearing = false,
   };
 
-  s_disp = lvgl_port_add_disp_dsi(&disp_cfg, &dsi_cfg);
-  ESP_RETURN_ON_FALSE(s_disp, ESP_FAIL, TAG, "❌ LVGL 显示注册失败");
+  ESP_LOGI(TAG,
+           "⏳ 注册 LVGL 显示：内部内存=%u 字节，PSRAM=%u 字节，绘制缓冲=%u 像素",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+           (unsigned)disp_cfg.buffer_size);
 
+  /* esp_lvgl_port_add_disp_dsi() 内部会短暂持有递归锁，但返回前会释放。
+   * 外层锁把显示注册和初始旋转合成一个原子步骤，避免 taskLVGL 在两者之间
+   * 抢占并进入尚未完成旋转的显示对象。 */
+  ESP_RETURN_ON_FALSE(lvgl_port_lock(1000), ESP_ERR_TIMEOUT, TAG,
+                      "❌ 注册显示时获取 LVGL 锁超时");
+  s_disp = lvgl_port_add_disp_dsi(&disp_cfg, &dsi_cfg);
+  if (s_disp == NULL) {
+    lvgl_port_unlock();
+    ESP_LOGE(TAG, "❌ LVGL 显示注册失败");
+    return ESP_FAIL;
+  }
+  ESP_LOGI(TAG, "✅ LVGL 显示注册完成");
+
+  ESP_LOGI(TAG, "⏳ 设置 LVGL 横屏旋转");
   lv_display_set_rotation(s_disp, LV_DISPLAY_ROTATION_90);
+  lvgl_port_unlock();
+  ESP_LOGI(TAG, "✅ LVGL 横屏旋转完成");
   ESP_LOGI(TAG, "✅ LVGL 初始化完成：横屏 %dx%d，SPIRAM 双缓冲，软件旋转",
            AXS15260_LCD_V_RES, AXS15260_LCD_H_RES);
   return ESP_OK;

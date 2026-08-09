@@ -18,6 +18,8 @@
  *   用量同步 (只更新左下 Token 卡, 不动状态):
  *     token_count      { type, total_tokens, primary_percent, secondary_percent,
  *                        primary_reset, secondary_reset }
+ *   新版账号只有一周额度时通常落在 primary；兼容旧版双窗口数据时优先取
+ *   secondary 作为一周额度，secondary 未知时回退到 primary。
  *   任意事件可在顶层附带 total_tokens 字段, 板端会顺便刷一次用量.
  *
  *   伪打字机增量帧 (PC 端把完整 agent_message 拆成 N 帧, 只更新气泡):
@@ -49,18 +51,15 @@ typedef struct {
     lv_obj_t *feed;
     lv_obj_t *bubble;
     lv_obj_t *token_total_label;
-    lv_obj_t *primary_quota_bar;
-    lv_obj_t *primary_quota_label;
-    lv_obj_t *primary_reset_label;
-    lv_obj_t *secondary_quota_bar;
-    lv_obj_t *secondary_quota_label;
-    lv_obj_t *secondary_reset_label;
+    lv_obj_t *weekly_quota_bar;
+    lv_obj_t *weekly_quota_label;
+    lv_obj_t *weekly_reset_label;
 } codex_link_ui_t;
 
 /* 横竖屏重建 UI 后刷新目标对象, 避免 USB 事件写到旧控件. */
 void codex_link_update_ui(const codex_link_ui_t *ui);
 
-/* 启动 USB CDC + RX 任务. 收到事件后会在 LVGL 上下文更新整组 UI. */
+/* 启动 USB CDC + 驱动 U 盘 + RX 任务. 收到事件后会在 LVGL 上下文更新整组 UI. */
 void codex_link_start(const codex_link_ui_t *ui);
 
 #ifdef __cplusplus

@@ -23,6 +23,7 @@ idf_component_register(
         esp_app_format
         esp_driver_i2c
         esp_driver_i2s
+        fatfs
         esp_hw_support
         esp_lcd
         esp_lcd_axs15260
@@ -33,5 +34,10 @@ idf_component_register(
         json
         lvgl
         esp_lvgl_port
+        wear_levelling
         XPowersLib
 )
+
+# 只把签名驱动安装包及说明打进 assets FAT 分区，不包含 Codex 宠物源素材。
+# FLASH_IN_PROJECT 让 idf.py flash 自动把驱动盘镜像烧录到 0x810000。
+fatfs_create_spiflash_image(assets "${PROJECT_DIR}/usb_driver_disk" FLASH_IN_PROJECT)
