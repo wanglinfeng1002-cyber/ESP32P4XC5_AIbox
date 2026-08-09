@@ -35,10 +35,10 @@ extern void codex_demo_stop(void);
 static const char *TAG = "codex_link";
 
 #define LINE_BUF_SIZE 32768
-#define CODEX_LINK_PROTOCOL_VERSION 2
+#define CODEX_LINK_PROTOCOL_VERSION 3
 #define CODEX_USB_TOTAL_LEN \
     (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_MSC_DESC_LEN)
-#define TX_LINE_MAX_LEN 384  // 反向短消息上限 (hello / 素材同步应答等)
+#define TX_LINE_MAX_LEN 512  // 不超过 TinyUSB CDC 单次 TX 队列容量
 #define TX_QUEUE_DEPTH 8
 
 /* 反向 TX 队列项: 一行 JSON 字符串 (含末尾 '\n'). 不超过 TX_LINE_MAX_LEN. */
@@ -130,6 +130,7 @@ typedef struct {
     bool stop_demo;
     bool update_usage;
     bool update_avatar;
+    bool builtin_avatar;
     bool reload_avatar_asset;
 } ui_event_t;
 
@@ -273,7 +274,15 @@ static void update_avatar(const ui_event_t *ev) {
         return;
     }
     if (!ev->update_avatar || !s_ui.pet || !ev->avatar_id) return;
-    if (!codex_pet_set_avatar_by_id(s_ui.pet, ev->avatar_id)) {
+    bool updated = false;
+    if (ev->builtin_avatar) {
+        codex_pet_avatar_t avatar;
+        updated = codex_pet_avatar_from_id(ev->avatar_id, &avatar) &&
+                  codex_pet_set_avatar(s_ui.pet, avatar);
+    } else {
+        updated = codex_pet_set_avatar_by_id(s_ui.pet, ev->avatar_id);
+    }
+    if (!updated) {
         ESP_LOGW(TAG, "⚠️ 不支持的宠物形象: %s", ev->avatar_id);
     }
 }
@@ -381,7 +390,7 @@ static void post_bubble_event(const char *role, const char *text) {
     post_event_async(ev, "气泡");
 }
 
-static void post_avatar_event(const char *avatar_id) {
+static void post_avatar_event(const char *avatar_id, bool builtin) {
     ui_event_t *ev = lv_malloc_zeroed(sizeof(*ev));
     if (!ev) {
         ESP_LOGE(TAG, "❌ 宠物形象事件内存分配失败");
@@ -391,8 +400,10 @@ static void post_avatar_event(const char *avatar_id) {
     ev->avatar_id = dup_lv_text(avatar_id);
     ev->kind = CODEX_FEED_TASK_DONE;
     ev->update_avatar = true;
+    ev->builtin_avatar = builtin;
     ev->stop_demo = true;
-    ESP_LOGI(TAG, "🖼️ 同步宠物形象 avatar=%s", avatar_id ? avatar_id : "(空)");
+    ESP_LOGI(TAG, "🖼️ 同步宠物形象 avatar=%s source=%s",
+             avatar_id ? avatar_id : "(空)", builtin ? "builtin" : "dynamic");
 
     post_event_async(ev, "宠物形象");
 }
@@ -422,16 +433,30 @@ static void send_avatar_reply(const char *type, bool ok, esp_err_t err) {
 static void send_avatar_status(void) {
     codex_pet_storage_status_t status;
     codex_pet_storage_get_status(&status);
+    char slots[2][192];
+    for (int slot = 0; slot < 2; ++slot) {
+        if (!status.slots[slot].available) {
+            snprintf(slots[slot], sizeof(slots[slot]), "null");
+            continue;
+        }
+        snprintf(slots[slot], sizeof(slots[slot]),
+                 "{\"s\":%d,\"a\":\"%s\",\"h\":\"%s\","
+                 "\"z\":%u,\"g\":%u}",
+                 slot, status.slots[slot].avatar_id,
+                 status.slots[slot].sha256,
+                 (unsigned)status.slots[slot].size,
+                 (unsigned)status.slots[slot].generation);
+    }
     char line[TX_LINE_MAX_LEN];
     int n = snprintf(
         line, sizeof(line),
-        "{\"type\":\"avatar_status\",\"proto\":1,\"available\":%s,"
-        "\"avatar\":\"%s\",\"sha256\":\"%s\",\"size\":%u,"
-        "\"slot\":%d,\"receiving\":%s,\"received\":%u,\"expected\":%u}\n",
-        status.available ? "true" : "false", status.avatar_id, status.sha256,
-        (unsigned)status.active_size, status.active_slot,
+        "{\"type\":\"avatar_status\",\"proto\":1,\"active\":%d,"
+        "\"receiving\":%s,\"received\":%u,\"expected\":%u,"
+        "\"slots\":[%s,%s]}\n",
+        status.active_slot,
         status.receiving ? "true" : "false",
-        (unsigned)status.received_size, (unsigned)status.expected_size);
+        (unsigned)status.received_size, (unsigned)status.expected_size,
+        slots[0], slots[1]);
     if (n > 0 && (size_t)n < sizeof(line)) {
         enqueue_tx_line(line, (size_t)n);
     }
@@ -610,7 +635,9 @@ static void handle_line(const char *line) {
         // 用量快照已在上方统一处理
     } else if (strcmp(t, "pet_avatar") == 0) {
         codex_sound_play(CODEX_SOUND_AVATAR);
-        post_avatar_event(json_string_or(root, "avatar", "codex"));
+        post_avatar_event(
+            json_string_or(root, "avatar", "codex"),
+            strcmp(json_string_or(root, "source", "dynamic"), "builtin") == 0);
     } else if (strcmp(t, "avatar_status") == 0) {
         send_avatar_status();
     } else if (strcmp(t, "avatar_begin") == 0) {
@@ -633,6 +660,16 @@ static void handle_line(const char *line) {
             post_avatar_reload_event();
         } else {
             codex_pet_storage_abort();
+        }
+    } else if (strcmp(t, "avatar_activate") == 0) {
+        int64_t slot = json_i64_or(root, "slot", -1);
+        esp_err_t err = codex_pet_storage_activate(
+            (int)slot, json_string_or(root, "avatar", ""),
+            json_string_or(root, "sha256", ""));
+        send_avatar_reply("avatar_activated", err == ESP_OK, err);
+        if (err == ESP_OK) {
+            codex_sound_play(CODEX_SOUND_AVATAR);
+            post_avatar_reload_event();
         }
     } else if (strcmp(t, "avatar_abort") == 0) {
         codex_pet_storage_abort();

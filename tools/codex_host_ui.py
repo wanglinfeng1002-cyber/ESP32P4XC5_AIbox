@@ -578,11 +578,13 @@ class HostWorker(threading.Thread):
         if (not force and avatar == self.last_avatar_id and
                 asset_key == self.last_avatar_asset_key):
             return
-        if package:
+        if package and package.get("source") == "custom":
             self.log(
                 f"检查设备素材: {codex_tail.pet_display_name(avatar)} "
                 f"{package['size'] / 1024:.1f} KiB"
             )
+        elif package:
+            self.log(f"直接切换固件内置形象: {codex_tail.pet_display_name(avatar)}")
         try:
             avatar, synced_key, uploaded = codex_tail.sync_pet_avatar_asset(
                 ser, avatar, force=force

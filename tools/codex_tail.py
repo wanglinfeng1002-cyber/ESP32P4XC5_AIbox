@@ -82,7 +82,7 @@ STATE_DB = CODEX_HOME / "state_5.sqlite"
 CODEX_CONFIG = CODEX_HOME / "config.toml"
 CODEX_USB_VID = 0x303A
 CODEX_USB_PID = 0x4001
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 AVATAR_PROTOCOL_VERSION = 1
 PET_PACKAGE_MAGIC = b"CPET"
 PET_PACKAGE_VERSION = 1
@@ -208,8 +208,11 @@ def normalize_avatar_id(avatar_id: str | None) -> str:
     return avatar_id if AVATAR_ID_RE.match(avatar_id) else "codex"
 
 
-def pet_avatar_event(avatar_id: str | None) -> dict:
-    return {"type": "pet_avatar", "avatar": normalize_avatar_id(avatar_id)}
+def pet_avatar_event(avatar_id: str | None, *, source: str | None = None) -> dict:
+    event = {"type": "pet_avatar", "avatar": normalize_avatar_id(avatar_id)}
+    if source:
+        event["source"] = source
+    return event
 
 
 def pet_display_name(avatar_id: str | None) -> str:
@@ -280,6 +283,7 @@ def pet_package_info(avatar_id: str | None) -> dict | None:
     stat = path.stat()
     return {
         "path": path,
+        "source": "custom" if path.parent == pet_package_dirs()[0] else "builtin",
         "avatar": package_avatar,
         "size": total_size,
         "sha256": content_sha.hex(),
@@ -1425,19 +1429,73 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
     """必要时上传动态素材包，返回 (avatar, asset_key, uploaded)。"""
     avatar = available_avatar_or_codex(avatar_id)
     package = pet_package_info(avatar)
-    if package is None:
-        write_control_event(ser, pet_avatar_event(avatar))
-        return avatar, None, False
+    if package is None or package["source"] == "builtin":
+        write_control_event(ser, pet_avatar_event(avatar, source="builtin"))
+        asset_key = package["asset_key"] if package else ("builtin", avatar)
+        return avatar, asset_key, False
 
     write_control_event(ser, {"type": "avatar_status"})
     status = require_device_event(ser, "avatar_status", 3.0)
+    slots = []
+    for raw_slot in status.get("slots") or []:
+        if not isinstance(raw_slot, dict):
+            continue
+        slots.append({
+            "slot": raw_slot.get("slot", raw_slot.get("s")),
+            "available": raw_slot.get("available", True),
+            "avatar": raw_slot.get("avatar", raw_slot.get("a")),
+            "sha256": raw_slot.get("sha256", raw_slot.get("h")),
+            "size": raw_slot.get("size", raw_slot.get("z")),
+            "generation": raw_slot.get("generation", raw_slot.get("g")),
+        })
+    active_slot_number = status.get("active", status.get("slot"))
+    active_slot = next(
+        (slot for slot in slots if slot.get("slot") == active_slot_number), None
+    )
     same_asset = (
-        status.get("avatar") == avatar and
-        str(status.get("sha256") or "").lower() == package["sha256"] and
-        int(status.get("size") or 0) == package["size"]
+        (active_slot or {}).get("avatar", status.get("avatar")) == avatar and
+        str((active_slot or {}).get("sha256", status.get("sha256")) or "").lower()
+        == package["sha256"] and
+        int((active_slot or {}).get("size", status.get("size")) or 0)
+        == package["size"]
     )
     if same_asset:
-        write_control_event(ser, pet_avatar_event(avatar))
+        write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
+        return avatar, package["asset_key"], False
+
+    for slot in slots:
+        if not isinstance(slot, dict) or not slot.get("available"):
+            continue
+        same_slot_asset = (
+            slot.get("avatar") == avatar and
+            str(slot.get("sha256") or "").lower() == package["sha256"] and
+            int(slot.get("size") or 0) == package["size"]
+        )
+        if not same_slot_asset:
+            continue
+        activate_event = {
+            "type": "avatar_activate",
+            "slot": int(slot.get("slot")),
+            "avatar": avatar,
+            "sha256": package["sha256"],
+        }
+        for attempt in range(10):
+            write_control_event(ser, activate_event)
+            activated = read_device_event(
+                ser, wanted_type="avatar_activated", timeout_seconds=3.0
+            )
+            if activated is None:
+                raise serial.SerialException("等待设备 avatar_activated 应答超时")
+            if activated.get("ok") is not False:
+                break
+            if (activated.get("error") != "ESP_ERR_INVALID_STATE" or
+                    attempt == 9):
+                raise serial.SerialException(
+                    "设备 avatar_activated 失败: "
+                    f"{activated.get('error') or 'unknown'}"
+                )
+            time.sleep(0.05)
+        write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
         return avatar, package["asset_key"], False
 
     begin_event = {
@@ -1484,7 +1542,7 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
             pass
         raise
 
-    write_control_event(ser, pet_avatar_event(avatar))
+    write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
     return avatar, package["asset_key"], True
 
 

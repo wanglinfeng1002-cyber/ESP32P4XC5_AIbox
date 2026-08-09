@@ -15,6 +15,14 @@ extern "C" {
 
 typedef struct {
     bool available;
+    size_t size;
+    uint32_t generation;
+    char avatar_id[64];
+    char sha256[65];
+} codex_pet_storage_slot_status_t;
+
+typedef struct {
+    bool available;
     bool receiving;
     int active_slot;
     size_t active_size;
@@ -22,6 +30,7 @@ typedef struct {
     size_t expected_size;
     char avatar_id[64];
     char sha256[65];
+    codex_pet_storage_slot_status_t slots[2];
 } codex_pet_storage_status_t;
 
 /* 初始化并校验两个槽，选择 generation 最大的有效素材。可重复调用。 */
@@ -36,6 +45,10 @@ esp_err_t codex_pet_storage_write(const uint8_t *data, size_t size);
 
 /* 数据收完并通过校验后提交新槽；提交成功后 active_data 指向新包。 */
 esp_err_t codex_pet_storage_commit(void);
+
+/* 激活已存在且 ID/SHA-256 完全匹配的非活动槽，仅原子更新首扇区。 */
+esp_err_t codex_pet_storage_activate(int slot, const char *avatar_id,
+                                     const char *sha256_hex);
 
 void codex_pet_storage_abort(void);
 bool codex_pet_storage_is_receiving(void);

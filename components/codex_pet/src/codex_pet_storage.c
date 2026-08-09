@@ -15,6 +15,7 @@ static const char *TAG = "pet_storage";
 #define PET_PARTITION_LABEL "pet_assets"
 #define PET_SLOT_COUNT 2
 #define PET_FLASH_BLOCK 4096u
+#define PET_FLASH_ERASE_BLOCK 0x10000u
 #define PET_SLOT_ALIGNMENT 0x10000u
 #define PET_SLOT_MIN_SIZE 0x100000u
 
@@ -235,13 +236,19 @@ esp_err_t codex_pet_storage_begin(size_t total_size, const char *avatar_id,
     }
 
     size_t erase_size = (total_size + PET_FLASH_BLOCK - 1) & ~(PET_FLASH_BLOCK - 1);
-    /* 已写过的槽需要真正执行整片擦除。一次擦除数百 KiB 会饿死系统任务并
-     * 触发 HP WDT，因此按最小扇区拆分，每扇区后让 USB/LVGL 获得调度。 */
-    for (size_t offset = 0; offset < erase_size; offset += PET_FLASH_BLOCK) {
+    /* 素材已复制到 PSRAM且不再持有 Flash mmap，可使用 64 KiB Block Erase
+     * 加速；不足 64 KiB 的尾部仍按 4 KiB 扇区处理。每个擦除命令后主动
+     * 让出调度，避免 USB/LVGL 在长擦除期间饥饿。 */
+    for (size_t offset = 0; offset < erase_size;) {
+        size_t remaining = erase_size - offset;
+        size_t chunk = remaining >= PET_FLASH_ERASE_BLOCK
+                           ? PET_FLASH_ERASE_BLOCK
+                           : PET_FLASH_BLOCK;
         ret = esp_partition_erase_range(
             s_partition, slot_offset(next.target_slot) + offset,
-            PET_FLASH_BLOCK);
+            chunk);
         if (ret != ESP_OK) return ret;
+        offset += chunk;
         vTaskDelay(1);
     }
 
@@ -327,6 +334,68 @@ esp_err_t codex_pet_storage_commit(void) {
     return ESP_OK;
 }
 
+esp_err_t codex_pet_storage_activate(int slot, const char *avatar_id,
+                                     const char *sha256_hex) {
+    esp_err_t ret = codex_pet_storage_init();
+    if (ret != ESP_OK) return ret;
+    if (s_transfer.active || s_active_map) return ESP_ERR_INVALID_STATE;
+    if (slot < 0 || slot >= PET_SLOT_COUNT || slot == s_active_slot ||
+        !s_slots[slot].valid || !avatar_id || !sha256_hex) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t expected_sha256[32];
+    const codex_pet_package_header_t *slot_header = &s_slots[slot].header;
+    if (!parse_sha256(sha256_hex, expected_sha256) ||
+        strcmp(slot_header->avatar_id, avatar_id) != 0 ||
+        memcmp(slot_header->content_sha256, expected_sha256, 32) != 0) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    uint8_t *sector = malloc(PET_FLASH_BLOCK);
+    if (!sector) return ESP_ERR_NO_MEM;
+    ret = esp_partition_read(s_partition, slot_offset(slot), sector,
+                             PET_FLASH_BLOCK);
+    if (ret != ESP_OK) {
+        free(sector);
+        return ret;
+    }
+
+    codex_pet_package_header_t *header =
+        (codex_pet_package_header_t *)sector;
+    uint32_t generation = s_active_slot >= 0
+                              ? s_slots[s_active_slot].header.generation + 1
+                              : slot_header->generation + 1;
+    if (generation == 0) generation = 1;
+    header->generation = generation;
+    header->header_crc32 = 0;
+    header->header_crc32 = crc32_bytes((const uint8_t *)header,
+                                       sizeof(*header));
+
+    /* 首扇区同时包含包头和少量载荷，必须整扇区读改写。断电时旧活动槽
+     * 仍然完整，目标槽只有在整个扇区重新写入后才会恢复为有效包。 */
+    s_slots[slot].valid = false;
+    ret = esp_partition_erase_range(s_partition, slot_offset(slot),
+                                    PET_FLASH_BLOCK);
+    if (ret == ESP_OK) {
+        ret = esp_partition_write(s_partition, slot_offset(slot), sector,
+                                  PET_FLASH_BLOCK);
+    }
+    if (ret != ESP_OK) {
+        free(sector);
+        return ret;
+    }
+
+    s_slots[slot].header = *header;
+    s_slots[slot].valid = true;
+    free(sector);
+    ret = map_active_slot(slot);
+    if (ret != ESP_OK) return ret;
+    ESP_LOGI(TAG, "✅ 已复用宠物素材槽 %c：avatar=%s generation=%u",
+             'A' + slot, avatar_id, (unsigned)generation);
+    return ESP_OK;
+}
+
 void codex_pet_storage_abort(void) {
     if (s_transfer.active) {
         ESP_LOGW(TAG, "⚠️ 已中止未完成的宠物素材传输");
@@ -357,6 +426,17 @@ void codex_pet_storage_get_status(codex_pet_storage_status_t *out) {
         out->active_size = header->total_size;
         memcpy(out->avatar_id, header->avatar_id, sizeof(out->avatar_id));
         format_sha256(header->content_sha256, out->sha256);
+    }
+    for (int slot = 0; slot < PET_SLOT_COUNT; ++slot) {
+        codex_pet_storage_slot_status_t *slot_status = &out->slots[slot];
+        if (!s_slots[slot].valid) continue;
+        const codex_pet_package_header_t *header = &s_slots[slot].header;
+        slot_status->available = true;
+        slot_status->size = header->total_size;
+        slot_status->generation = header->generation;
+        memcpy(slot_status->avatar_id, header->avatar_id,
+               sizeof(slot_status->avatar_id));
+        format_sha256(header->content_sha256, slot_status->sha256);
     }
 }
 
