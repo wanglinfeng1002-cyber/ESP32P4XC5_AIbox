@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Codex 数据链路: USB CDC-ACM JSONL 协议 (v1).
+ * Codex 数据链路: USB CDC-ACM JSONL 协议 (v4).
  *
- * 每行一个完整 JSON, 顶层可携带 "v":<int> 协议版本号 (当前 = 1).
+ * 每行一个完整 JSON, 顶层可携带 "v":<int> 协议版本号 (当前 = 4).
  * 板端与 PC 双向通信, 字符集 UTF-8, 换行符 '\n' 或 '\r' 都视为帧边界.
  *
  * == PC -> 板 ==

@@ -385,7 +385,8 @@ static lv_obj_t *build_left_panel(lv_obj_t *root, int32_t w, int32_t h) {
 
   /* 横屏宠物相对旧位置下移 16 像素，额度卡上方仍保留安全间距。 */
   s_pet = codex_pet_create(panel);
-  lv_image_set_scale(s_pet, s_is_landscape ? 1024 : 640);
+  /* I8 素材从 48x52 提升为 96x104；缩放减半后屏幕占位仍保持不变。 */
+  lv_image_set_scale(s_pet, s_is_landscape ? 512 : 320);
   if (s_is_landscape) {
     lv_obj_align(s_pet, LV_ALIGN_CENTER, 0, 8);
   } else {

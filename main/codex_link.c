@@ -35,7 +35,8 @@ extern void codex_demo_stop(void);
 static const char *TAG = "codex_link";
 
 #define LINE_BUF_SIZE 32768
-#define CODEX_LINK_PROTOCOL_VERSION 3
+#define CODEX_LINK_PROTOCOL_VERSION 4
+#define CODEX_AVATAR_PROTOCOL_VERSION 2
 #define CODEX_USB_TOTAL_LEN \
     (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_MSC_DESC_LEN)
 #define TX_LINE_MAX_LEN 512  // 不超过 TinyUSB CDC 单次 TX 队列容量
@@ -450,10 +451,10 @@ static void send_avatar_status(void) {
     char line[TX_LINE_MAX_LEN];
     int n = snprintf(
         line, sizeof(line),
-        "{\"type\":\"avatar_status\",\"proto\":1,\"active\":%d,"
+        "{\"type\":\"avatar_status\",\"proto\":%d,\"active\":%d,"
         "\"receiving\":%s,\"received\":%u,\"expected\":%u,"
         "\"slots\":[%s,%s]}\n",
-        status.active_slot,
+        CODEX_AVATAR_PROTOCOL_VERSION, status.active_slot,
         status.receiving ? "true" : "false",
         (unsigned)status.received_size, (unsigned)status.expected_size,
         slots[0], slots[1]);
@@ -774,11 +775,12 @@ static void send_hello(void) {
     char line[TX_LINE_MAX_LEN];
     int n = snprintf(line, sizeof(line),
                      "{\"type\":\"hello\",\"v\":%d,\"fw_ver\":\"%s\","
-                     "\"name\":\"Codex Pet CDC\",\"avatar_proto\":1,"
+                     "\"name\":\"Codex Pet CDC\",\"avatar_proto\":%d,"
                      "\"avatar\":\"%s\",\"avatar_sha256\":\"%s\","
                      "\"avatar_size\":%u}\n",
                      CODEX_LINK_PROTOCOL_VERSION,
-                     desc ? desc->version : "unknown", status.avatar_id,
+                     desc ? desc->version : "unknown",
+                     CODEX_AVATAR_PROTOCOL_VERSION, status.avatar_id,
                      status.sha256, (unsigned)status.active_size);
     if (n <= 0 || (size_t)n >= sizeof(line)) {
         ESP_LOGW(TAG, "⚠️ hello 事件生成失败 n=%d", n);

@@ -101,7 +101,7 @@ static bool header_layout_valid(const codex_pet_package_header_t *header) {
         header->anim_entry_count == 0 ||
         header->anim_entry_count > CODEX_PET_PACKAGE_MAX_ANIM_ENTRIES ||
         header->state_count == 0 ||
-        header->pixel_format != CODEX_PET_PACKAGE_PIXEL_ARGB8888 ||
+        header->pixel_format != CODEX_PET_PACKAGE_PIXEL_I8 ||
         header->avatar_id[0] == '\0' ||
         header->avatar_id[sizeof(header->avatar_id) - 1] != '\0') {
         return false;
@@ -112,8 +112,9 @@ static bool header_layout_valid(const codex_pet_package_header_t *header) {
     uint64_t frame_end = (uint64_t)header->frame_table_offset +
                          (uint64_t)header->anim_entry_count * sizeof(codex_pet_package_frame_t);
     uint64_t pixel_end = (uint64_t)header->pixel_data_offset + header->pixel_data_size;
-    uint64_t expected_pixels = (uint64_t)header->width * header->height * 4u *
-                               header->frame_count;
+    uint64_t frame_bytes = CODEX_PET_PACKAGE_I8_PALETTE_SIZE +
+                           (uint64_t)header->width * header->height;
+    uint64_t expected_pixels = frame_bytes * header->frame_count;
     return header->state_table_offset >= header->header_size &&
            header->frame_table_offset >= state_end &&
            header->pixel_data_offset >= frame_end &&

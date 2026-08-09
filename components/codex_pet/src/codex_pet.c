@@ -117,14 +117,15 @@ static bool load_external_asset(void) {
     external_pet_t *next = &s_external;
     next->package_data = base;
     memcpy(next->avatar_id, header.avatar_id, sizeof(next->avatar_id));
-    size_t frame_bytes = (size_t)header.width * header.height * 4u;
+    size_t frame_bytes = CODEX_PET_PACKAGE_I8_PALETTE_SIZE +
+                         (size_t)header.width * header.height;
 
     for (uint16_t i = 0; i < header.frame_count; ++i) {
         lv_image_dsc_t *frame = &next->frames[i];
-        frame->header.cf = LV_COLOR_FORMAT_ARGB8888;
+        frame->header.cf = LV_COLOR_FORMAT_I8;
         frame->header.w = header.width;
         frame->header.h = header.height;
-        frame->header.stride = header.width * 4u;
+        frame->header.stride = header.width;
         frame->data_size = frame_bytes;
         frame->data = base + header.pixel_data_offset + frame_bytes * i;
     }
@@ -140,8 +141,10 @@ static bool load_external_asset(void) {
         next->anims[state].count = states[state].entry_count;
     }
     next->valid = true;
-    ESP_LOGI(TAG, "✅ 动态宠物素材已加载：avatar=%s frames=%u",
-             s_external.avatar_id, (unsigned)header.frame_count);
+    ESP_LOGI(TAG,
+             "✅ 动态宠物素材已加载：avatar=%s frames=%u size=%ux%u format=I8",
+             s_external.avatar_id, (unsigned)header.frame_count,
+             (unsigned)header.width, (unsigned)header.height);
     return true;
 }
 
@@ -207,9 +210,12 @@ lv_obj_t *codex_pet_create(lv_obj_t *parent) {
     lv_image_set_antialias(img, false);
 
     schedule_next_frame(img, ctx);
-    ESP_LOGI(TAG, "✅ 宠物精灵已创建 avatar=%s frames=%d",
+    const lv_image_dsc_t *first_frame =
+        current_anims(ctx)[CODEX_PET_STATE_IDLE].frames[0].frame;
+    ESP_LOGI(TAG, "✅ 宠物精灵已创建 avatar=%s frames=%d size=%ux%u format=I8",
              ctx->external ? s_external.avatar_id : codex_pet_avatar_id(ctx->avatar),
-             current_anims(ctx)[CODEX_PET_STATE_IDLE].count);
+             current_anims(ctx)[CODEX_PET_STATE_IDLE].count,
+             (unsigned)first_frame->header.w, (unsigned)first_frame->header.h);
     return img;
 }
 
