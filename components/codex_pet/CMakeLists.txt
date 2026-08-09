@@ -8,7 +8,7 @@ set(GENERATED_SRCS
     "src/generated/codex_pet_assets_stacky.c"
     "src/generated/codex_pet_assets_bsod.c"
     "src/generated/codex_pet_assets_null_signal.c"
-    "src/generated/codex_app_logo.c"
+    "src/generated/sila_brand_logo.c"
     "src/generated/codex_sound_icons.c"
 )
 

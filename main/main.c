@@ -350,19 +350,19 @@ static lv_obj_t *build_left_panel(lv_obj_t *root, int32_t w, int32_t h) {
   lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
 
   lv_obj_t *logo = lv_image_create(panel);
-  lv_image_set_src(logo, &codex_app_logo_36);
-  lv_image_set_scale(logo, 356);
-  lv_obj_align(logo, LV_ALIGN_TOP_LEFT, 8, 18);
+  lv_image_set_src(logo, &sila_brand_logo_40);
+  /* 与右侧消息中心共用 Y=32 的标题中心线。 */
+  lv_obj_align(logo, LV_ALIGN_TOP_LEFT, 8, -4);
 
   lv_obj_t *title = lv_label_create(panel);
   lv_label_set_text(title, "Codex");
   lv_obj_set_style_text_font(title, &font_dingtalk_40, 0);
   lv_obj_set_style_text_color(title, lv_color_hex(0x0F172A), 0);
-  lv_obj_align_to(title, logo, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
+  lv_obj_align_to(title, logo, LV_ALIGN_OUT_RIGHT_MID, 18, 0);
 
   s_sound_button = lv_button_create(panel);
   lv_obj_set_size(s_sound_button, 44, 44);
-  lv_obj_align(s_sound_button, LV_ALIGN_TOP_RIGHT, -8, 21);
+  lv_obj_align(s_sound_button, LV_ALIGN_TOP_RIGHT, -8, -6);
   lv_obj_set_style_radius(s_sound_button, 22, 0);
   lv_obj_set_style_border_width(s_sound_button, 1, 0);
   lv_obj_set_style_shadow_width(s_sound_button, 8, 0);

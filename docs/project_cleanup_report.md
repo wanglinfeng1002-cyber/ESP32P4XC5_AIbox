@@ -26,7 +26,7 @@
 以下文件体积较大，但当前是必要文件:
 
 - `components/codex_pet/src/generated/codex_pet_assets_*.c`: 固件编译直接链接的宠物帧资源。
-- `components/codex_pet/src/generated/codex_app_logo.c`: 固件左上角 Codex 标识资源。
+- `components/codex_pet/src/generated/sila_brand_logo.c`: 固件左上角 Sila 品牌标识资源，由 `tools/build_brand_assets.py` 生成。
 - `components/codex_pet/src/fonts/font_dingtalk_20.c` 和 `font_dingtalk_40.c`: 固件 UI 中文字体资源。
 - `assets/codex_pets/*.webp` 和 `assets/codex_pets/png/*.png`: 宠物素材源文件，用于重新生成 C 资源。
 - `tools/fontgen/DingTalk JinBuTi.ttf` 和 `常用字体库.txt`: 字体生成输入文件。
