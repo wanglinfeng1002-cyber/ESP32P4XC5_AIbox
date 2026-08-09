@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "assets" / "icons" / "chatgpt-app-icon-official.png"
 OUTPUT = ROOT / "components" / "codex_pet" / "src" / "generated" / "chatgpt_logo.c"
 SOURCE_SIZE = 1024
-LOGO_SIZE = 30
+LOGO_SIZE = 48
 
 
 def format_bytes(data: bytes) -> str:
@@ -59,11 +59,11 @@ def main() -> None:
 #define CHATGPT_LOGO_H {LOGO_SIZE}
 #define CHATGPT_LOGO_BYTES ({LOGO_SIZE} * {LOGO_SIZE} * 4)
 
-static const uint8_t chatgpt_logo_30_data[CHATGPT_LOGO_BYTES] = {{
+static const uint8_t chatgpt_logo_48_data[CHATGPT_LOGO_BYTES] = {{
 {format_bytes(bgra)}
 }};
 
-const lv_image_dsc_t chatgpt_logo_30 = {{
+const lv_image_dsc_t chatgpt_logo_48 = {{
     .header = {{
         .cf = LV_COLOR_FORMAT_ARGB8888,
         .w = CHATGPT_LOGO_W,
@@ -71,7 +71,7 @@ const lv_image_dsc_t chatgpt_logo_30 = {{
         .stride = CHATGPT_LOGO_W * 4,
     }},
     .data_size = CHATGPT_LOGO_BYTES,
-    .data = chatgpt_logo_30_data,
+    .data = chatgpt_logo_48_data,
 }};
 """
     OUTPUT.write_text(content, encoding="utf-8", newline="\n")

@@ -52,7 +52,7 @@ extern const codex_pet_anim_t pet_seedy_anims[CODEX_PET_STATE_COUNT];
 extern const codex_pet_anim_t pet_stacky_anims[CODEX_PET_STATE_COUNT];
 extern const codex_pet_anim_t pet_bsod_anims[CODEX_PET_STATE_COUNT];
 extern const codex_pet_anim_t pet_null_signal_anims[CODEX_PET_STATE_COUNT];
-extern const lv_image_dsc_t chatgpt_logo_30;
+extern const lv_image_dsc_t chatgpt_logo_48;
 extern const lv_image_dsc_t codex_sound_icon_on_28;
 extern const lv_image_dsc_t codex_sound_icon_off_28;
 

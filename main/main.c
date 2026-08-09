@@ -350,9 +350,9 @@ static lv_obj_t *build_left_panel(lv_obj_t *root, int32_t w, int32_t h) {
   lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
 
   lv_obj_t *logo = lv_image_create(panel);
-  lv_image_set_src(logo, &chatgpt_logo_30);
-  /* 30 像素对应字体中大写 C 的字形框高度，并与消息中心共用 Y=32 中心线。 */
-  lv_obj_align(logo, LV_ALIGN_TOP_LEFT, 8, 1);
+  lv_image_set_src(logo, &chatgpt_logo_48);
+  /* 使用原生 48x48 资源，并与消息中心共用 Y=32 中心线。 */
+  lv_obj_align(logo, LV_ALIGN_TOP_LEFT, 8, -8);
 
   lv_obj_t *title = lv_label_create(panel);
   lv_label_set_text(title, "Codex");
