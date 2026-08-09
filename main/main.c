@@ -383,11 +383,11 @@ static lv_obj_t *build_left_panel(lv_obj_t *root, int32_t w, int32_t h) {
   lv_obj_center(s_sound_icon);
   refresh_sound_button();
 
-  /* 宠物: 上移后让出左下额度区. */
+  /* 横屏宠物相对旧位置下移 16 像素，额度卡上方仍保留安全间距。 */
   s_pet = codex_pet_create(panel);
   lv_image_set_scale(s_pet, s_is_landscape ? 1024 : 640);
   if (s_is_landscape) {
-    lv_obj_align(s_pet, LV_ALIGN_CENTER, 0, -8);
+    lv_obj_align(s_pet, LV_ALIGN_CENTER, 0, 8);
   } else {
     lv_obj_align(s_pet, LV_ALIGN_CENTER, 0, 8);
   }
