@@ -396,7 +396,8 @@ static lv_obj_t *build_left_panel(lv_obj_t *root, int32_t w, int32_t h) {
   if (s_bubble) {
     lv_obj_add_flag(s_bubble, LV_OBJ_FLAG_IGNORE_LAYOUT);
     if (s_is_landscape) {
-      lv_obj_align(s_bubble, LV_ALIGN_CENTER, 70, -118);
+      /* 与横屏宠物同步下移 16 像素，保持气泡相对宠物的位置不变。 */
+      lv_obj_align(s_bubble, LV_ALIGN_CENTER, 70, -102);
     } else {
       lv_obj_align(s_bubble, LV_ALIGN_CENTER, 78, -76);
     }
