@@ -6,6 +6,7 @@ releases/
 .cache
 *.bin
 /*.exe
+/*.spec
 .clangd
 .agents/
 __pycache__/

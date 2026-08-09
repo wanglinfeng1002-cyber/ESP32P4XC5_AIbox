@@ -102,8 +102,10 @@ python tools\codex_tail.py
 - 设备保持 `VID:PID=303A:4001`，接口 0/1 为 CDC，接口 2 为 MSC 大容量存储。
 - `assets` FAT 分区位于 `0x810000`，大小 `0x7F0000`，随 `idf.py flash` 自动烧录。
 - U 盘镜像只取 `usb_driver_disk/`，不会把 `assets/codex_pets/` 等开发素材打进 Flash。
-- 盘内包含已通过 Authenticode 签名校验的 `usb_graphic_250224.exe`、安装说明和图标。
-- 配额协议继续兼容旧上位机：有 secondary 时取 secondary 作为一周额度；只有 primary 时直接把 primary 作为一周额度。
+- 盘内直接包含 `xfz1986_usb_graphic.inf`、已签名的 CAT、UMDF DLL、`install_driver.cmd`、安装说明和图标，不再使用来源口径不清晰的外层 EXE 安装包。
+- 副屏驱动只匹配 `USB\VID_303A&PID_2987` 或 `USB\VID_303A&PID_2986&MI_00`；当前 Codex Pet 的 `PID_4001` 使用 Windows 内置 CDC/MSC 驱动，不会绑定副屏驱动。
+- 一周剩余额度由上位机调用 Codex 官方 app-server 的 `account/rateLimits/read` 获取，只采用 `limitId=codex` 且窗口为 10080 分钟的账号周额度；模型专属额度不会再被误显示为账号周额度。
+- Windows 商店版 Codex 核心程序不能被外部进程原地执行时，上位机会按版本复制到 `%USERPROFILE%\.codex_pet_host\runtime\codex-app-server.exe` 后读取额度。
 
 ## 验证状态
 
@@ -112,5 +114,6 @@ python tools\codex_tail.py
 - COM10 烧录：已通过，ESP32-P4 rev v1.3，Bootloader、分区表和应用镜像哈希校验通过。
 - 串口启动：已确认 32 MiB PSRAM、AXP2101、MIPI DSI、AXS15260D、LVGL 场景、触摸固件 `0x0013`、GPIO27 INT、USB CDC 和 ES8389/I2S 初始化成功。
 - USB CDC：已收到电脑端 `token_count`、`pet_avatar`、`ping` 和 `function_call` 事件，界面刷新日志正常。
-- USB MSC：Windows 已将同一 `VID:PID=303A:4001` 的接口 2 枚举为 8.25 MB FAT16 可移动盘；盘内安装包与源文件 SHA-256 一致，Authenticode 状态为 `Valid`。
+- 周额度：2026-08-09 实测官方账号周剩余为 95%，重置日期为 8 月 16 日；板端串口已确认 `weekly=95%/8月16日`。
+- USB MSC：Windows 已将同一 `VID:PID=303A:4001` 的接口 2 枚举为 8.22 MB FAT 可移动盘；旧 EXE 已移除，盘内 INF/CAT/DLL 与源文件 SHA-256 一致，CAT 签名状态为 `Valid`。
 - 屏幕方向与颜色、实际触摸坐标、左右喇叭出声效果仍需人工观察或操作确认；不能仅凭初始化日志判定物理效果。

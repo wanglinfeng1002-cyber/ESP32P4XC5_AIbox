@@ -18,8 +18,8 @@
     pet_avatar      → {type: pet_avatar, avatar}
                       消息中心只显示 agent_message 正文；其余过程事件不推送
                       total_tokens 来自 state_5.sqlite 历史累计,
-                      primary/secondary_percent 为剩余额度百分比
-                      primary/secondary_reset 为本地重置时间显示
+                      primary_percent 为官方账号周剩余额度百分比,
+                      primary_reset 为本地周额度重置日期
 """
 
 from __future__ import annotations
@@ -28,9 +28,13 @@ import argparse
 import json
 import logging
 import os
+import queue
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
@@ -109,11 +113,15 @@ _RECENT_SESSIONS_CACHE: dict[tuple[int, int], tuple[float, list[Path]]] = {}
 _LATEST_SESSION_CACHE: tuple[float, Path | None] | None = None
 _SELECTED_AVATAR_CACHE: tuple[int | None, str | None] | None = None
 _CUMULATIVE_TOKENS_CACHE: tuple[float, int] | None = None
+_ACCOUNT_RATE_LIMIT_CACHE: tuple[float, dict | None] | None = None
+_ACCOUNT_RATE_LIMIT_WARNED = False
 _UNAVAILABLE_AVATAR_WARNED: set[str] = set()
 SESSION_META_SCAN_LINES = 200
 SESSION_META_CACHE_LIMIT = 128
 SESSION_SCAN_CACHE_SECONDS = 3.0
 CUMULATIVE_TOKENS_CACHE_SECONDS = 10.0
+ACCOUNT_RATE_LIMIT_CACHE_SECONDS = 60.0
+CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60
 LOG = logging.getLogger("codex_pet_host")
 USAGE_FIELDS = (
     "total_tokens",
@@ -499,6 +507,232 @@ def reset_label(limit: dict) -> str:
     return f"{dt.month}月{dt.day}日"
 
 
+def _codex_app_server_candidates() -> list[Path]:
+    """查找可提供 account/rateLimits/read 的 Codex 核心程序。"""
+    candidates: list[Path] = []
+    override = os.environ.get("CODEX_APP_SERVER_BIN")
+    if override:
+        candidates.append(Path(override))
+
+    for name in ("codex.exe", "codex"):
+        found = shutil.which(name)
+        if found:
+            path = Path(found)
+            # Codex Desktop 同时带有无扩展文件和 codex.exe，Windows 使用后者。
+            sibling_exe = path.with_name("codex.exe")
+            candidates.append(sibling_exe if sibling_exe.exists() else path)
+
+    if sys.platform.startswith("win"):
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        windows_apps = program_files / "WindowsApps"
+        try:
+            packaged = list(windows_apps.glob(
+                "OpenAI.Codex_*_x64__2p2nqsd0c76g0/app/resources/codex.exe"
+            ))
+        except OSError:
+            packaged = []
+        packaged.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        candidates.extend(packaged)
+
+    result: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        key = str(resolved).lower()
+        if key not in seen and resolved.is_file():
+            seen.add(key)
+            result.append(resolved)
+    return result
+
+
+def _prepare_codex_app_server_binary() -> Path | None:
+    """WindowsApps 内程序可能禁止外部进程直接执行，必要时复制到用户缓存。"""
+    candidates = _codex_app_server_candidates()
+    if not candidates:
+        return None
+    source = candidates[0]
+    if not sys.platform.startswith("win") or "windowsapps" not in str(source).lower():
+        return source
+
+    cache_dir = Path.home() / ".codex_pet_host" / "runtime"
+    cache_path = cache_dir / "codex-app-server.exe"
+    try:
+        source_stat = source.stat()
+        if cache_path.exists():
+            cache_stat = cache_path.stat()
+            if (cache_stat.st_size == source_stat.st_size and
+                    cache_stat.st_mtime_ns == source_stat.st_mtime_ns):
+                return cache_path
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.new")
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        shutil.copy2(source, temp_path)
+        os.replace(temp_path, cache_path)
+        return cache_path
+    except OSError as exc:
+        LOG.warning("复制 Codex app-server 到用户缓存失败: %s", exc)
+        return None
+
+
+def _app_server_request_rate_limits(timeout_seconds: float = 12.0) -> dict | None:
+    """通过 Codex 官方 app-server 读取账号额度，避免误用模型专属桶。"""
+    executable = _prepare_codex_app_server_binary()
+    if executable is None:
+        return None
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    process = None
+    try:
+        process = subprocess.Popen(
+            [str(executable), "app-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            creationflags=creation_flags,
+        )
+        assert process.stdin is not None
+        assert process.stdout is not None
+
+        output: queue.Queue[str | None] = queue.Queue()
+
+        def read_output() -> None:
+            try:
+                for line in process.stdout:
+                    output.put(line)
+            finally:
+                output.put(None)
+
+        threading.Thread(target=read_output, daemon=True).start()
+
+        def send_message(message: dict) -> None:
+            process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+            process.stdin.flush()
+
+        def wait_response(request_id: int, deadline: float) -> dict | None:
+            while time.monotonic() < deadline:
+                remaining = max(0.05, deadline - time.monotonic())
+                try:
+                    line = output.get(timeout=remaining)
+                except queue.Empty:
+                    return None
+                if line is None:
+                    return None
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if message.get("id") == request_id:
+                    return message
+            return None
+
+        deadline = time.monotonic() + timeout_seconds
+        send_message({
+            "method": "initialize",
+            "id": 0,
+            "params": {
+                "clientInfo": {
+                    "name": "codex_pet_host",
+                    "title": "Codex Pet Host",
+                    "version": "1.0.0",
+                },
+            },
+        })
+        initialized = wait_response(0, deadline)
+        if not initialized or initialized.get("error"):
+            return None
+        send_message({"method": "initialized"})
+        send_message({"method": "account/rateLimits/read", "id": 7})
+        response = wait_response(7, deadline)
+        if not response or response.get("error"):
+            return None
+        return response.get("result") or None
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOG.warning("读取 Codex 账号额度失败: %s", exc)
+        return None
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+def _account_weekly_event_from_result(result: dict) -> dict | None:
+    """只接收 limitId=codex 且窗口为 10080 分钟的账号周额度。"""
+    by_limit_id = result.get("rateLimitsByLimitId") or {}
+    limits = by_limit_id.get("codex")
+    if not isinstance(limits, dict):
+        fallback = result.get("rateLimits")
+        if isinstance(fallback, dict) and fallback.get("limitId") == "codex":
+            limits = fallback
+    if not isinstance(limits, dict) or limits.get("limitId") != "codex":
+        return None
+
+    weekly = None
+    for name in ("primary", "secondary"):
+        candidate = limits.get(name)
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            window_minutes = int(candidate.get("windowDurationMins") or 0)
+        except (TypeError, ValueError):
+            continue
+        if window_minutes == CODEX_WEEKLY_WINDOW_MINUTES:
+            weekly = candidate
+            break
+    if weekly is None or weekly.get("usedPercent") is None:
+        return None
+    try:
+        used_percent = float(weekly.get("usedPercent"))
+    except (TypeError, ValueError):
+        return None
+    remaining = max(0, min(100, int(round(100 - used_percent))))
+    reset = reset_label({
+        "resets_at": weekly.get("resetsAt"),
+        "window_minutes": weekly.get("windowDurationMins"),
+    })
+    return {
+        "type": "token_count",
+        "total_tokens": 0,
+        "primary_percent": remaining,
+        "secondary_percent": PERCENT_UNKNOWN,
+        "primary_reset": reset,
+        "secondary_reset": "--",
+        "_limit_id": "codex",
+        "_limit_name": str(limits.get("limitName") or "Codex Weekly"),
+    }
+
+
+def account_weekly_token_event(*, force_refresh: bool = False) -> dict | None:
+    """返回账号周额度快照；失败时返回 None，绝不回退到模型专属额度。"""
+    global _ACCOUNT_RATE_LIMIT_CACHE, _ACCOUNT_RATE_LIMIT_WARNED
+    now = time.monotonic()
+    if (not force_refresh and _ACCOUNT_RATE_LIMIT_CACHE and
+            now - _ACCOUNT_RATE_LIMIT_CACHE[0] < ACCOUNT_RATE_LIMIT_CACHE_SECONDS):
+        cached = _ACCOUNT_RATE_LIMIT_CACHE[1]
+        return dict(cached) if cached else None
+
+    result = _app_server_request_rate_limits()
+    event = _account_weekly_event_from_result(result) if result else None
+    _ACCOUNT_RATE_LIMIT_CACHE = (now, dict(event) if event else None)
+    if event is None:
+        if not _ACCOUNT_RATE_LIMIT_WARNED:
+            LOG.warning("未取得 Codex 账号周额度，屏幕将显示未知值")
+            _ACCOUNT_RATE_LIMIT_WARNED = True
+        return None
+    _ACCOUNT_RATE_LIMIT_WARNED = False
+    return event
+
+
 def event_time_label(raw: dict | None = None) -> str:
     """返回给固件消息卡片显示的本地系统时间 HH:MM."""
     timestamp = (raw or {}).get("timestamp")
@@ -709,16 +943,11 @@ def normalize_token_event_for_send(event: dict) -> dict:
     """发送前统一成账号级额度, 防止模型专属 token_count 闪回 100%."""
     if str(event.get("type") or "") != "token_count":
         return event
-    if token_event_preference(event) >= 2:
-        return event
     try:
-        preferred = latest_token_event(project_meta=project_meta_from_event(event))
+        return latest_token_event(project_meta=project_meta_from_event(event))
     except Exception as exc:
         LOG.warning("归一化额度事件失败: %s", exc)
         return event
-    if token_event_preference(preferred) > token_event_preference(event):
-        return preferred
-    return event
 
 
 def cumulative_tokens_from_state(fallback: int = 0) -> int:
@@ -1245,16 +1474,17 @@ def latest_event_of_type(event_type: str) -> dict | None:
 def latest_token_event(*, project_meta: dict | None = None) -> dict:
     """返回账号级最新 Token 快照.
 
-    rate limit / 累计 token 都是账号级数据: 优先取 limit_id=codex 的全局额度,
-    模型专属额度只在没有全局额度时兜底; project_meta 只用于给事件贴名称/
-    图标/颜色等展示标签. 完全没有快照时用本机累计值兜底, 剩余额度标为
-    PERCENT_UNKNOWN, 设备端保留上次显示.
+    周额度通过官方 account/rateLimits/read 获取 limitId=codex 的 10080 分钟
+    窗口。会话里的模型专属额度不能冒充账号额度；官方快照不可用时显示未知。
+    project_meta 只用于给事件贴名称/图标/颜色等展示标签。
     """
-    event = latest_event_of_type("token_count")
+    event = account_weekly_token_event()
+    session_event = latest_event_of_type("token_count")
+    session_total = int((session_event or {}).get("total_tokens") or 0)
     if event is None:
         event = {
             "type": "token_count",
-            "total_tokens": cumulative_tokens_from_state(0),
+            "total_tokens": cumulative_tokens_from_state(session_total),
             "primary_percent": PERCENT_UNKNOWN,
             "secondary_percent": PERCENT_UNKNOWN,
             "primary_reset": "--",
@@ -1263,7 +1493,7 @@ def latest_token_event(*, project_meta: dict | None = None) -> dict:
     else:
         event = dict(event)
         event["total_tokens"] = cumulative_tokens_from_state(
-            int(event.get("total_tokens") or 0)
+            max(session_total, int(event.get("total_tokens") or 0))
         )
     if project_meta:
         out = dict(event)

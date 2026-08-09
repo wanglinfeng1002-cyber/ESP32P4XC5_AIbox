@@ -20,19 +20,26 @@ $DistDir = Join-Path $Root "dist"
 $BuildDir = Join-Path $Root ".cache\pyinstaller"
 
 function Invoke-BasePython {
-    param([string[]]$Args)
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        & py -3 @Args
-    } elseif (Get-Command python -ErrorAction SilentlyContinue) {
-        & python @Args
+    param([string[]]$ArgumentList)
+    # 优先使用 PATH 中项目已验证过的 Python，避免 py -3 自动跳到未经验证的新版本。 ASCII EOL.
+    if (Get-Command python -ErrorAction SilentlyContinue) {
+        & python @ArgumentList
+    } elseif (Get-Command py -ErrorAction SilentlyContinue) {
+        & py -3 @ArgumentList
     } else {
         throw "Python 3 was not found. Please install Python 3.10 or newer."
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Python command failed with exit $LASTEXITCODE"
     }
 }
 
 if (-not (Test-Path $VenvPython)) {
     Write-Host "Creating venv: $Venv"
-    Invoke-BasePython -Args @("-m", "venv", $Venv)
+    Invoke-BasePython -ArgumentList @("-m", "venv", $Venv)
+    if (-not (Test-Path $VenvPython)) {
+        throw "Virtual environment was not created correctly: $VenvPython"
+    }
 }
 
 Write-Host "Installing build dependencies (pyinstaller + host requirements)..."
