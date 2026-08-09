@@ -94,7 +94,7 @@ extern "C" {
 #else
 #define CFG_TUD_HID                  0
 #endif
-/*!< MSC U 盘：曝露 assets FAT 分区（内含 Windows 驱动安装包） */
+/*!< MSC U 盘：曝露 assets FAT 分区（内含 Mac/Windows 分类工具） */
 #define CFG_TUD_MSC                  1
 #define CFG_TUD_MSC_EP_BUFSIZE       (CONFIG_USB_HS ? 512 : 64)
 

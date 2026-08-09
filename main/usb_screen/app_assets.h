@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * assets FAT 分区：经 USB MSC 曝露为 U 盘，预置 Windows IDD 驱动安装包。
+ * assets FAT 分区：经 USB MSC 曝露为 U 盘，预置按 Mac/Windows 分类的上位机和驱动文件。
  */
 #pragma once
 

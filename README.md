@@ -6,7 +6,7 @@
 
 - AXS15260D 6.2 寸 MIPI-DSI 显示，物理分辨率 452×1280，应用横屏 1280×452。
 - LVGL 9.5 Codex Pet 界面，左上角使用 48x48 黑色 ChatGPT 结形标识并与消息中心标题对齐；内置 8 套兜底形象、消息中心和一周剩余额度显示，不再显示已取消的 5 小时窗口，横屏左侧宠物及其右上气泡已同步下移 16 像素。
-- USB CDC + MSC 复合设备：上位机通过 CDC 推送 Codex 事件和动态宠物素材，同时向 Windows 提供内置驱动 U 盘。
+- USB CDC + MSC 复合设备：上位机通过 CDC 推送 Codex 事件和动态宠物素材，同时提供按 `Mac/`、`Windows/` 分类的内置工具 U 盘。
 - 独立 `pet_assets` A/B 素材分区：电脑切换形象后按 SHA-256 判断是否需要上传，完整 CRC 校验通过后热切换，传输中断继续使用旧槽。
 - AXS15260D 触摸使用 GPIO27 INT 唤醒独立任务，LVGL 回调只读取缓存；触摸与 AXP2101 复用 I2C1。
 - ES8389 提示音输出，单声道 Opus 解码后复制到左右两个输出通道。
@@ -124,7 +124,8 @@ python tools\build_pet_assets.py --format package --pets codex seedy
 - `assets` FAT 分区位于 `0x810000`，大小 `0x400000`（4 MiB），随 `idf.py flash` 自动烧录。2 MiB 布局在 Windows 首次写入系统卷信息后实测不稳定，因此没有继续采用。
 - 私有 `pet_assets` 分区位于 `0xC10000`，大小 `0x3F0000`；不会作为盘符暴露给 Windows，设备按分区容量动态划分为两个约 1.94 MiB 的原子更新槽。
 - U 盘镜像只取 `usb_driver_disk/`，不会把 `assets/codex_pets/` 等开发素材打进 Flash。
-- 盘内直接包含 `xfz1986_usb_graphic.inf`、已签名的 CAT、UMDF DLL、`install_driver.cmd`、安装说明和图标，不再使用来源口径不清晰的外层 EXE 安装包。
+- 盘内分为 `Mac/` 和 `Windows/`：Mac 目录提供可独立安装的 Codex Pet macOS 上位机源码与脚本；Windows 目录提供 `xfz1986_usb_graphic.inf`、已签名的 CAT、UMDF DLL、`install_driver.cmd` 和安装说明。
+- `autorun.inf`、`sila.ico` 和平台选择说明保留在根目录，确保 Windows 盘符名称与图标继续生效。
 - 副屏驱动只匹配 `USB\VID_303A&PID_2987` 或 `USB\VID_303A&PID_2986&MI_00`；当前 Codex Pet 的 `PID_4001` 使用 Windows 内置 CDC/MSC 驱动，不会绑定副屏驱动。
 - 一周剩余额度由上位机调用 Codex 官方 app-server 的 `account/rateLimits/read` 获取，只采用 `limitId=codex` 且窗口为 10080 分钟的账号周额度；模型专属额度不会再被误显示为账号周额度。
 - Windows 商店版 Codex 核心程序不能被外部进程原地执行时，上位机会按版本复制到 `%USERPROFILE%\.codex_pet_host\runtime\codex-app-server.exe` 后读取额度。
@@ -139,6 +140,6 @@ python tools\build_pet_assets.py --format package --pets codex seedy
 - 周额度：2026-08-09 13:55 实测读取官方账号 `Codex Weekly` 10080 分钟窗口，板端收到剩余 89%、重置日期 8 月 16 日；模型专属第二窗口不可用时显示未知，不再冒充账号周额度。
 - 动态素材：协议 v4、素材协议 v2 实测 613.3 KiB 高清素材首次上传 2.467～2.483 秒，A/B 已缓存素材复用 47 ms；Dewey 与 Fireball 两次真实擦写后连续动画无 Guru、panic 或 WDT，硬件复位可从槽 A 恢复 Dewey 57 帧 `96x104` I8 素材。
 - 社区形象：2026-08-09 从 `codexpet.xyz` 安装 GUGUGAGA、ikunchick 和 Usagi，三个 ZIP 的 SHA-256 均与网站 API 一致；转换后的 CPET v2 首次上传耗时 2.566～2.627 秒，设备重启可恢复 `custom:ikunchick`，连续运行无 Guru、panic 或 WDT。
-- USB MSC：Windows 枚举为 4,116,480 字节 FAT 可移动盘，剩余 3,575,808 字节；动态素材连续写入和设备复位后，盘内 7 个 INF/CAT/DLL/脚本/说明/图标文件与 `usb_driver_disk/` 源文件的大小及 SHA-256 均一致。
+- USB MSC：4 MiB `assets.bin` 已解包校验，根目录、`Mac/`、`Windows/` 内共 13 个文件，文件大小和 SHA-256 与 `usb_driver_disk/` 源文件全部一致。
 - 上位机成品：协议 v4 `CodexPetHost.exe` 大小 13,415,398 字节，归档内包含 8 个 CPET v2 素材包；构建产物与部署副本 SHA-256 均为 `84FECB4B6CB3D5F55FFEB2B7AA59EF5F9FFF96879F0A47714E5EFD7522ECE37D`，PM2 已确认可识别并同步 Codex Desktop 的 `custom:<形象ID>` 设置。
 - 屏幕方向与颜色、实际触摸坐标、左右喇叭出声效果仍需人工观察或操作确认；不能仅凭初始化日志判定物理效果。

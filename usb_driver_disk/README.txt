@@ -1,18 +1,12 @@
-Sila Windows USB 副屏驱动
+Sila USB 工具盘
 
-驱动版本：xfz1986_usb_graphic 1.2.25.2
-适用硬件 ID：USB\VID_303A&PID_2987、USB\VID_303A&PID_2986&MI_00
+请根据电脑系统进入对应目录：
 
-安装方法：
-1. 先给开发板烧录并运行 usb-secondary-display 副屏固件。
-2. 确认设备管理器中出现 VID_303A&PID_2987。
-3. 双击 install_driver.cmd，允许管理员权限并等待 pnputil 安装完成。
-4. 重新拔插 USB 线。
+- Mac：macOS Codex Pet 上位机安装与启动文件。
+- Windows：Windows USB 副屏签名驱动及安装脚本。
 
-说明：
-- 当前 Codex Pet 的 VID_303A&PID_4001 是 CDC + U 盘复合设备，使用 Windows
-  内置驱动，不会绑定此副屏显示驱动。
-- 本目录直接提供 xfz1986_usb_graphic.inf、签名目录文件 CAT 和 UMDF DLL，
-  不再使用来源口径不清晰的外层 EXE 安装包。
-- xfz1986_usb_graphic.cat 已通过 Windows 签名验证，签名者为
-  Chengdu Qiqiao Software Co., Ltd。
+当前 Codex Pet 模式的 VID:PID 为 303A:4001，macOS 和 Windows 都使用系统
+自带的 CDC/MSC 驱动。Windows 目录中的 xfz1986 驱动只用于 USB 副屏固件，
+不会绑定当前 Codex Pet 模式。
+
+autorun.inf 和 sila.ico 必须保留在根目录，用于 Windows 盘符名称和图标。

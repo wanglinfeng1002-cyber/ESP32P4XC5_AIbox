@@ -1,0 +1,1898 @@
+#!/usr/bin/env python3
+"""Tail 当前 Codex 会话 jsonl, 把对话事件推到 ESP32-P4 USB CDC.
+
+用法:
+    python tools/codex_tail.py --port COM7
+
+会话路径: %USERPROFILE%\\.codex\\sessions\\YYYY\\MM\\DD\\rollout-*.jsonl
+自动按 rollout 文件名时间选择最新会话, 检测到新文件就切换.
+
+支持的事件 → P4 端协议:
+    user_message    → {type: user_message, text} 只更新宠物任务卡
+    reasoning       → {type: reasoning, text}      只更新宠物任务卡
+    function_call   → {type: function_call, text}  只更新宠物任务卡
+    tool_result     → {type: tool_result, text}    只更新宠物任务卡
+    agent_message   → {type: agent_message, text, time, project, project_icon, project_color}
+    token_count     → {type: token_count, total_tokens, primary_percent, secondary_percent,
+                       primary_reset, secondary_reset}
+    pet_avatar      → {type: pet_avatar, avatar}
+                      消息中心只显示 agent_message 正文；其余过程事件不推送
+                      total_tokens 来自 state_5.sqlite 历史累计,
+                      primary_percent 为官方账号周剩余额度百分比,
+                      primary_reset 为本地周额度重置日期
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import queue
+import re
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from datetime import datetime
+from pathlib import Path, PureWindowsPath
+from typing import Any
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
+try:
+    import serial  # pyserial
+except ImportError:
+    serial = None
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+
+
+CODEX_HOME = Path(
+    os.environ.get(
+        "CODEX_HOME",
+        str(Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".codex"),
+    )
+)
+
+
+def _resource_root() -> Path:
+    """资源文件根目录: PyInstaller 打包后是 _MEIPASS; 源码运行时是仓库根."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+ROOT = _resource_root()
+SESS_ROOT = CODEX_HOME / "sessions"
+STATE_DB = CODEX_HOME / "state_5.sqlite"
+CODEX_CONFIG = CODEX_HOME / "config.toml"
+CODEX_USB_VID = 0x303A
+CODEX_USB_PID = 0x4001
+PROTOCOL_VERSION = 4
+AVATAR_PROTOCOL_VERSION = 2
+PET_PACKAGE_MAGIC = b"CPET"
+PET_PACKAGE_VERSION = 2
+PET_PACKAGE_HEADER_SIZE = 256
+PET_PACKAGE_HEADER_FORMAT = "<4sHHIIHHHHHHIIIIII64s32s108s"
+PET_PACKAGE_HEADER_CRC_OFFSET = 48
+PET_PACKAGE_CHUNK_SIZE = 8192
+SESSION_NAME_RE = re.compile(r"^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})")
+SESSION_BACKFILL_BYTES = 64 * 1024
+TOKEN_EVENT_SCAN_BYTES = 512 * 1024
+MODEL_DECL_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*\*)?(模型名称|核心架构|最新修订)(?:\*\*)?\s*[:：].*$"
+)
+AVATAR_NAMES = {
+    "codex": "Codex",
+    "dewey": "Dewey",
+    "fireball": "Fireball",
+    "rocky": "Rocky",
+    "seedy": "Seedy",
+    "stacky": "Stacky",
+    "bsod": "BSOD",
+    "null-signal": "Null Signal",
+}
+AVATAR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
+PROJECT_COLORS = [
+    0x2563EB,  # blue
+    0x059669,  # emerald
+    0xD97706,  # amber
+    0xDC2626,  # red
+    0x7C3AED,  # violet
+    0x0891B2,  # cyan
+    0xDB2777,  # pink
+    0x65A30D,  # lime
+]
+
+_SESSION_META_CACHE: dict[str, dict] = {}
+_RECENT_SESSIONS_CACHE: dict[tuple[int, int], tuple[float, list[Path]]] = {}
+_LATEST_SESSION_CACHE: tuple[float, Path | None] | None = None
+_SELECTED_AVATAR_CACHE: tuple[int | None, str | None] | None = None
+_CUMULATIVE_TOKENS_CACHE: tuple[float, int] | None = None
+_ACCOUNT_RATE_LIMIT_CACHE: tuple[float, dict | None] | None = None
+_ACCOUNT_RATE_LIMIT_WARNED = False
+_UNAVAILABLE_AVATAR_WARNED: set[str] = set()
+SESSION_META_SCAN_LINES = 200
+SESSION_META_CACHE_LIMIT = 128
+SESSION_SCAN_CACHE_SECONDS = 3.0
+CUMULATIVE_TOKENS_CACHE_SECONDS = 10.0
+ACCOUNT_RATE_LIMIT_CACHE_SECONDS = 60.0
+CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60
+LOG = logging.getLogger("codex_pet_host")
+USAGE_FIELDS = (
+    "total_tokens",
+    "primary_percent",
+    "secondary_percent",
+    "primary_reset",
+    "secondary_reset",
+)
+
+# 状态气泡渐进参数: 只用于 reasoning/function_call 等短状态文本。
+# 正式 agent_message 只进入消息中心，避免长回复挤进宠物上方气泡。
+TYPEWRITER_DEFAULT_STEP = 14         # 每帧累加多少字符 (字符数, 不区分 ASCII/中文)
+TYPEWRITER_DEFAULT_DELAY_MS = 45     # 帧间隔毫秒
+TYPEWRITER_DEFAULT_TAIL = 100        # 气泡只显示一行, 取累积文本的尾部这么多字符
+TYPEWRITER_MAX_FRAMES = 80           # 过长的 message 截短帧数, 避免推几十秒
+USAGE_CACHE_TTL_SECONDS = 5.0  # attach_usage_snapshot 的 TTL, 避免每条事件都扫盘 + 读 sqlite
+# rate limit / 累计 token 都是账号级数据, 全局只有一份, 不按项目隔离;
+# 项目名称/图标/颜色是展示标签, 由各事件自身携带, 与额度数据无关.
+_USAGE_CACHE: tuple[float, dict] | None = None
+
+# 百分比协议 (与固件 codex_link.c 的 PERCENT_UNKNOWN 一致):
+# 0-100 为真实剩余比例 (0 = 已耗尽), 负值 = 未知, 设备端保留上次显示且不告警.
+PERCENT_UNKNOWN = -1
+
+
+def detect_codex_port() -> str | None:
+    """自动查找固件暴露的 Codex USB CDC 串口."""
+    ports = list_codex_ports()
+    if not ports:
+        return None
+    return ports[0].device
+
+
+def list_codex_ports() -> list:
+    """返回所有匹配 Codex USB VID/PID 的串口对象."""
+    if serial is None:
+        return []
+    from serial.tools import list_ports
+
+    matches = []
+    for port in list_ports.comports():
+        if port.vid == CODEX_USB_VID and port.pid == CODEX_USB_PID:
+            matches.append(port)
+    return matches
+
+
+def shorten(text: str, limit: int) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit - 3] + "..."
+
+
+def clean_agent_message(text: str) -> str:
+    """去掉项目 Agent 声明头，只保留真正要显示到屏幕的回复内容."""
+    lines = text.strip().splitlines()
+    while lines and (not lines[0].strip() or MODEL_DECL_RE.match(lines[0])):
+        lines.pop(0)
+    return "\n".join(lines).strip()
+
+
+def task_title(text: str) -> str:
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            return shorten(line, 42)
+    return "Codex 任务"
+
+
+def normalize_avatar_id(avatar_id: str | None) -> str:
+    if not avatar_id:
+        return "codex"
+    avatar_id = avatar_id.strip().lower()
+    if avatar_id.startswith("custom:"):
+        avatar_id = avatar_id.removeprefix("custom:")
+    avatar_id = avatar_id.replace("_", "-")
+    return avatar_id if AVATAR_ID_RE.match(avatar_id) else "codex"
+
+
+def pet_avatar_event(avatar_id: str | None, *, source: str | None = None) -> dict:
+    event = {"type": "pet_avatar", "avatar": normalize_avatar_id(avatar_id)}
+    if source:
+        event["source"] = source
+    return event
+
+
+def pet_display_name(avatar_id: str | None) -> str:
+    avatar_id = normalize_avatar_id(avatar_id)
+    if avatar_id in AVATAR_NAMES:
+        return AVATAR_NAMES[avatar_id]
+    return avatar_id.replace("-", " ").replace("_", " ").title()
+
+
+def available_pet_avatars() -> dict[str, str]:
+    """返回内置素材包和用户自定义素材包中可同步的形象。"""
+    avatars = dict(AVATAR_NAMES)
+    for directory in pet_package_dirs():
+        if not directory.is_dir():
+            continue
+        for path in directory.glob("*.cpet"):
+            avatar_id = normalize_avatar_id(path.stem)
+            avatars.setdefault(avatar_id, pet_display_name(avatar_id))
+    return avatars
+
+
+def pet_package_dirs() -> tuple[Path, ...]:
+    """用户包优先于程序内置包，便于替换同 ID 的形象。"""
+    return (
+        CODEX_HOME / "avatar_assets",
+        ROOT / "assets" / "codex_pets" / "packages",
+    )
+
+
+def pet_package_path(avatar_id: str | None) -> Path | None:
+    avatar_id = normalize_avatar_id(avatar_id)
+    for directory in pet_package_dirs():
+        path = directory / f"{avatar_id}.cpet"
+        if path.is_file():
+            return path
+    return None
+
+
+def pet_package_info(avatar_id: str | None) -> dict | None:
+    """读取并完整验证 CPET 包，返回同步所需元数据。"""
+    path = pet_package_path(avatar_id)
+    if path is None:
+        return None
+    data = path.read_bytes()
+    if len(data) < PET_PACKAGE_HEADER_SIZE:
+        raise ValueError(f"宠物素材包过短: {path}")
+    header = data[:PET_PACKAGE_HEADER_SIZE]
+    values = struct.unpack(PET_PACKAGE_HEADER_FORMAT, header)
+    package_avatar = values[17].split(b"\0", 1)[0].decode("ascii", "strict")
+    total_size = int(values[3])
+    payload_crc = int(values[15])
+    header_crc = int(values[16])
+    content_sha = bytes(values[18])
+    if (values[0] != PET_PACKAGE_MAGIC or values[1] != PET_PACKAGE_VERSION or
+            values[2] != PET_PACKAGE_HEADER_SIZE or total_size != len(data)):
+        raise ValueError(f"宠物素材包头无效: {path}")
+    header_for_crc = bytearray(header)
+    struct.pack_into("<I", header_for_crc, PET_PACKAGE_HEADER_CRC_OFFSET, 0)
+    if zlib.crc32(header_for_crc) & 0xFFFFFFFF != header_crc:
+        raise ValueError(f"宠物素材包头 CRC 错误: {path}")
+    payload = data[PET_PACKAGE_HEADER_SIZE:]
+    if zlib.crc32(payload) & 0xFFFFFFFF != payload_crc:
+        raise ValueError(f"宠物素材包载荷 CRC 错误: {path}")
+    if hashlib.sha256(payload).digest() != content_sha:
+        raise ValueError(f"宠物素材包 SHA-256 错误: {path}")
+    if normalize_avatar_id(package_avatar) != normalize_avatar_id(avatar_id):
+        raise ValueError(f"宠物素材包 ID 不匹配: {path}")
+    stat = path.stat()
+    return {
+        "path": path,
+        "source": "custom" if path.parent == pet_package_dirs()[0] else "builtin",
+        "avatar": package_avatar,
+        "size": total_size,
+        "sha256": content_sha.hex(),
+        "asset_key": (str(path), stat.st_mtime_ns, total_size, content_sha.hex()),
+        "data": data,
+    }
+
+
+def available_avatar_or_codex(avatar_id: str | None) -> str:
+    avatar_id = normalize_avatar_id(avatar_id)
+    if avatar_id in available_pet_avatars():
+        return avatar_id
+    if avatar_id not in _UNAVAILABLE_AVATAR_WARNED:
+        LOG.warning("宠物形象不可用，回退到 Codex: %s", avatar_id)
+        _UNAVAILABLE_AVATAR_WARNED.add(avatar_id)
+    return "codex"
+
+
+def find_nested_key(data: Any, key: str) -> Any:
+    if isinstance(data, dict):
+        if key in data:
+            return data[key]
+        for value in data.values():
+            found = find_nested_key(value, key)
+            if found is not None:
+                return found
+    return None
+
+
+def selected_avatar_from_codex_config() -> str | None:
+    """读取 Codex 客户端当前选择的宠物形象."""
+    global _SELECTED_AVATAR_CACHE
+    try:
+        stat = CODEX_CONFIG.stat()
+        signature = stat.st_mtime_ns
+    except OSError:
+        _SELECTED_AVATAR_CACHE = (None, None)
+        return None
+    if _SELECTED_AVATAR_CACHE and _SELECTED_AVATAR_CACHE[0] == signature:
+        return _SELECTED_AVATAR_CACHE[1]
+
+    try:
+        if tomllib is not None:
+            try:
+                text_for_toml = CODEX_CONFIG.read_text(encoding="utf-8-sig")
+                value = find_nested_key(tomllib.loads(text_for_toml), "selected-avatar-id")
+                if isinstance(value, str):
+                    avatar = normalize_avatar_id(value)
+                    _SELECTED_AVATAR_CACHE = (signature, avatar)
+                    return avatar
+            except tomllib.TOMLDecodeError:
+                pass
+
+        text = CODEX_CONFIG.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+
+    match = re.search(r'(?m)^\s*selected-avatar-id\s*=\s*["\']([^"\']+)["\']', text)
+    if not match:
+        _SELECTED_AVATAR_CACHE = (signature, None)
+        return None
+    avatar = normalize_avatar_id(match.group(1))
+    _SELECTED_AVATAR_CACHE = (signature, avatar)
+    return avatar
+
+
+def stable_hash(text: str) -> int:
+    value = 2166136261
+    for byte in text.encode("utf-8", "ignore"):
+        value ^= byte
+        value = (value * 16777619) & 0xFFFFFFFF
+    return value
+
+
+def project_name_from_cwd(cwd: str | None) -> str:
+    if not cwd:
+        return "Codex"
+    cwd = cwd.strip()
+    if "\\" in cwd or re.match(r"^[A-Za-z]:", cwd):
+        name = PureWindowsPath(cwd).name
+    else:
+        name = Path(cwd).name
+    return name or "Codex"
+
+
+def project_icon_for(name: str) -> str:
+    for ch in name:
+        if ch.isalnum():
+            return ch.upper()
+    return "C"
+
+
+def project_key_from_cwd(cwd: str | None) -> str:
+    return (cwd or project_name_from_cwd(cwd)).strip() or "Codex"
+
+
+def project_color_for_key(key: str, used_indexes: set[int] | None = None) -> int:
+    preferred = stable_hash(key) % len(PROJECT_COLORS)
+    if used_indexes is None or preferred not in used_indexes:
+        return PROJECT_COLORS[preferred]
+    for offset in range(1, len(PROJECT_COLORS)):
+        index = (preferred + offset) % len(PROJECT_COLORS)
+        if index not in used_indexes:
+            return PROJECT_COLORS[index]
+    return PROJECT_COLORS[preferred]
+
+
+def project_meta_from_cwd(cwd: str | None, project_color: int | None = None) -> dict:
+    name = project_name_from_cwd(cwd)
+    color_key = cwd or name
+    return {
+        "project": name,
+        "project_icon": project_icon_for(name),
+        "project_color": project_color if project_color is not None else project_color_for_key(color_key),
+    }
+
+
+def session_cwd(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    key = str(path)
+    cached = _SESSION_META_CACHE.get(key)
+    try:
+        stat = path.stat()
+        signature = (stat.st_size, stat.st_mtime_ns)
+    except FileNotFoundError:
+        return None
+    if cached and cached.get("signature") == signature:
+        return cached.get("cwd")
+    if cached and cached.get("has_cwd"):
+        return cached.get("cwd")
+
+    cwd = None
+    try:
+        with path.open("rb") as f:
+            for _, line in zip(range(SESSION_META_SCAN_LINES), f):
+                if not line.strip():
+                    continue
+                raw = json.loads(line.decode("utf-8", "replace"))
+                if raw.get("type") == "session_meta":
+                    payload = raw.get("payload") or {}
+                    cwd = payload.get("cwd")
+                    break
+    except (OSError, json.JSONDecodeError):
+        cwd = None
+
+    _SESSION_META_CACHE[key] = {
+        "cwd": cwd,
+        "signature": signature,
+        "has_cwd": bool(cwd),
+    }
+    while len(_SESSION_META_CACHE) > SESSION_META_CACHE_LIMIT:
+        _SESSION_META_CACHE.pop(next(iter(_SESSION_META_CACHE)))
+    return cwd
+
+
+def active_project_color_for(cwd: str | None, path: Path | None = None) -> int:
+    target_key = project_key_from_cwd(cwd)
+    active_keys = {target_key}
+    for active_path in recent_session_files(limit=len(PROJECT_COLORS)):
+        active_cwd = session_cwd(active_path)
+        active_keys.add(project_key_from_cwd(active_cwd))
+
+    mapping: dict[str, int] = {}
+    used_indexes: set[int] = set()
+    for key in sorted(active_keys, key=lambda item: (stable_hash(item) % len(PROJECT_COLORS), item)):
+        preferred = stable_hash(key) % len(PROJECT_COLORS)
+        color = project_color_for_key(key, used_indexes)
+        mapping[key] = color
+        used_indexes.add(PROJECT_COLORS.index(color))
+        if preferred in used_indexes and len(used_indexes) >= len(PROJECT_COLORS):
+            break
+
+    return mapping.get(target_key, project_color_for_key(target_key))
+
+
+def session_project_meta(path: Path | None) -> dict:
+    if path is None:
+        return project_meta_from_cwd(None)
+    cwd = session_cwd(path)
+    color = active_project_color_for(cwd, path)
+    return project_meta_from_cwd(cwd, color)
+
+
+def with_project(event: dict, project_meta: dict | None = None) -> dict:
+    meta = project_meta or project_meta_from_cwd(None)
+    out = dict(event)
+    for key, value in meta.items():
+        out.setdefault(key, value)
+    return out
+
+
+def latest_session_file() -> Path | None:
+    """选择当前正在写入的 Codex 会话文件，优先看修改时间."""
+    global _LATEST_SESSION_CACHE
+    now = time.monotonic()
+    if (_LATEST_SESSION_CACHE and
+            now - _LATEST_SESSION_CACHE[0] < SESSION_SCAN_CACHE_SECONDS):
+        return _LATEST_SESSION_CACHE[1]
+    if not SESS_ROOT.exists():
+        _LATEST_SESSION_CACHE = (now, None)
+        return None
+    cands = list(SESS_ROOT.glob("**/rollout-*.jsonl"))
+    if not cands:
+        _LATEST_SESSION_CACHE = (now, None)
+        return None
+    latest = max(cands, key=session_sort_key)
+    _LATEST_SESSION_CACHE = (now, latest)
+    return latest
+
+
+def recent_session_files(limit: int = 6, max_age_seconds: int = 12 * 60 * 60) -> list[Path]:
+    """返回最近活跃的会话文件, 用于同时监听多个项目."""
+    now_mono = time.monotonic()
+    key = (int(limit), int(max_age_seconds))
+    cached = _RECENT_SESSIONS_CACHE.get(key)
+    if cached and now_mono - cached[0] < SESSION_SCAN_CACHE_SECONDS:
+        return list(cached[1])
+    if not SESS_ROOT.exists():
+        _RECENT_SESSIONS_CACHE[key] = (now_mono, [])
+        return []
+    now = time.time()
+    cands = []
+    for path in SESS_ROOT.glob("**/rollout-*.jsonl"):
+        try:
+            if now - path.stat().st_mtime <= max_age_seconds:
+                cands.append(path)
+        except FileNotFoundError:
+            continue
+    cands.sort(key=session_sort_key, reverse=True)
+    result = cands[:limit]
+    _RECENT_SESSIONS_CACHE[key] = (now_mono, result)
+    return list(result)
+
+
+def session_sort_key(path: Path) -> tuple[float, str]:
+    try:
+        mtime = path.stat().st_mtime
+    except FileNotFoundError:
+        mtime = 0.0
+    match = SESSION_NAME_RE.match(path.name)
+    if match:
+        return mtime, match.group(1)
+    return mtime, ""
+
+
+def recent_start_offset(path: Path, max_bytes: int = SESSION_BACKFILL_BYTES) -> int:
+    """返回靠近文件尾部的安全行起点，用于切会话时补读最近事件."""
+    size = path.stat().st_size
+    if size <= max_bytes:
+        return 0
+    start = size - max_bytes
+    with path.open("rb") as f:
+        f.seek(start)
+        f.readline()
+        return f.tell()
+
+
+def remaining_percent(limit: dict) -> int | None:
+    """把 Codex rate limit 转成剩余额度百分比.
+
+    当前 Codex 事件提供 used_percent；这里兼容 remaining_percent/remaining_pct，
+    避免上游字段口径调整后屏幕直接掉到 0% 或 100%。
+    缺少额度字段时返回 None，不能按 0% 已用处理，否则会误显示 100%。
+    """
+    for key in ("remaining_percent", "remaining_pct"):
+        value = limit.get(key)
+        if value is not None:
+            try:
+                return max(0, min(100, int(round(float(value)))))
+            except (TypeError, ValueError):
+                break
+    if limit.get("used_percent") is None:
+        return None
+    try:
+        used = float(limit.get("used_percent"))
+    except (TypeError, ValueError):
+        return None
+    remaining = round(100 - used)
+    return max(0, min(100, int(remaining)))
+
+
+def reset_label(limit: dict) -> str:
+    resets_at = limit.get("resets_at")
+    if not resets_at:
+        return "--"
+    try:
+        dt = datetime.fromtimestamp(int(resets_at))
+    except (OSError, OverflowError, TypeError, ValueError):
+        return "--"
+
+    window_minutes = int(limit.get("window_minutes") or 0)
+    if window_minutes <= 24 * 60:
+        return dt.strftime("%H:%M")
+    return f"{dt.month}月{dt.day}日"
+
+
+def _codex_app_server_candidates() -> list[Path]:
+    """查找可提供 account/rateLimits/read 的 Codex 核心程序。"""
+    candidates: list[Path] = []
+    override = os.environ.get("CODEX_APP_SERVER_BIN")
+    if override:
+        candidates.append(Path(override))
+
+    for name in ("codex.exe", "codex"):
+        found = shutil.which(name)
+        if found:
+            path = Path(found)
+            # Codex Desktop 同时带有无扩展文件和 codex.exe，Windows 使用后者。
+            sibling_exe = path.with_name("codex.exe")
+            candidates.append(sibling_exe if sibling_exe.exists() else path)
+
+    if sys.platform.startswith("win"):
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        windows_apps = program_files / "WindowsApps"
+        try:
+            packaged = list(windows_apps.glob(
+                "OpenAI.Codex_*_x64__2p2nqsd0c76g0/app/resources/codex.exe"
+            ))
+        except OSError:
+            packaged = []
+        packaged.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        candidates.extend(packaged)
+
+    result: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        key = str(resolved).lower()
+        if key not in seen and resolved.is_file():
+            seen.add(key)
+            result.append(resolved)
+    return result
+
+
+def _prepare_codex_app_server_binary() -> Path | None:
+    """WindowsApps 内程序可能禁止外部进程直接执行，必要时复制到用户缓存。"""
+    candidates = _codex_app_server_candidates()
+    if not candidates:
+        return None
+    source = candidates[0]
+    if not sys.platform.startswith("win") or "windowsapps" not in str(source).lower():
+        return source
+
+    cache_dir = Path.home() / ".codex_pet_host" / "runtime"
+    cache_path = cache_dir / "codex-app-server.exe"
+    try:
+        source_stat = source.stat()
+        if cache_path.exists():
+            cache_stat = cache_path.stat()
+            if (cache_stat.st_size == source_stat.st_size and
+                    cache_stat.st_mtime_ns == source_stat.st_mtime_ns):
+                return cache_path
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.new")
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        shutil.copy2(source, temp_path)
+        os.replace(temp_path, cache_path)
+        return cache_path
+    except OSError as exc:
+        LOG.warning("复制 Codex app-server 到用户缓存失败: %s", exc)
+        return None
+
+
+def _app_server_request_rate_limits(timeout_seconds: float = 12.0) -> dict | None:
+    """通过 Codex 官方 app-server 读取账号额度，避免误用模型专属桶。"""
+    executable = _prepare_codex_app_server_binary()
+    if executable is None:
+        return None
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    process = None
+    try:
+        process = subprocess.Popen(
+            [str(executable), "app-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            creationflags=creation_flags,
+        )
+        assert process.stdin is not None
+        assert process.stdout is not None
+
+        output: queue.Queue[str | None] = queue.Queue()
+
+        def read_output() -> None:
+            try:
+                for line in process.stdout:
+                    output.put(line)
+            finally:
+                output.put(None)
+
+        threading.Thread(target=read_output, daemon=True).start()
+
+        def send_message(message: dict) -> None:
+            process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+            process.stdin.flush()
+
+        def wait_response(request_id: int, deadline: float) -> dict | None:
+            while time.monotonic() < deadline:
+                remaining = max(0.05, deadline - time.monotonic())
+                try:
+                    line = output.get(timeout=remaining)
+                except queue.Empty:
+                    return None
+                if line is None:
+                    return None
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if message.get("id") == request_id:
+                    return message
+            return None
+
+        deadline = time.monotonic() + timeout_seconds
+        send_message({
+            "method": "initialize",
+            "id": 0,
+            "params": {
+                "clientInfo": {
+                    "name": "codex_pet_host",
+                    "title": "Codex Pet Host",
+                    "version": "1.0.0",
+                },
+            },
+        })
+        initialized = wait_response(0, deadline)
+        if not initialized or initialized.get("error"):
+            return None
+        send_message({"method": "initialized"})
+        send_message({"method": "account/rateLimits/read", "id": 7})
+        response = wait_response(7, deadline)
+        if not response or response.get("error"):
+            return None
+        return response.get("result") or None
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOG.warning("读取 Codex 账号额度失败: %s", exc)
+        return None
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+def _account_weekly_event_from_result(result: dict) -> dict | None:
+    """只接收 limitId=codex 且窗口为 10080 分钟的账号周额度。"""
+    by_limit_id = result.get("rateLimitsByLimitId") or {}
+    limits = by_limit_id.get("codex")
+    if not isinstance(limits, dict):
+        fallback = result.get("rateLimits")
+        if isinstance(fallback, dict) and fallback.get("limitId") == "codex":
+            limits = fallback
+    if not isinstance(limits, dict) or limits.get("limitId") != "codex":
+        return None
+
+    weekly = None
+    for name in ("primary", "secondary"):
+        candidate = limits.get(name)
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            window_minutes = int(candidate.get("windowDurationMins") or 0)
+        except (TypeError, ValueError):
+            continue
+        if window_minutes == CODEX_WEEKLY_WINDOW_MINUTES:
+            weekly = candidate
+            break
+    if weekly is None or weekly.get("usedPercent") is None:
+        return None
+    try:
+        used_percent = float(weekly.get("usedPercent"))
+    except (TypeError, ValueError):
+        return None
+    remaining = max(0, min(100, int(round(100 - used_percent))))
+    reset = reset_label({
+        "resets_at": weekly.get("resetsAt"),
+        "window_minutes": weekly.get("windowDurationMins"),
+    })
+    return {
+        "type": "token_count",
+        "total_tokens": 0,
+        "primary_percent": remaining,
+        "secondary_percent": PERCENT_UNKNOWN,
+        "primary_reset": reset,
+        "secondary_reset": "--",
+        "_limit_id": "codex",
+        "_limit_name": str(limits.get("limitName") or "Codex Weekly"),
+    }
+
+
+def account_weekly_token_event(*, force_refresh: bool = False) -> dict | None:
+    """返回账号周额度快照；失败时返回 None，绝不回退到模型专属额度。"""
+    global _ACCOUNT_RATE_LIMIT_CACHE, _ACCOUNT_RATE_LIMIT_WARNED
+    now = time.monotonic()
+    if (not force_refresh and _ACCOUNT_RATE_LIMIT_CACHE and
+            now - _ACCOUNT_RATE_LIMIT_CACHE[0] < ACCOUNT_RATE_LIMIT_CACHE_SECONDS):
+        cached = _ACCOUNT_RATE_LIMIT_CACHE[1]
+        return dict(cached) if cached else None
+
+    result = _app_server_request_rate_limits()
+    event = _account_weekly_event_from_result(result) if result else None
+    _ACCOUNT_RATE_LIMIT_CACHE = (now, dict(event) if event else None)
+    if event is None:
+        if not _ACCOUNT_RATE_LIMIT_WARNED:
+            LOG.warning("未取得 Codex 账号周额度，屏幕将显示未知值")
+            _ACCOUNT_RATE_LIMIT_WARNED = True
+        return None
+    _ACCOUNT_RATE_LIMIT_WARNED = False
+    return event
+
+
+def event_time_label(raw: dict | None = None) -> str:
+    """返回给固件消息卡片显示的本地系统时间 HH:MM."""
+    timestamp = (raw or {}).get("timestamp")
+    if isinstance(timestamp, str) and timestamp:
+        try:
+            dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone()
+            return dt.strftime("%H:%M")
+        except ValueError:
+            pass
+    return datetime.now().strftime("%H:%M")
+
+
+def event_sort_time(raw: dict | None, fallback: float = 0.0) -> float:
+    timestamp = (raw or {}).get("timestamp")
+    if isinstance(timestamp, str) and timestamp:
+        try:
+            return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return fallback
+
+
+def event_id_label(raw: dict | None) -> str:
+    if not raw:
+        return f"manual-{int(time.time() * 1000):x}"
+    timestamp = str(raw.get("timestamp") or "")
+    try:
+        encoded = json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        encoded = repr(raw)
+    return f"{timestamp}-{stable_hash(encoded):08x}"
+
+
+def ensure_time(event: dict) -> dict:
+    """旧路径或手工事件没带 time 时，用电脑当前系统时间补齐."""
+    out = dict(event)
+    out.setdefault("v", PROTOCOL_VERSION)
+    if not out.get("time"):
+        out["time"] = event_time_label()
+    return with_project(out)
+
+
+def strip_internal_event_fields(event: dict) -> dict:
+    """剥离仅供上位机内部排序/调试使用的字段, 避免扩散到设备协议."""
+    return {key: value for key, value in event.items()
+            if not str(key).startswith("_")}
+
+
+def event_has_usage_snapshot(event: dict) -> bool:
+    return all(key in event for key in USAGE_FIELDS)
+
+
+def invalidate_usage_cache() -> None:
+    """显式刷新缓存. 已知用量发生变化(例如刚发送了 token_count)时调用."""
+    global _USAGE_CACHE
+    _USAGE_CACHE = None
+
+
+def attach_usage_snapshot(event: dict, usage_event: dict | None = None,
+                          *, force_refresh: bool = False) -> dict:
+    """每条发给设备的事件都携带最新用量快照, 让 UI 随任意消息刷新.
+    额度是账号级数据, 用单一全局缓存 (5s TTL) 避免每次都扫 jsonl + 读 sqlite."""
+    global _USAGE_CACHE
+    out = dict(event)
+    if out.get("type") == "ping":
+        return out
+    if event_has_usage_snapshot(out):
+        # 事件自带用量, 顺便刷新缓存
+        _USAGE_CACHE = (
+            time.monotonic(),
+            {k: out[k] for k in USAGE_FIELDS if k in out},
+        )
+        return out
+    if usage_event is not None:
+        usage = usage_event
+    else:
+        now = time.monotonic()
+        if (not force_refresh and _USAGE_CACHE and
+                now - _USAGE_CACHE[0] < USAGE_CACHE_TTL_SECONDS):
+            usage = _USAGE_CACHE[1]
+        else:
+            try:
+                usage = latest_token_event()
+                _USAGE_CACHE = (
+                    now,
+                    {k: usage[k] for k in USAGE_FIELDS if k in usage},
+                )
+            except Exception as exc:
+                LOG.warning("读取用量快照失败: %s", exc)
+                return out
+    for key in USAGE_FIELDS:
+        if key in usage:
+            out[key] = usage[key]
+    return out
+
+
+def typewriter_chunks(text: str, *, step: int = TYPEWRITER_DEFAULT_STEP,
+                      tail: int = TYPEWRITER_DEFAULT_TAIL,
+                      max_frames: int = TYPEWRITER_MAX_FRAMES) -> list[str]:
+    """生成累积截尾文本序列, 用于伪打字机.
+
+    text 长 800 字符、step=14、max_frames=80 时, 实际步长会被放大到约 10,
+    把推送总帧数控制在 max_frames 以内, 不会让长回复拖几十秒.
+    """
+    if not text:
+        return []
+    n = len(text)
+    estimated = max(1, (n + step - 1) // step)
+    if estimated > max_frames:
+        step = max(1, (n + max_frames - 1) // max_frames)
+
+    frames: list[str] = []
+    i = step
+    while i < n:
+        frames.append(text[max(0, i - tail):i])
+        i += step
+    frames.append(text[max(0, n - tail):n])  # 最后一帧, 尾部对齐文本末尾
+    return frames
+
+
+def typewriter_events(event: dict, *, role: str | None = None,
+                      step: int = TYPEWRITER_DEFAULT_STEP,
+                      tail: int = TYPEWRITER_DEFAULT_TAIL):
+    """把短状态文本事件拆成 (N 个 bubble 帧, 最终原始事件) 生成器.
+
+    使用方按需要在每个 bubble 帧之间 sleep，最终事件照常进入状态处理。
+    正式回复不应调用这条路径，避免完整正文进入宠物气泡。
+    """
+    text = str(event.get("text") or "")
+    event_type = str(event.get("type") or "")
+    if not text:
+        yield event
+        return
+
+    if role is None:
+        if event_type == "user_message":
+            role = "user"
+        elif event_type == "agent_message":
+            role = "agent"
+        else:
+            role = "thinking"
+
+    bubble_meta = {
+        key: event[key]
+        for key in ("time", "project", "project_icon", "project_color")
+        if key in event
+    }
+    for chunk in typewriter_chunks(text, step=step, tail=tail):
+        yield {
+            "type": "bubble",
+            "role": role,
+            "text": chunk,
+            "v": PROTOCOL_VERSION,
+            **bubble_meta,
+        }
+    yield event  # 最后推完整原始事件，板端切换对应宠物状态
+
+
+def token_event_key(event: dict) -> tuple:
+    return (
+        str(event.get("project") or ""),
+        str(event.get("project_icon") or ""),
+        int(event.get("project_color") or 0),
+        int(event.get("total_tokens") or 0),
+        int(event.get("primary_percent") or 0),
+        int(event.get("secondary_percent") or 0),
+        str(event.get("primary_reset") or ""),
+        str(event.get("secondary_reset") or ""),
+    )
+
+
+def token_event_has_known_quota(event: dict | None) -> bool:
+    """至少一个限额有效才可作为最新额度快照."""
+    if not event:
+        return False
+    for key in ("primary_percent", "secondary_percent"):
+        value = event.get(key)
+        if value is None:
+            continue
+        try:
+            if int(value) >= 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def token_event_preference(event: dict | None) -> int:
+    """额度来源优先级: 全局 Codex 限额优先, 模型专属限额只作兜底."""
+    if not event:
+        return 0
+    limit_id = str(event.get("_limit_id") or event.get("limit_id") or "")
+    if limit_id == "codex":
+        return 2
+    if not limit_id:
+        return 1
+    return 0
+
+
+def project_meta_from_event(event: dict | None) -> dict:
+    if not event:
+        return {}
+    return {key: event[key] for key in ("project", "project_icon", "project_color")
+            if key in event}
+
+
+def normalize_token_event_for_send(event: dict) -> dict:
+    """发送前统一成账号级额度, 防止模型专属 token_count 闪回 100%."""
+    if str(event.get("type") or "") != "token_count":
+        return event
+    try:
+        return latest_token_event(project_meta=project_meta_from_event(event))
+    except Exception as exc:
+        LOG.warning("归一化额度事件失败: %s", exc)
+        return event
+
+
+def cumulative_tokens_from_state(fallback: int = 0) -> int:
+    """读取本机 Codex 历史累计 token；不可用时回退到当前事件值."""
+    global _CUMULATIVE_TOKENS_CACHE
+    now = time.monotonic()
+    if (_CUMULATIVE_TOKENS_CACHE and
+            now - _CUMULATIVE_TOKENS_CACHE[0] < CUMULATIVE_TOKENS_CACHE_SECONDS):
+        return max(int(_CUMULATIVE_TOKENS_CACHE[1]), int(fallback or 0))
+    if not STATE_DB.exists():
+        return fallback
+    try:
+        con = sqlite3.connect(STATE_DB, timeout=0.2)
+        try:
+            row = con.execute("SELECT COALESCE(SUM(tokens_used), 0) FROM threads").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return fallback
+    value = int(row[0] or fallback)
+    _CUMULATIVE_TOKENS_CACHE = (now, value)
+    return value
+
+
+def parse_event(raw: dict, project_meta: dict | None = None) -> dict | None:
+    """从 codex 一行 → 我们的协议. 返回 None 表示忽略."""
+    if raw.get("type") != "event_msg":
+        return None
+    payload = raw.get("payload") or {}
+    t = payload.get("type")
+    event_time = event_time_label(raw)
+    if t == "user_message":
+        text = task_title(payload.get("message") or "")
+        return with_project({
+            "type": "user_message",
+            "text": text,
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    if t == "task_started":
+        return with_project({
+            "type": "task_started",
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    if t == "task_complete":
+        return with_project({
+            "type": "task_complete",
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    if t == "agent_message":
+        text = clean_agent_message(payload.get("message") or "")
+        if not text:
+            return None
+        return with_project({
+            "type": t,
+            "text": text,
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    if t == "token_count":
+        info = payload.get("info") or {}
+        total = info.get("total_token_usage") or {}
+        current_total = int(total.get("total_tokens") or 0)
+        limits = payload.get("rate_limits") or {}
+        primary = limits.get("primary") or {}
+        secondary = limits.get("secondary") or {}
+        primary_percent = remaining_percent(primary)
+        secondary_percent = remaining_percent(secondary)
+        # 单个限额缺字段时只把该字段标记为未知 (PERCENT_UNKNOWN),
+        # 不丢弃整条事件, 保住 total_tokens 和另一个有效限额.
+        return with_project({
+            "type": "token_count",
+            "total_tokens": cumulative_tokens_from_state(current_total),
+            "primary_percent": PERCENT_UNKNOWN if primary_percent is None else primary_percent,
+            "secondary_percent": PERCENT_UNKNOWN if secondary_percent is None else secondary_percent,
+            "primary_reset": reset_label(primary),
+            "secondary_reset": reset_label(secondary),
+            "_limit_id": str(limits.get("limit_id") or ""),
+            "_limit_name": str(limits.get("limit_name") or ""),
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    # 其余 event_msg 不推送。过程事件主要走 response_item。
+    return None
+
+
+def stringify_tool_output(output) -> str:
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list):
+        parts = []
+        for item in output:
+            if isinstance(item, dict):
+                text = item.get("text") or item.get("output") or item.get("content")
+                parts.append(str(text) if text is not None else json.dumps(item, ensure_ascii=False))
+            else:
+                parts.append(str(item))
+        return "\n".join(parts)
+    if output is None:
+        return ""
+    if isinstance(output, dict):
+        return json.dumps(output, ensure_ascii=False)
+    return str(output)
+
+
+def summarize_tool_output(output) -> str:
+    output = stringify_tool_output(output)
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return "工具已返回结果"
+    head = lines[0]
+    for line in lines:
+        if line.startswith("Exit code:") or line.startswith("Output:"):
+            head = line
+            break
+    return shorten(head, 160)
+
+
+def parse_tool_arguments(payload: dict) -> dict:
+    args = payload.get("arguments")
+    if args is None:
+        args = payload.get("input")
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, str) and args.strip():
+        try:
+            parsed = json.loads(args)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {"input": args}
+    return {}
+
+
+def short_path_label(path_text: str | None) -> str | None:
+    if not path_text:
+        return None
+    text = path_text.strip().strip('"').strip("'").rstrip('",\'}])')
+    if not text:
+        return None
+    try:
+        if "\\" in text or re.match(r"^[A-Za-z]:", text):
+            return PureWindowsPath(text).name or text
+        return Path(text).name or text
+    except ValueError:
+        return text
+
+
+def patch_target_labels(patch_text: str) -> list[str]:
+    labels: list[str] = []
+    seen: set[str] = set()
+    for line in patch_text.splitlines():
+        match = re.match(r"\*\*\* (?:Update|Add|Delete) File: (.+)$", line.strip())
+        if not match:
+            continue
+        label = short_path_label(match.group(1))
+        if label and label not in seen:
+            labels.append(label)
+            seen.add(label)
+    return labels
+
+
+def command_path_label(command: str) -> str | None:
+    patterns = [
+        r"[A-Za-z]:\\[^\s;|}]+",
+        r"(?:[\w.-]+[\\/])+[\w.-]+",
+        r"[\w.-]+\.(?:c|h|py|md|json|txt|csv|cmake|yml|yaml|ini|toml)",
+    ]
+    for pattern in patterns:
+        matches = re.findall(pattern, command)
+        for match in matches:
+            if match.startswith("$"):
+                continue
+            label = short_path_label(match)
+            if label:
+                return label
+    return None
+
+
+def command_file_labels(command: str, exts: tuple[str, ...],
+                        limit: int = 3) -> list[str]:
+    labels: list[str] = []
+    seen: set[str] = set()
+    ext_pattern = "|".join(re.escape(ext.lstrip(".")).lower() for ext in exts)
+    patterns = [
+        rf"[A-Za-z]:\\[^\s;|}}]+\.({ext_pattern})\b",
+        rf"(?:[\w.-]+[\\/])+[\w.-]+\.({ext_pattern})\b",
+        rf"[\w.-]+\.({ext_pattern})\b",
+    ]
+    for pattern in patterns:
+        for match in re.finditer(pattern, command, flags=re.IGNORECASE):
+            label = short_path_label(match.group(0))
+            if label and label not in seen:
+                labels.append(label)
+                seen.add(label)
+                if len(labels) >= limit:
+                    return labels
+    return labels
+
+
+def format_file_action(prefix: str, labels: list[str]) -> str:
+    if not labels:
+        return prefix
+    if len(labels) == 1:
+        return f"{prefix} {labels[0]}"
+    return f"{prefix} {'、'.join(labels[:2])} 等 {len(labels)} 个文件"
+
+
+def apply_patch_status(payload: dict) -> str:
+    patch_text = payload.get("input") or payload.get("arguments") or ""
+    labels = patch_target_labels(str(patch_text))
+    if len(labels) == 1:
+        return f"正在编辑 {labels[0]}"
+    if len(labels) > 1:
+        preview = "、".join(labels[:2])
+        if len(labels) > 2:
+            preview += f" 等 {len(labels)} 个文件"
+        return f"正在编辑 {preview}"
+    return "正在编辑文件"
+
+
+def shell_status(args: dict) -> str:
+    command = str(args.get("command") or "").strip()
+    lower = command.lower()
+    if not command:
+        return "正在运行命令"
+
+    if "idf.py" in lower and "app-flash" in lower:
+        return "正在烧录固件"
+    if "idf.py" in lower and "build" in lower:
+        return "正在编译固件"
+    if "py_compile" in lower:
+        labels = command_file_labels(command, (".py",))
+        return format_file_action("正在检查", labels) if labels else "正在检查 Python 脚本"
+    if re.search(r"\b(?:gcc|g\+\+|clang|clang\+\+|cc|c\+\+)\b", lower):
+        labels = command_file_labels(command, (".c", ".cc", ".cpp", ".cxx", ".s", ".S"))
+        if labels:
+            return format_file_action("正在编译", labels)
+    if re.search(r"\bgit\s+status\b", lower):
+        return "正在检查工程状态"
+    if re.search(r"\bgit\s+diff\b", lower):
+        return "正在查看改动"
+    if re.search(r"\brg\b|select-string", lower):
+        return "正在搜索代码"
+
+    if "get-content" in lower:
+        if "$log" in lower or "host.log" in lower:
+            return "正在查看日志"
+        label = command_path_label(command)
+        if label:
+            return f"正在查看 {label}"
+        return "正在查看文件"
+
+    return "正在运行命令"
+
+
+def tool_call_status(payload: dict) -> str:
+    name = (payload.get("name") or "").strip()
+    args = parse_tool_arguments(payload)
+    if name == "apply_patch":
+        return apply_patch_status(payload)
+    if name == "shell_command":
+        return shell_status(args)
+    if name == "update_plan":
+        return "正在更新计划"
+    if name == "view_image":
+        return "正在查看图片"
+    if name == "read_thread_terminal":
+        return "正在读取终端"
+    if name == "load_workspace_dependencies":
+        return "正在加载依赖"
+    if name == "js":
+        return "正在执行脚本"
+    return f"正在运行 {name}" if name else "正在运行工具"
+
+
+def response_message_text(payload: dict) -> str:
+    """兼容 Codex response_item.message 的正文结构."""
+    if payload.get("role") not in (None, "assistant"):
+        return ""
+    content = payload.get("content") or []
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+
+    parts = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") in ("output_text", "text"):
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                parts.append(text.strip())
+    return "\n".join(parts).strip()
+
+
+def parse_response_item(raw: dict, project_meta: dict | None = None) -> dict | None:
+    if raw.get("type") != "response_item":
+        return None
+    payload = raw.get("payload") or {}
+    t = payload.get("type")
+    event_time = event_time_label(raw)
+    if t == "message":
+        text = clean_agent_message(response_message_text(payload))
+        if not text:
+            return None
+        return with_project({
+            "type": "agent_message",
+            "text": text,
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    if t == "reasoning":
+        return with_project({
+            "type": "reasoning",
+            "text": "正在思考",
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    if t in ("function_call", "custom_tool_call"):
+        return with_project({
+            "type": "function_call",
+            "text": tool_call_status(payload),
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    if t == "function_call_output":
+        output = payload.get("output") or ""
+        return with_project({
+            "type": "tool_result",
+            "text": summarize_tool_output(output),
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    return None
+
+
+# 固件单行缓冲 LINE_BUF_SIZE=32768, 超长整行会被设备丢弃; 留出余量.
+MAX_LINE_BYTES = 30000
+TRUNCATED_SUFFIX = "…(内容过长已截断)"
+
+
+def serialize_event_line(event: dict) -> tuple[dict, bytes]:
+    """序列化为一行; 超过固件行缓冲时截断 text 字段, 避免设备整行丢弃."""
+    data = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+    text = event.get("text")
+    if len(data) <= MAX_LINE_BYTES or not isinstance(text, str) or not text:
+        return event, data
+    while len(data) > MAX_LINE_BYTES and text:
+        # 按 字符数/字节数 比例估算可保留的长度, 多字节文本不会被过度截断
+        keep = int(len(text) * MAX_LINE_BYTES / len(data)) - len(TRUNCATED_SUFFIX)
+        keep = max(0, min(keep, len(text) - 1))
+        text = text[:keep]
+        event = dict(event, text=text + TRUNCATED_SUFFIX)
+        data = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+    LOG.warning("事件正文超过固件单行上限, 已截断到 %d 字符", len(text))
+    return event, data
+
+
+def send(ser: serial.Serial, event: dict, *, echo: bool = True,
+         force_usage: bool = False) -> dict:
+    event = normalize_token_event_for_send(event)
+    event = ensure_time(event)
+    event = attach_usage_snapshot(event, force_refresh=force_usage)
+    event = strip_internal_event_fields(event)
+    event, data = serialize_event_line(event)
+    ser.write(data)
+    ser.flush()
+    if echo:
+        LOG.info("发送 %s", event_log_summary(event))
+    return event
+
+
+def event_log_summary(event: dict) -> str:
+    return json.dumps(event, ensure_ascii=False)
+
+
+def write_control_event(ser: serial.Serial, event: dict) -> None:
+    """发送不附带用量快照的短控制消息。"""
+    message = dict(event)
+    message.setdefault("v", PROTOCOL_VERSION)
+    data = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    ser.write(data)
+    ser.flush()
+
+
+def require_device_event(ser: serial.Serial, event_type: str,
+                         timeout_seconds: float) -> dict:
+    event = read_device_event(ser, wanted_type=event_type,
+                              timeout_seconds=timeout_seconds)
+    if event is None:
+        raise serial.SerialException(f"等待设备 {event_type} 应答超时")
+    if event.get("ok") is False:
+        raise serial.SerialException(
+            f"设备 {event_type} 失败: {event.get('error') or 'unknown'}"
+        )
+    return event
+
+
+def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
+                          *, force: bool = False,
+                          progress=None) -> tuple[str, tuple | None, bool]:
+    """必要时上传动态素材包，返回 (avatar, asset_key, uploaded)。"""
+    avatar = available_avatar_or_codex(avatar_id)
+    package = pet_package_info(avatar)
+    if package is None or package["source"] == "builtin":
+        write_control_event(ser, pet_avatar_event(avatar, source="builtin"))
+        asset_key = package["asset_key"] if package else ("builtin", avatar)
+        return avatar, asset_key, False
+
+    write_control_event(ser, {"type": "avatar_status"})
+    status = require_device_event(ser, "avatar_status", 3.0)
+    slots = []
+    for raw_slot in status.get("slots") or []:
+        if not isinstance(raw_slot, dict):
+            continue
+        slots.append({
+            "slot": raw_slot.get("slot", raw_slot.get("s")),
+            "available": raw_slot.get("available", True),
+            "avatar": raw_slot.get("avatar", raw_slot.get("a")),
+            "sha256": raw_slot.get("sha256", raw_slot.get("h")),
+            "size": raw_slot.get("size", raw_slot.get("z")),
+            "generation": raw_slot.get("generation", raw_slot.get("g")),
+        })
+    active_slot_number = status.get("active", status.get("slot"))
+    active_slot = next(
+        (slot for slot in slots if slot.get("slot") == active_slot_number), None
+    )
+    same_asset = (
+        (active_slot or {}).get("avatar", status.get("avatar")) == avatar and
+        str((active_slot or {}).get("sha256", status.get("sha256")) or "").lower()
+        == package["sha256"] and
+        int((active_slot or {}).get("size", status.get("size")) or 0)
+        == package["size"]
+    )
+    if same_asset:
+        write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
+        return avatar, package["asset_key"], False
+
+    for slot in slots:
+        if not isinstance(slot, dict) or not slot.get("available"):
+            continue
+        same_slot_asset = (
+            slot.get("avatar") == avatar and
+            str(slot.get("sha256") or "").lower() == package["sha256"] and
+            int(slot.get("size") or 0) == package["size"]
+        )
+        if not same_slot_asset:
+            continue
+        activate_event = {
+            "type": "avatar_activate",
+            "slot": int(slot.get("slot")),
+            "avatar": avatar,
+            "sha256": package["sha256"],
+        }
+        for attempt in range(10):
+            write_control_event(ser, activate_event)
+            activated = read_device_event(
+                ser, wanted_type="avatar_activated", timeout_seconds=3.0
+            )
+            if activated is None:
+                raise serial.SerialException("等待设备 avatar_activated 应答超时")
+            if activated.get("ok") is not False:
+                break
+            if (activated.get("error") != "ESP_ERR_INVALID_STATE" or
+                    attempt == 9):
+                raise serial.SerialException(
+                    "设备 avatar_activated 失败: "
+                    f"{activated.get('error') or 'unknown'}"
+                )
+            time.sleep(0.05)
+        write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
+        return avatar, package["asset_key"], False
+
+    begin_event = {
+        "type": "avatar_begin",
+        "proto": AVATAR_PROTOCOL_VERSION,
+        "avatar": avatar,
+        "size": package["size"],
+        "sha256": package["sha256"],
+    }
+    for attempt in range(10):
+        write_control_event(ser, begin_event)
+        ready = read_device_event(ser, wanted_type="avatar_ready",
+                                  timeout_seconds=15.0)
+        if ready is None:
+            raise serial.SerialException("等待设备 avatar_ready 应答超时")
+        if ready.get("ok") is not False:
+            break
+        if ready.get("error") != "ESP_ERR_INVALID_STATE" or attempt == 9:
+            raise serial.SerialException(
+                f"设备 avatar_ready 失败: {ready.get('error') or 'unknown'}"
+            )
+        time.sleep(0.1)
+
+    data = package["data"]
+    try:
+        total = len(data)
+        for offset in range(0, total, PET_PACKAGE_CHUNK_SIZE):
+            chunk = data[offset:offset + PET_PACKAGE_CHUNK_SIZE]
+            ser.write(chunk)
+            if progress is not None:
+                progress(min(offset + len(chunk), total), total)
+        ser.flush()
+        require_device_event(ser, "avatar_received", 30.0)
+        write_control_event(ser, {
+            "type": "avatar_commit",
+            "avatar": avatar,
+            "sha256": package["sha256"],
+        })
+        require_device_event(ser, "avatar_committed", 15.0)
+    except Exception:
+        try:
+            write_control_event(ser, {"type": "avatar_abort"})
+        except Exception:
+            pass
+        raise
+
+    write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
+    return avatar, package["asset_key"], True
+
+
+def send_pet_avatar(ser: serial.Serial, avatar_id: str | None,
+                    *, echo: bool = True,
+                    project_meta: dict | None = None) -> str:
+    avatar, _, uploaded = sync_pet_avatar_asset(ser, avatar_id)
+    if echo:
+        action = "上传并切换" if uploaded else "切换"
+        LOG.info("宠物形象已%s: %s", action, pet_display_name(avatar))
+    return avatar
+
+
+def read_hello(ser: serial.Serial, timeout_seconds: float = 2.0) -> dict:
+    event = read_device_event(ser, wanted_type="hello",
+                              timeout_seconds=timeout_seconds)
+    if event:
+        if int(event.get("v") or 0) != PROTOCOL_VERSION:
+            raise serial.SerialException(
+                f"协议版本不匹配: PC={PROTOCOL_VERSION}, 设备={event.get('v')}"
+            )
+        return event
+    raise serial.SerialException("等待设备 hello 超时")
+
+
+def read_device_event(ser: serial.Serial, wanted_type: str | None = None,
+                      timeout_seconds: float = 1.0) -> dict | None:
+    deadline = time.monotonic() + timeout_seconds
+    old_timeout = ser.timeout
+    ser.timeout = min(0.2, max(0.05, timeout_seconds))
+    try:
+        while time.monotonic() < deadline:
+            raw = ser.readline()
+            if not raw:
+                continue
+            try:
+                event = json.loads(raw.decode("utf-8", "replace").strip())
+            except json.JSONDecodeError:
+                continue
+            if wanted_type is None or event.get("type") == wanted_type:
+                return event
+    finally:
+        try:
+            ser.timeout = old_timeout
+        except (OSError, getattr(serial, "SerialException", OSError)):
+            pass
+    return None
+
+
+def open_codex_serial(port: str, baud: int, *, require_hello: bool = True,
+                      verbose: bool = True) -> serial.Serial:
+    if serial is None:
+        raise RuntimeError("缺少 pyserial，请先安装依赖")
+    ser = serial.Serial(port, baud, timeout=1, write_timeout=2)
+    ser.reset_input_buffer()
+    ser.reset_output_buffer()
+    ser.dtr = False
+    ser.rts = False
+    time.sleep(0.05)
+    ser.dtr = True
+    ser.rts = True
+    hello = read_hello(ser) if require_hello else None
+    if verbose:
+        if hello:
+            LOG.info("串口已打开: %s DTR=%d RTS=%d hello=%s",
+                     port, int(ser.dtr), int(ser.rts), hello)
+        else:
+            LOG.info("串口已打开: %s DTR=%d RTS=%d",
+                     port, int(ser.dtr), int(ser.rts))
+    return ser
+
+
+_EVENT_SCAN_CACHE: dict[tuple[str, str], tuple[tuple[int, int], dict | None, tuple | None]] = {}
+_EVENT_SCAN_CACHE_LIMIT = 64
+
+
+def _scan_file_for_event(path: Path, stat, event_type: str) -> tuple[dict | None, tuple | None]:
+    """在单个会话文件中找指定类型的最新事件, 返回 (事件, 排序键)."""
+    project_meta = session_project_meta(path)
+    best_event = None
+    best_key: tuple[float, float, int, str] | None = None
+    line_no = 0
+    try:
+        f = path.open("rb")
+    except OSError:
+        return None, None
+    with f:
+        if event_type == "token_count" and stat.st_size > TOKEN_EVENT_SCAN_BYTES:
+            f.seek(stat.st_size - TOKEN_EVENT_SCAN_BYTES)
+            f.readline()
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                raw = json.loads(line.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                continue
+            ev = parse_event(raw, project_meta) or parse_response_item(raw, project_meta)
+            if ev and ev.get("type") == event_type:
+                if event_type == "token_count" and not token_event_has_known_quota(ev):
+                    line_no += 1
+                    continue
+                key = (
+                    token_event_preference(ev) if event_type == "token_count" else 0,
+                    event_sort_time(raw, stat.st_mtime),
+                    stat.st_mtime,
+                    line_no,
+                    str(path),
+                )
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_event = ev
+            line_no += 1
+    return best_event, best_key
+
+
+def latest_event_of_type(event_type: str) -> dict | None:
+    """在最近的会话文件中找指定类型的最新事件.
+
+    每个文件的扫描结果按 (size, mtime) 签名缓存: 文件没变化就不重读重解析,
+    避免周期同步时反复解析数 MB JSONL."""
+    best_event = None
+    best_key: tuple | None = None
+    sessions = recent_session_files()
+    if not sessions:
+        latest = latest_session_file()
+        sessions = [latest] if latest else []
+
+    for path in sessions:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        signature = (stat.st_size, stat.st_mtime_ns)
+        cache_key = (str(path), event_type)
+        cached = _EVENT_SCAN_CACHE.get(cache_key)
+        if cached and cached[0] == signature:
+            file_event, file_key = cached[1], cached[2]
+        else:
+            file_event, file_key = _scan_file_for_event(path, stat, event_type)
+            _EVENT_SCAN_CACHE[cache_key] = (signature, file_event, file_key)
+            while len(_EVENT_SCAN_CACHE) > _EVENT_SCAN_CACHE_LIMIT:
+                _EVENT_SCAN_CACHE.pop(next(iter(_EVENT_SCAN_CACHE)))
+        if file_event and (best_key is None or (file_key or ()) > best_key):
+            best_key = file_key
+            best_event = file_event
+    return best_event
+
+
+def latest_token_event(*, project_meta: dict | None = None) -> dict:
+    """返回账号级最新 Token 快照.
+
+    周额度通过官方 account/rateLimits/read 获取 limitId=codex 的 10080 分钟
+    窗口。会话里的模型专属额度不能冒充账号额度；官方快照不可用时显示未知。
+    project_meta 只用于给事件贴名称/图标/颜色等展示标签。
+    """
+    event = account_weekly_token_event()
+    session_event = latest_event_of_type("token_count")
+    session_total = int((session_event or {}).get("total_tokens") or 0)
+    if event is None:
+        event = {
+            "type": "token_count",
+            "total_tokens": cumulative_tokens_from_state(session_total),
+            "primary_percent": PERCENT_UNKNOWN,
+            "secondary_percent": PERCENT_UNKNOWN,
+            "primary_reset": "--",
+            "secondary_reset": "--",
+        }
+    else:
+        event = dict(event)
+        event["total_tokens"] = cumulative_tokens_from_state(
+            max(session_total, int(event.get("total_tokens") or 0))
+        )
+    if project_meta:
+        out = dict(event)
+        for key in ("project", "project_icon", "project_color"):
+            if key in project_meta:
+                out[key] = project_meta[key]
+        return out
+    return event
+
+
+def replay_last(ser: serial.Serial, n: int) -> None:
+    latest = latest_session_file()
+    if latest is None or n <= 0:
+        return
+    print(f"📜 回放 {latest.name} 最后 {n} 个事件")
+    events: list[dict] = []
+    project_meta = session_project_meta(latest)
+    with latest.open("rb") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                raw = json.loads(line.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                continue
+            ev = parse_event(raw, project_meta) or parse_response_item(raw, project_meta)
+            if ev:
+                events.append(ev)
+    for ev in events[-n:]:
+        send(ser, ev)
+        time.sleep(0.4)
+
+
+def tail_loop(ser: serial.Serial) -> None:
+    current: Path | None = None
+    project_meta = project_meta_from_cwd(None)
+    pos = 0
+    last_token_sync = 0.0
+    last_token_key: tuple | None = None
+    while True:
+        latest = latest_session_file()
+        if latest is None:
+            print("等待 codex 会话...")
+            time.sleep(2)
+            continue
+        if latest != current:
+            print(f"📄 会话切换 -> {latest}")
+            current = latest
+            # 新会话从文件末尾开始, 避免重放历史
+            pos = latest.stat().st_size
+            project_meta = session_project_meta(latest)
+            invalidate_usage_cache()
+            last_token_key = None
+            last_token_sync = 0.0
+
+        try:
+            sz = current.stat().st_size
+        except FileNotFoundError:
+            current = None
+            continue
+
+        if sz < pos:
+            print(f"⚠️ 会话文件被截断，跳过历史: {current}", file=sys.stderr)
+            pos = sz
+        if sz == pos:
+            if time.time() - last_token_sync >= 30:
+                token_event = latest_token_event(project_meta=project_meta)
+                token_key = token_event_key(token_event)
+                send(ser, token_event)
+                last_token_key = token_key
+                last_token_sync = time.time()
+            time.sleep(0.3)
+            continue
+
+        with current.open("rb") as f:
+            f.seek(pos)
+            chunk = f.read()
+
+        # 只消费到最后一个换行符: 写端可能正在写最后一行,
+        # 半行留给下次读, 否则该事件会被永久跳过.
+        nl = chunk.rfind(b"\n")
+        if nl < 0:
+            time.sleep(0.1)
+            continue
+        pos += nl + 1
+        chunk = chunk[:nl]
+
+        # 按行解析
+        for line in chunk.splitlines():
+            if not line.strip():
+                continue
+            try:
+                raw = json.loads(line.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                continue
+            ev = parse_event(raw, project_meta) or parse_response_item(raw, project_meta)
+            if ev:
+                try:
+                    if ev.get("type") == "token_count":
+                        ev = normalize_token_event_for_send(ev)
+                        token_key = token_event_key(ev)
+                        if token_key == last_token_key:
+                            last_token_sync = time.time()
+                            continue
+                    send(ser, ev)
+                    if ev.get("type") == "token_count":
+                        last_token_key = token_event_key(ev)
+                        last_token_sync = time.time()
+                except serial.SerialException as e:
+                    print(f"⚠️ 串口异常: {e}", file=sys.stderr)
+                    return
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if serial is None:
+        print("缺少 pyserial: pip install pyserial", file=sys.stderr)
+        return 1
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--port", help="例如 COM59；不填则自动查找 Codex USB CDC 串口")
+    p.add_argument("--baud", type=int, default=115200)
+    p.add_argument("--avatar", default="codex",
+                   help="启动时同步的宠物形象: codex/tater/build-bot/context-cat 等")
+    p.add_argument("--replay-last", type=int, default=0,
+                   help="启动时先回放最新会话的最后 N 个事件 (调试用)")
+    args = p.parse_args()
+
+    print(f"📄 会话目录: {SESS_ROOT}")
+    ser = None
+    try:
+        while True:
+            detected_port = detect_codex_port()
+            port = args.port or detected_port
+            if args.port and detected_port and detected_port != args.port:
+                print(f"📡 指定端口 {args.port} 不再是当前 Codex 设备，自动切换到 {detected_port}")
+                port = detected_port
+            if not port:
+                print("⏳ 未找到 Codex USB CDC 串口，等待设备连接...", file=sys.stderr)
+                time.sleep(1.5)
+                continue
+            if not args.port:
+                print(f"📡 自动选择 Codex CDC 串口: {port}")
+
+            try:
+                print(f"📡 打开串口 {port} @ {args.baud}")
+                ser = open_codex_serial(port, args.baud)
+                latest = latest_session_file()
+                project_meta = session_project_meta(latest)
+                synced_avatar = send_pet_avatar(ser, args.avatar,
+                                                project_meta=project_meta)
+                print(f"🖼️ 已同步设备本地形象: {pet_display_name(synced_avatar)}")
+                time.sleep(0.2)
+                token_event = latest_token_event(project_meta=project_meta)
+                print("📊 启动同步最新剩余用量")
+                send(ser, token_event)
+                time.sleep(0.2)
+                if args.replay_last > 0:
+                    replay_last(ser, args.replay_last)
+                tail_loop(ser)
+            except Exception as exc:
+                print(f"⚠️ 串口链路断开: {exc}", file=sys.stderr)
+            finally:
+                if ser is not None:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                    ser = None
+            print("⏳ 等待 Codex USB 设备重新连接...", file=sys.stderr)
+            time.sleep(1.5)
+    except KeyboardInterrupt:
+        print("\n再见.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

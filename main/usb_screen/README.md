@@ -1,6 +1,6 @@
 # USB 副屏（显示 + 触摸 + 驱动 U 盘）
 
-本模块把 ESP32-P4 与 AXS15260D 6.2 寸屏作为 Windows USB 扩展显示器，并把面板内置触摸以 HID 触摸屏回传 Windows；同时以 MSC U 盘曝露 `assets` FAT 分区，内置 Windows 驱动安装包，插上即可安装、无需联网下载。实现基于乐鑫 `usb_extend_screen` 示例，显示走 Vendor Bulk，触摸走 HID，U 盘走 MSC，不含音频 UAC。
+本模块把 ESP32-P4 与 AXS15260D 6.2 寸屏作为 Windows USB 扩展显示器，并把面板内置触摸以 HID 触摸屏回传 Windows；同时以 MSC U 盘曝露 `assets` FAT 分区，提供按 Mac/Windows 分类的上位机与驱动文件。实现基于乐鑫 `usb_extend_screen` 示例，显示走 Vendor Bulk，触摸走 HID，U 盘走 MSC，不含音频 UAC。
 
 ## 数据路径
 
@@ -72,10 +72,10 @@ AXS15260 触摸 INT(GPIO27) -> 触摸任务读 I2C -> 防抖滤波
 
 ## 驱动 U 盘（assets 分区）
 
-- 分区表 `assets, data, fat, 0x810000, 0x7F0000`（约 7.9MB），wear levelling FAT。
-- 工程根目录 `assets/` 的内容在构建时经 `fatfs_create_spiflash_image` 打成镜像，
-  随 `idf.py flash` 烧录；当前预置 `usb_graphic_250224.exe`（签名版驱动）与 `readme.txt`。
-- PC 插入设备即出现 "Driver Disk" U 盘，双击 exe 装驱动后拔插一次即可点亮副屏。
+- 分区表 `assets, data, fat, 0x810000, 0x400000`（4 MiB），wear levelling FAT。
+- 工程根目录 `usb_driver_disk/` 的内容在构建时经 `fatfs_create_spiflash_image` 打成镜像，随 `idf.py flash` 烧录。
+- U 盘根目录保留卷标图标和平台选择说明；`Mac/` 内是 Codex Pet macOS 上位机，`Windows/` 内是已签名的 USB 副屏驱动。
+- PC 插入设备即出现驱动 U 盘；进入 `Windows/` 后运行 `install_driver.cmd`，完成后拔插一次即可点亮副屏。`Mac/` 提供 Codex Pet macOS 上位机安装文件，不包含不兼容的 Windows IDD 驱动。
 - 分区可写：PC 侧可直接更新 U 盘里的驱动文件，无需重烧固件。
 - 需要 `CONFIG_FATFS_LFN_HEAP=y`（长文件名），已入 sdkconfig.defaults。
 
