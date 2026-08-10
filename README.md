@@ -17,6 +17,7 @@ ESP32-P4 驱动 ST7703、AXS15260、ST7701、GX610、JD9366、JD9365 和 FL7703 
 | `main/jd9366_10_1in_lcd.c/.h` | 10.1 寸 JD9366 面板初始化 + JD9366T BackDoor 触摸，填 `lcd_panel_jd9366_10_1in` |
 | `main/jd9365_10_1in_lcd.c/.h` | 10.1 寸 JD9365 面板初始化（无触摸），填 `lcd_panel_jd9365_10_1in` |
 | `main/jd9365_5in_lcd.c/.h` | 5 寸 JD9365 8862A 面板初始化 + FT6336U 触摸，填 `lcd_panel_jd9365_5in` |
+| `main/jd9365tx_5_08in_lcd.c/.h` | 5.08 寸 IVO G050PH + JD9365TX 面板初始化（2 Lane 主机适配、无触摸），填 `lcd_panel_jd9365tx_5_08in` |
 | `main/fl7703_4in_lcd.c/.h` | 4 寸 FL7703 面板初始化 + FT6336U 触摸，填 `lcd_panel_fl7703_4in` |
 | `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`（零 `#if`） |
 | `main/lcd_panel_select.h` | 用 `#define LCD_PANEL_ACTIVE lcd_panel_xxx` 选当前屏 |
@@ -24,7 +25,7 @@ ESP32-P4 驱动 ST7703、AXS15260、ST7701、GX610、JD9366、JD9365 和 FL7703 
 
 ### 换屏 / 加新屏
 
-- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_fl7703_4in`，重新编译。
+- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in`，重新编译。
 - **加新屏**：① 写一个 `xxx_lcd.c`（实现 `lcd_init`/`touch_attach`，填一份 `lcd_panel_desc_t`）；② 在 `main/lcd_panel.h` 加一行 `extern`；③ 在 `lcd_panel_select.h` 指向它。**其他文件一律不动。**
 
 依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、本地 `components/esp_lcd_gx610`、本地 `components/esp_lcd_jd9366` + `components/esp_lcd_touch_jd9366`、本地 `components/esp_lcd_jd9365`、本地 `components/esp_lcd_fl7703` + `components/esp_lcd_touch_ft6336u`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7` 和各屏触摸组件。LVGL 由 `esp_lvgl_port` 后台任务驱动。
@@ -57,6 +58,8 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 > FL7703（4 寸）与 ST7703（4 寸）同为 720×720，但**面板与触摸芯片都不同，互不通用**，各自一份描述。FL7703 模组的 FT6336U 为定制 I2C 地址 0x48（通用件多为 0x38）；驱动已使用新版 `i2c_master` API。
 
 > JD9365（5 寸 8862A）为 720×1280 RGB565，触摸芯片按 FT6336U 处理。启动时只识别标准地址 0x38 和定制地址 0x48，不会对同总线的 0x34 AXP2101 写寄存器。GPIO26 为 LCD/TP 共享复位：JD9365 驱动最后一次释放复位并等待 120ms 后，面板适配层再等待 200ms，然后才扫描 FT6336U。若仍无 0x38/0x48，优先测量 TP_VDD、TP_RST 并检查触摸排线。
+
+> JD9365TX（5.08 寸 IVO G050PH）为 720×720，无触摸。厂家 2 Lane 与 4 Lane 代码各有 54 条面板命令；机械比对确认唯一差异是 Page 0 / `0xCC`：2 Lane 为 `0x31`，4 Lane 为 `0x33`，因此不再写入同系列芯片推测的 `0x80` 寄存器。当前 ESP32-P4 主机配置为 2 Lane @ 750Mbps，沿用厂家 HSA/HBP/HFP=20/40/20、VSA/VBP/VFP=2/19/120 和非突发同步脉冲模式，并用可整分频的 40MHz 像素时钟（约 58.1Hz）。所有 `SSD_SEND(0x11, ...)` 严格按厂家格式使用 MIPI Generic Long Write，Sleep Out/Display On 使用 Generic Short Write。由于 ESP32-P4 v1.x 的 DSI bridge 输入/输出共用像素格式字段，当前采用 LVGL、framebuffer 和 DSI 全链路 RGB565，避免原 RGB565→RGB888 配置造成纯蓝屏；该 RGB565 链路已由 ESP32-P4 v1.3 实机确认显示正常。正常运行默认关闭硬件彩条并显示 `lv_demo_widgets`。Generic Write 通过 ESP-IDF v5.5.4 HAL 实现，升级 IDF 时必须复核私有 DSI bus 对象布局。
 
 > JD9365（10.1 寸）本批次无触摸，`touch_attach` 为 NULL，不初始化 TP 引脚。该屏扫描方向与 LVGL 坐标相反，面板初始化后在 `jd9365_10_1in_lcd.c` 里显式 `esp_lcd_panel_mirror(true, true)`；背光改用本工程统一的 GPIO 开关（范例原本占用 LEDC 做 PWM 调光）。
 
