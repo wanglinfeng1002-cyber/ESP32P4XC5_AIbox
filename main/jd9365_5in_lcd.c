@@ -48,9 +48,13 @@ static const char *TAG = "jd9365_5in";
 // ============ MIPI DSI / DPI 参数 ============
 #define LCD_BIT_PER_PIXEL               16
 #define LCD_MIPI_DSI_LANE_NUM           2
-// ⚠️ 必须是 PLL_F240M(默认源) 的整数分频：240/80=3。给 64 时分频算不整（3.75），
-//    实际时钟被取整，与 host 侧按 64MHz 配的视频时序错位 → bridge 送出的画面
-//    面板认不出（实测整屏深蓝，而 host 图案发生器生成的彩条不受影响）。
+// 📝 实测记录（勿把下面当成已证实的因果）：本屏在 64MHz + 水平 porch
+//    20/20/40（htotal 800）时整屏深蓝不出画；改成 80MHz + porch 40/136/120
+//    （htotal 1016，对齐面板标称行时间 12.7us）后立即正常。**两个变量是一起
+//    改的**，究竟是频率还是行时间起作用未单独验证过。
+//    参考：DPI 默认源是 PLL_F240M，IDF 按 roundf(源/期望) 取整分频后再按取整
+//    后的实际频率配置，所以非整数分频只是频率有偏差、并不必然不出画
+//    （本仓库 st7703_4in 用 46MHz、240/46≈5.22 非整数，工作正常）。
 #define DPI_CLK_FREQ_MHZ                80
 #define MIPI_DSI_PHY_PWR_LDO_CHAN       3
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
@@ -302,10 +306,11 @@ static esp_err_t jd9365_5in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
         .dpi_clock_freq_mhz = DPI_CLK_FREQ_MHZ,
         .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
-        // ⚠️ 必须为 1：本屏走非 direct 的分块刷新，LVGL 只重绘脏区。
-        //    num_fbs=2 时 DPI 会在两块帧缓冲间轮换，另一块始终没被完整填过，
-        //    扫出来就是未初始化的纯色（实测蓝屏，而 DPI 彩条测试图案正常，
-        //    证明链路与像素格式无误，问题只在帧缓冲）。
+        // 📝 排查蓝屏时从 2 改成 1，但改完仍然蓝屏——真正解决问题的是后面的
+        //    DPI 时钟/porch 调整，**这里改 1 并非必需**。保持 1 只是因为本屏
+        //    走非 direct 的分块刷新、单缓冲已够用。
+        //    （本仓库 st7703_4in / axs15260_6_2in / fl7703_4in / gx610_12in
+        //      同样是非 direct 模式但用 num_fbs=2，均工作正常。）
         .num_fbs = 1,
         .video_timing = {
             .h_size = JD9365_5IN_H_RES,

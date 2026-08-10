@@ -50,7 +50,7 @@ static esp_err_t jd9366_touch_prepare(const lcd_touch_pins_t *pins,
     };
     esp_err_t ret = i2c_new_master_bus(&bus_config, &s_touch_bus);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "❌ 创建 JD9366T 触摸 I2C1 总线失败：%s", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "⚠️ 创建 JD9366T 触摸 I2C1 总线失败：%s", esp_err_to_name(ret));
         return ret;
     }
 
@@ -58,7 +58,7 @@ static esp_err_t jd9366_touch_prepare(const lcd_touch_pins_t *pins,
     io_config.scl_speed_hz = JD9366_TOUCH_I2C_FREQ_HZ;
     ret = esp_lcd_new_panel_io_i2c(s_touch_bus, &io_config, &s_touch_io);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "❌ 创建 JD9366T 触摸 panel IO 失败：%s", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "⚠️ 创建 JD9366T 触摸 panel IO 失败：%s", esp_err_to_name(ret));
         i2c_del_master_bus(s_touch_bus);
         s_touch_bus = NULL;
         return ret;
@@ -76,7 +76,7 @@ static esp_err_t jd9366_touch_prepare(const lcd_touch_pins_t *pins,
     };
     ret = esp_lcd_touch_new_i2c_jd9366(s_touch_io, &touch_config, &s_touch);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "❌ JD9366T 触摸初始化失败：%s", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "⚠️ JD9366T 触摸初始化失败：%s", esp_err_to_name(ret));
         esp_lcd_panel_io_del(s_touch_io);
         s_touch_io = NULL;
         i2c_del_master_bus(s_touch_bus);

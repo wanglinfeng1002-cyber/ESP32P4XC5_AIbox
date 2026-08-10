@@ -64,7 +64,7 @@ static esp_err_t st7703_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .voltage_mv = MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV,
     };
     ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &s_phy_ldo), TAG, "申请 DSI PHY LDO 失败");
-    ESP_LOGI(TAG, "MIPI DSI PHY 电源已启用（LDO ch%d, %dmV）",
+    ESP_LOGI(TAG, "⚡ MIPI DSI PHY 电源已启用（LDO ch%d, %dmV）",
              MIPI_DSI_PHY_PWR_LDO_CHAN, MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV);
 
     // 2. 新建 MIPI DSI 总线
@@ -133,7 +133,7 @@ static esp_err_t st7703_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     if (out_io) {
         *out_io = io;
     }
-    ESP_LOGI(TAG, "ST7703 MIPI LCD 初始化完成（%dx%d, RGB565）", ST7703_LCD_H_RES, ST7703_LCD_V_RES);
+    ESP_LOGI(TAG, "✅ ST7703 MIPI LCD 初始化完成（%dx%d, RGB565）", ST7703_LCD_H_RES, ST7703_LCD_V_RES);
     return ESP_OK;
 }
 

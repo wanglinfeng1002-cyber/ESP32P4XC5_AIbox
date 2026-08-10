@@ -52,7 +52,7 @@ static const char *TAG = "jd9365tx_5_08in";
 // ============ MIPI DSI / DPI 参数 ============
 #define LCD_MIPI_DSI_LANE_NUM           2      // P4 硬件上限
 #define LCD_MIPI_DSI_LANE_RATE_MBPS     750
-#define DPI_CLK_FREQ_MHZ                40     // 240/6，必须整数分频
+#define DPI_CLK_FREQ_MHZ                40     // 240/6 整除，取整分频无偏差
 #define MIPI_DSI_PHY_PWR_LDO_CHAN       3
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
 
@@ -240,8 +240,8 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
         .in_color_format = LCD_COLOR_FMT_RGB565,
         .out_color_format = LCD_COLOR_FMT_RGB565,
-        // ⚠️ 非 direct 的分块刷新必须为 1：为 2 时 DPI 在两块帧缓冲间轮换，
-        //    另一块始终没被完整填过，扫出来是未初始化的纯色（5 寸那块踩过）。
+        // 📝 非 direct 的分块刷新用单缓冲即可。（注：并非硬性要求——本仓库
+        //    st7703_4in / axs15260_6_2in 等同为非 direct 模式却用 2，工作正常。）
         .num_fbs = 1,
         .video_timing = {
             .h_size = JD9365TX_5_08IN_H_RES,
