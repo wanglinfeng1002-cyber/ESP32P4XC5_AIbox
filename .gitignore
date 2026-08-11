@@ -7,6 +7,7 @@ releases/
 *.bin
 /*.exe
 /*.spec
+!/CodexPetHost.spec
 .clangd
 .agents/
 __pycache__/
