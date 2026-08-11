@@ -8,3 +8,16 @@ releases/
 /*.exe
 .clangd
 .agents/
+
+# IDF 生成的配置备份（idf.py menuconfig 每次都会重写）
+sdkconfig.old
+
+# 宿主端 Python 工具链的本地产物（tools/ 下的源码照常跟踪）
+.host_venv/
+dist/
+__pycache__/
+*.py[cod]
+
+# PyInstaller 临时 spec；CodexPetHost.spec 是正式打包配方，例外放行
+/*.spec
+!/CodexPetHost.spec
