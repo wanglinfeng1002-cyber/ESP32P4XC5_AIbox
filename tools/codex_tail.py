@@ -132,6 +132,9 @@ SESSION_SCAN_CACHE_SECONDS = 3.0
 CUMULATIVE_TOKENS_CACHE_SECONDS = 10.0
 ACCOUNT_RATE_LIMIT_CACHE_SECONDS = 60.0
 CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60
+CODEX_APP_SERVER_DISCOVERY_RETRIES = 2
+CODEX_APP_SERVER_MAX_CANDIDATES = 4
+CODEX_APP_SERVER_CACHE_KEEP = 2
 LOG = logging.getLogger("codex_pet_host")
 USAGE_FIELDS = (
     "total_tokens",
@@ -584,12 +587,105 @@ def reset_label(limit: dict) -> str:
     return f"{dt.month}月{dt.day}日"
 
 
+def _windows_appx_codex_candidates() -> list[Path]:
+    """从当前用户 AppX 仓库读取 Codex 安装目录，不依赖 PM2 启动时的 PATH。"""
+    if not sys.platform.startswith("win"):
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    repository = (
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+        r"\CurrentVersion\AppModel\Repository\Packages"
+    )
+    candidates: list[Path] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, repository) as packages:
+            index = 0
+            while True:
+                try:
+                    package_name = winreg.EnumKey(packages, index)
+                except OSError:
+                    break
+                index += 1
+                if not package_name.startswith("OpenAI.Codex_"):
+                    continue
+                try:
+                    with winreg.OpenKey(packages, package_name) as package:
+                        root, _ = winreg.QueryValueEx(package, "PackageRootFolder")
+                except OSError:
+                    continue
+                candidates.append(
+                    Path(str(root)) / "app" / "resources" / "codex.exe"
+                )
+    except OSError:
+        return []
+    return candidates
+
+
+def _windows_running_codex_candidates() -> list[Path]:
+    """AppX 仓库不可访问时，从正在运行的 Codex 进程取得当前镜像路径。"""
+    if not sys.platform.startswith("win"):
+        return []
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    command = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\" | "
+        "ForEach-Object { $_.ExecutablePath }"
+    )
+    try:
+        completed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=4,
+            creationflags=creation_flags,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [Path(line.strip()) for line in completed.stdout.splitlines() if line.strip()]
+
+
+def _vscode_codex_candidates() -> list[Path]:
+    """查找 VS Code Codex 扩展自带的 app-server，作为桌面版之外的后备。"""
+    extension_root = Path.home() / ".vscode" / "extensions"
+    try:
+        candidates = list(extension_root.glob(
+            "openai.chatgpt-*-win32-x64/bin/windows-x86_64/codex.exe"
+        ))
+    except OSError:
+        return []
+    return candidates
+
+
+def _path_sort_mtime(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def _codex_app_server_candidates() -> list[Path]:
-    """查找可提供 account/rateLimits/read 的 Codex 核心程序。"""
+    """按可靠性顺序查找可提供 account/rateLimits/read 的 Codex 程序。"""
     candidates: list[Path] = []
     override = os.environ.get("CODEX_APP_SERVER_BIN")
     if override:
         candidates.append(Path(override))
+
+    if sys.platform.startswith("win"):
+        appx = _windows_appx_codex_candidates()
+        appx.sort(key=_path_sort_mtime, reverse=True)
+        candidates.extend(appx)
+        if not any(path.is_file() for path in appx):
+            candidates.extend(_windows_running_codex_candidates())
+
+    vscode = _vscode_codex_candidates()
+    vscode.sort(key=_path_sort_mtime, reverse=True)
+    candidates.extend(vscode)
 
     for name in ("codex.exe", "codex"):
         found = shutil.which(name)
@@ -599,51 +695,50 @@ def _codex_app_server_candidates() -> list[Path]:
             sibling_exe = path.with_name("codex.exe")
             candidates.append(sibling_exe if sibling_exe.exists() else path)
 
-    if sys.platform.startswith("win"):
-        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-        windows_apps = program_files / "WindowsApps"
-        try:
-            packaged = list(windows_apps.glob(
-                "OpenAI.Codex_*_x64__2p2nqsd0c76g0/app/resources/codex.exe"
-            ))
-        except OSError:
-            packaged = []
-        packaged.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-        candidates.extend(packaged)
+    cache_dir = Path.home() / ".codex_pet_host" / "runtime"
+    try:
+        cached = list(cache_dir.glob("codex-app-server*.exe"))
+    except OSError:
+        cached = []
+    cached.sort(key=_path_sort_mtime, reverse=True)
+    candidates.extend(cached)
 
     result: list[Path] = []
     seen: set[str] = set()
     for path in candidates:
         try:
-            resolved = path.resolve()
+            absolute = path.expanduser().absolute()
+            is_file = absolute.is_file()
         except OSError:
             continue
-        key = str(resolved).lower()
-        if key not in seen and resolved.is_file():
+        key = os.path.normcase(str(absolute))
+        if key not in seen and is_file:
             seen.add(key)
-            result.append(resolved)
+            result.append(absolute)
     return result
 
 
-def _prepare_codex_app_server_binary() -> Path | None:
-    """WindowsApps 内程序可能禁止外部进程直接执行，必要时复制到用户缓存。"""
-    candidates = _codex_app_server_candidates()
-    if not candidates:
-        return None
-    source = candidates[0]
+def _cached_app_server_path(source: Path, source_stat: os.stat_result) -> Path:
+    """按来源版本生成稳定缓存名，升级时不覆盖可能正在运行的旧文件。"""
+    identity = (
+        f"{os.path.normcase(str(source.absolute()))}|"
+        f"{source_stat.st_size}|{source_stat.st_mtime_ns}"
+    )
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    return Path.home() / ".codex_pet_host" / "runtime" / f"codex-app-server-{digest}.exe"
+
+
+def _prepare_codex_app_server_binary(source: Path) -> Path | None:
+    """WindowsApps 程序复制到版本化缓存；其他来源直接使用。"""
     if not sys.platform.startswith("win") or "windowsapps" not in str(source).lower():
         return source
 
-    cache_dir = Path.home() / ".codex_pet_host" / "runtime"
-    cache_path = cache_dir / "codex-app-server.exe"
     try:
         source_stat = source.stat()
-        if cache_path.exists():
-            cache_stat = cache_path.stat()
-            if (cache_stat.st_size == source_stat.st_size and
-                    cache_stat.st_mtime_ns == source_stat.st_mtime_ns):
-                return cache_path
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_path = _cached_app_server_path(source, source_stat)
+        if cache_path.exists() and cache_path.stat().st_size == source_stat.st_size:
+            return cache_path
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.new")
         try:
             temp_path.unlink()
@@ -653,30 +748,48 @@ def _prepare_codex_app_server_binary() -> Path | None:
         os.replace(temp_path, cache_path)
         return cache_path
     except OSError as exc:
-        LOG.warning("复制 Codex app-server 到用户缓存失败: %s", exc)
+        LOG.warning("复制 Codex app-server 到版本缓存失败，来源=%s，原因=%s", source, exc)
         return None
 
 
-def _app_server_request_rate_limits(timeout_seconds: float = 12.0) -> dict | None:
-    """通过 Codex 官方 app-server 读取账号额度，避免误用模型专属桶。"""
-    executable = _prepare_codex_app_server_binary()
-    if executable is None:
-        return None
+def _prepared_codex_app_server_candidates() -> list[Path]:
+    """准备所有可执行候选；单个来源失败时继续尝试下一来源。"""
+    prepared: list[Path] = []
+    seen: set[str] = set()
+    for source in _codex_app_server_candidates():
+        executable = _prepare_codex_app_server_binary(source)
+        if executable is None:
+            continue
+        key = os.path.normcase(str(executable.absolute()))
+        if key in seen:
+            continue
+        seen.add(key)
+        prepared.append(executable)
+        if len(prepared) >= CODEX_APP_SERVER_MAX_CANDIDATES:
+            break
+    return prepared
 
+
+def _request_rate_limits_once(executable: Path,
+                              timeout_seconds: float) -> dict | None:
+    """通过一个确定的 app-server 程序读取账号额度。"""
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     process = None
+    stderr_tail: list[str] = []
     try:
         process = subprocess.Popen(
             [str(executable), "app-server"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             creationflags=creation_flags,
         )
         assert process.stdin is not None
         assert process.stdout is not None
+        assert process.stderr is not None
 
         output: queue.Queue[str | None] = queue.Queue()
 
@@ -688,6 +801,14 @@ def _app_server_request_rate_limits(timeout_seconds: float = 12.0) -> dict | Non
                 output.put(None)
 
         threading.Thread(target=read_output, daemon=True).start()
+
+        def read_error() -> None:
+            for line in process.stderr:
+                stderr_tail.append(line.strip())
+                if len(stderr_tail) > 8:
+                    del stderr_tail[0]
+
+        threading.Thread(target=read_error, daemon=True).start()
 
         def send_message(message: dict) -> None:
             process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
@@ -724,15 +845,19 @@ def _app_server_request_rate_limits(timeout_seconds: float = 12.0) -> dict | Non
         })
         initialized = wait_response(0, deadline)
         if not initialized or initialized.get("error"):
+            LOG.debug("Codex app-server 初始化失败，程序=%s，响应=%s",
+                      executable, initialized)
             return None
-        send_message({"method": "initialized"})
+        send_message({"method": "initialized", "params": {}})
         send_message({"method": "account/rateLimits/read", "id": 7})
         response = wait_response(7, deadline)
         if not response or response.get("error"):
+            LOG.debug("Codex 账号额度请求失败，程序=%s，响应=%s",
+                      executable, response)
             return None
         return response.get("result") or None
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        LOG.warning("读取 Codex 账号额度失败: %s", exc)
+        LOG.debug("Codex app-server 执行失败，程序=%s，原因=%s", executable, exc)
         return None
     finally:
         if process is not None and process.poll() is None:
@@ -741,6 +866,56 @@ def _app_server_request_rate_limits(timeout_seconds: float = 12.0) -> dict | Non
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 process.kill()
+        if stderr_tail:
+            LOG.debug("Codex app-server 错误输出，程序=%s，内容=%s",
+                      executable, " | ".join(stderr_tail))
+
+
+def _prune_codex_app_server_cache(active: Path) -> None:
+    """新版本验证成功后只保留当前与一个后备版本，避免升级缓存持续膨胀。"""
+    cache_dir = Path.home() / ".codex_pet_host" / "runtime"
+    try:
+        cached = list(cache_dir.glob("codex-app-server*.exe"))
+    except OSError:
+        return
+    cached.sort(key=_path_sort_mtime, reverse=True)
+    keep = {os.path.normcase(str(active.absolute()))}
+    for path in cached:
+        key = os.path.normcase(str(path.absolute()))
+        if key in keep:
+            continue
+        if len(keep) < CODEX_APP_SERVER_CACHE_KEEP:
+            keep.add(key)
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            # 另一个查询仍在使用旧程序时 Windows 会拒绝删除，下次再清理。
+            continue
+
+
+def _app_server_request_rate_limits(timeout_seconds: float = 12.0) -> dict | None:
+    """读取官方账号额度；升级或候选失败后重新发现并自动重试。"""
+    tried: set[str] = set()
+    for discovery_round in range(CODEX_APP_SERVER_DISCOVERY_RETRIES):
+        candidates = _prepared_codex_app_server_candidates()
+        for executable in candidates:
+            key = os.path.normcase(str(executable.absolute()))
+            if key in tried:
+                continue
+            tried.add(key)
+            result = _request_rate_limits_once(executable, timeout_seconds)
+            if result:
+                _prune_codex_app_server_cache(executable)
+                return result
+        if discovery_round + 1 < CODEX_APP_SERVER_DISCOVERY_RETRIES:
+            # 商店更新期间旧包会先消失、新包稍后注册，短暂等待后重新发现。
+            time.sleep(0.25)
+    if tried:
+        LOG.warning("读取 Codex 账号额度失败，已尝试 %d 个程序版本", len(tried))
+    else:
+        LOG.warning("读取 Codex 账号额度失败，未发现可用的 Codex app-server")
+    return None
 
 
 def _account_weekly_event_from_result(result: dict) -> dict | None:

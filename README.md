@@ -129,7 +129,7 @@ python tools\build_pet_assets.py --format package --pets codex seedy
 - `autorun.inf`、`sila.ico` 和平台选择说明保留在根目录，确保 Windows 盘符名称与图标继续生效。
 - 副屏驱动只匹配 `USB\VID_303A&PID_2987` 或 `USB\VID_303A&PID_2986&MI_00`；当前 Codex Pet 的 `PID_4001` 使用 Windows 内置 CDC/MSC 驱动，不会绑定副屏驱动。
 - 一周剩余额度由上位机调用 Codex 官方 app-server 的 `account/rateLimits/read` 获取，只采用 `limitId=codex` 且窗口为 10080 分钟的账号周额度；模型专属额度不会再被误显示为账号周额度。
-- Windows 商店版 Codex 核心程序不能被外部进程原地执行时，上位机会按版本复制到 `%USERPROFILE%\.codex_pet_host\runtime\codex-app-server.exe` 后读取额度。
+- Windows 商店版 Codex 升级后，上位机优先从当前用户的 AppX 注册信息定位最新 `codex.exe`，不依赖 PM2 启动时固化的旧 `PATH`；WindowsApps 核心程序会复制为带版本指纹的缓存，并在请求失败时重新发现、切换新版重试。VS Code 扩展和上一版有效缓存作为兜底，因此 Codex Desktop 常规升级后无需手工修改路径。
 
 ## 验证状态
 
@@ -138,9 +138,9 @@ python tools\build_pet_assets.py --format package --pets codex seedy
 - COM10 烧录：已通过，ESP32-P4 rev v1.3，Bootloader、分区表和应用镜像哈希校验通过。
 - 串口启动：已确认 32 MiB PSRAM、AXP2101、MIPI DSI、AXS15260D、LVGL 场景、触摸固件 `0x0013`、GPIO27 INT、USB CDC 和 ES8389/I2S 初始化成功。
 - USB CDC：已收到电脑端 `token_count`、`pet_avatar`、`ping` 和 `function_call` 事件，界面刷新日志正常。
-- 周额度：2026-08-09 13:55 实测读取官方账号 `Codex Weekly` 10080 分钟窗口，板端收到剩余 89%、重置日期 8 月 16 日；模型专属第二窗口不可用时显示未知，不再冒充账号周额度。
+- 周额度：2026-08-11 12:48 在 Codex Desktop 已升级到 `26.803.10989.0`、PM2 仍保留旧版环境变量的条件下，实测自动定位新版 app-server，读取官方账号 `Codex Weekly` 10080 分钟窗口并向板端发送剩余 89%、重置日期 8 月 18 日；设备随后上报协议 v4、固件 `b3c8cb9`。模型专属第二窗口不可用时显示未知，不再冒充账号周额度。
 - 动态素材：协议 v4、素材协议 v2 实测 613.3 KiB 高清素材首次上传 2.467～2.483 秒，A/B 已缓存素材复用 47 ms；Dewey 与 Fireball 两次真实擦写后连续动画无 Guru、panic 或 WDT，硬件复位可从槽 A 恢复 Dewey 57 帧 `96x104` I8 素材。
 - 社区形象：2026-08-09 已移除 GUGUGAGA、ikunchick 和 Usagi，改为安装 Snoopy & Woodstock、Lucky Cat 和 Azukisan；三个网站 V2 包均通过 8×11、1536×2288 与透明度校验，设备 CPET 包已逐个真实上传和切换，硬件复位可从素材分区恢复 `snoopy-woodstock` 57 帧素材。
 - USB MSC：4 MiB `assets.bin` 已解包校验，根目录、`Mac/`、`Windows/` 内共 13 个文件，文件大小和 SHA-256 与 `usb_driver_disk/` 源文件全部一致。
-- 上位机成品：协议 v4 `CodexPetHost.exe` 大小 13,415,332 字节，归档内包含 8 个 CPET v2 素材包；构建产物与部署副本 SHA-256 均为 `ED10010D6B77ED3E00B7DF399A9EE0A6B886A6A0100EBE8573430E90F935A961`。2026-08-09 实测旧上位机仍保存 `snoopy-woodstock` 时，PM2 新版启动后以 Codex Desktop 的 `custom:azukisan` 为准，连接设备至完成缓存切换共 2 秒；运行期间设置变化每 0.5 秒检查一次。
+- 上位机成品：协议 v4 `CodexPetHost.exe` 大小 13,419,909 字节，归档内包含 8 个 CPET v2 素材包；2026-08-11 构建产物与 PM2 部署副本 SHA-256 均为 `03681CC72C4CAEA9ECCEE43E5A31C2F553E91D9BFCB2F2AB8B9D998C71C7388B`。2026-08-09 实测旧上位机仍保存 `snoopy-woodstock` 时，PM2 新版启动后以 Codex Desktop 的 `custom:azukisan` 为准，连接设备至完成缓存切换共 2 秒；运行期间设置变化每 0.5 秒检查一次。
 - 屏幕方向与颜色、实际触摸坐标、左右喇叭出声效果仍需人工观察或操作确认；不能仅凭初始化日志判定物理效果。
