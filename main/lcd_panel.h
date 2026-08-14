@@ -91,7 +91,7 @@ extern const lcd_panel_desc_t lcd_panel_jd9365_10_1in;  // 10.1 寸 800x1280 RGB
 extern const lcd_panel_desc_t lcd_panel_fl7703_4in;     // 4    寸 720x720  RGB565 触摸 FT6336U
 extern const lcd_panel_desc_t lcd_panel_st7703_4in_round; // 4  寸圆屏 720x720 RGB565 无触摸(8685 模组)
 extern const lcd_panel_desc_t lcd_panel_jd9365_5in;     // 5    寸 720x1280 RGB565 无触摸(8862A 模组)
-extern const lcd_panel_desc_t lcd_panel_jd9365tx_5_08in; // 5.08 寸 720x720 RGB565 无触摸(IVO G050PH, JD9365TX)
+extern const lcd_panel_desc_t lcd_panel_jd9365tx_5_08in; // 5.08 寸 720x720 RGB565 In-Cell 触摸(IVO G050PH, JD9365TX)
 
 #ifdef __cplusplus
 }

@@ -11,7 +11,7 @@
 //     - lcd_panel_fl7703_4in     4    寸 720x720  RGB565 触摸 FT6336U(定制地址 0x48)
 //     - lcd_panel_st7703_4in_round 4  寸圆屏 720x720 RGB565 无触摸（8685 模组，厂家专用初始化序列）
 //     - lcd_panel_jd9365_5in     5    寸 720x1280 RGB565 无触摸（8862A 模组，厂家专用初始化序列）
-//     - lcd_panel_jd9365tx_5_08in 5.08 寸 720x720 RGB565 无触摸（IVO G050PH + JD9365TX，2 Lane 主机适配）
+//     - lcd_panel_jd9365tx_5_08in 5.08 寸 720x720 RGB565 Jadard In-Cell 触摸（IVO G050PH + JD9365TX）
 //
 //   新增屏：在 lcd_panel.h 加 extern，在对应 .c 填 lcd_panel_desc_t，再改这里。
 #pragma once

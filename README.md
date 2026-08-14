@@ -17,7 +17,7 @@ ESP32-P4 驱动 ST7703、AXS15260、ST7701、GX610、JD9366、JD9365 和 FL7703 
 | `main/jd9366_10_1in_lcd.c/.h` | 10.1 寸 JD9366 面板初始化 + JD9366T BackDoor 触摸，填 `lcd_panel_jd9366_10_1in` |
 | `main/jd9365_10_1in_lcd.c/.h` | 10.1 寸 JD9365 面板初始化（无触摸），填 `lcd_panel_jd9365_10_1in` |
 | `main/jd9365_5in_lcd.c/.h` | 5 寸 JD9365 8862A 面板初始化 + FT6336U 触摸，填 `lcd_panel_jd9365_5in` |
-| `main/jd9365tx_5_08in_lcd.c/.h` | 5.08 寸 IVO G050PH + JD9365TX 面板初始化（2 Lane 主机适配、无触摸），填 `lcd_panel_jd9365tx_5_08in` |
+| `main/jd9365tx_5_08in_lcd.c/.h` | 5.08 寸 IVO G050PH + JD9365TX 面板初始化及 Jadard In-Cell 触摸（2 Lane 主机适配），填 `lcd_panel_jd9365tx_5_08in` |
 | `main/fl7703_4in_lcd.c/.h` | 4 寸 FL7703 面板初始化 + FT6336U 触摸，填 `lcd_panel_fl7703_4in` |
 | `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`（零 `#if`） |
 | `main/lcd_panel_select.h` | 用 `#define LCD_PANEL_ACTIVE lcd_panel_xxx` 选当前屏 |
@@ -45,13 +45,13 @@ MIPI DSI 数据/时钟为 P4 专用 DSI PHY 引脚（非普通 GPIO）。
 GX610 的 TW31xx 触摸在 GPIO28/29 上使用 100kHz I2C；当前板卡独立扫描实测 0x0C 为触摸、0x34 为 AXP2101。驱动启动时直接执行范例的 `1..126` 全地址扫描，再确认 0x0C/0x14，并按厂家 `tpIntPullEnable=0` 把 GPIO27 配成无内部上下拉、低有效下降沿的 INT。
 GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放共享复位后等待 10ms，立即创建触摸 I2C/INT，再继续约 630ms 的 LCD 命令初始化；触摸驱动不会再次配置或翻转共享复位脚。GPIO27 为高时实时任务只做 1ms 电平监测，不访问事件寄存器；捕获下降沿或低电平后立即读取 `0x0000`，Event=5 时读取触摸载荷，校验 CRC 并写 `0x10FF=0x01` DONE。诊断版本只打印前 10 帧的事件头、载荷、CRC、X/Y/ID/Stat 和 DONE，随后继续正常处理但停止原始包日志。LVGL 只读取缓存坐标。
 
-| | ST7703（4 寸） | AXS15260（6.2 寸） | GX610（12 寸） | JD9366（10.1 寸） | JD9365（10.1 寸） | FL7703（4 寸） |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 分辨率 | 720×720 | 452×1280（横屏旋转 90° → 1280×452） | 140×1920（横屏旋转 90° → 1920×140） | 800×1280（竖屏） | 800×1280（竖屏） | 720×720 |
-| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz | 2-lane / 1000Mbps，DPI 80MHz | 2-lane / 1500Mbps，DPI 80MHz | 2-lane / 750Mbps，DPI 50MHz |
-| 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 |
-| 触摸 | GT911 | AXS15260（内置） | TW31xx（内置） | JD9366T（I2C1，地址 0x68） | 无 | FT6336U（地址 0x48） |
-| LVGL 缓冲 | 局部缓冲 `h×50`，DMA 缓冲 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 300 行） | PSRAM 双整屏缓冲，direct mode + 避撕裂 | 内部 RAM 双局部缓冲 `h×50` |
+| | ST7703（4 寸） | AXS15260（6.2 寸） | GX610（12 寸） | JD9366（10.1 寸） | JD9365（10.1 寸） | FL7703（4 寸） | JD9365TX（5.08 寸） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 分辨率 | 720×720 | 452×1280（横屏旋转 90° → 1280×452） | 140×1920（横屏旋转 90° → 1920×140） | 800×1280（竖屏） | 800×1280（竖屏） | 720×720 | 720×720 |
+| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz | 2-lane / 1000Mbps，DPI 80MHz | 2-lane / 1500Mbps，DPI 80MHz | 2-lane / 750Mbps，DPI 50MHz | 2-lane / 750Mbps，DPI 40MHz |
+| 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 |
+| 触摸 | GT911 | AXS15260（内置） | TW31xx（内置） | JD9366T（I2C1，地址 0x68） | 无 | FT6336U（地址 0x48） | Jadard In-Cell（I2C0，地址 0x68） |
+| LVGL 缓冲 | 局部缓冲 `h×50`，DMA 缓冲 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 300 行） | PSRAM 双整屏缓冲，direct mode + 避撕裂 | 内部 RAM 双局部缓冲 `h×50` | 内部 RAM 单局部缓冲 `h×50` |
 
 > AXS15260 软件旋转模式下禁止直接用 DPI framebuffer + `avoid_tearing`（行宽变化会越界花屏）；LVGL 接入同时保留 DPI 数据面板与 vendor 控制面板。
 
@@ -59,7 +59,9 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 
 > JD9365（5 寸 8862A）为 720×1280 RGB565，触摸芯片按 FT6336U 处理。启动时只识别标准地址 0x38 和定制地址 0x48，不会对同总线的 0x34 AXP2101 写寄存器。GPIO26 为 LCD/TP 共享复位：JD9365 驱动最后一次释放复位并等待 120ms 后，面板适配层再等待 200ms，然后才扫描 FT6336U。若仍无 0x38/0x48，优先测量 TP_VDD、TP_RST 并检查触摸排线。
 
-> JD9365TX（5.08 寸 IVO G050PH）为 720×720，无触摸。厂家 2 Lane 与 4 Lane 代码各有 54 条面板命令；机械比对确认唯一差异是 Page 0 / `0xCC`：2 Lane 为 `0x31`，4 Lane 为 `0x33`，因此不再写入同系列芯片推测的 `0x80` 寄存器。当前 ESP32-P4 主机配置为 2 Lane @ 750Mbps，沿用厂家 HSA/HBP/HFP=20/40/20、VSA/VBP/VFP=2/19/120 和非突发同步脉冲模式，并用可整分频的 40MHz 像素时钟（约 58.1Hz）。所有 `SSD_SEND(0x11, ...)` 严格按厂家格式使用 MIPI Generic Long Write，Sleep Out/Display On 使用 Generic Short Write。由于 ESP32-P4 v1.x 的 DSI bridge 输入/输出共用像素格式字段，当前采用 LVGL、framebuffer 和 DSI 全链路 RGB565，避免原 RGB565→RGB888 配置造成纯蓝屏；该 RGB565 链路已由 ESP32-P4 v1.3 实机确认显示正常。正常运行默认关闭硬件彩条并显示 `lv_demo_widgets`。Generic Write 通过 ESP-IDF v5.5.4 HAL 实现，升级 IDF 时必须复核私有 DSI bus 对象布局。
+> JD9365TX（5.08 寸 IVO G050PH）为 720×720，并带 Jadard In-Cell 触摸。触摸使用 I2C 地址 `0x68`、400kHz。由于厂家资料同时给出了直接模式与 Backdoor 模式，启动时会依次验证直接模式、`Backdoor-03` 和抓包出现的 `Backdoor-01`，并在首轮无有效 ID 时分别执行 System Soft Reset + Por Init 后重试；只有从 `0x40008076` 读到芯片 ID `0x9084` 的模式才会被后续访问沿用。Backdoor 操作先发送 `F2 AA 55 0F F0 68`，读取发送 `F3 + 32 位大端寄存器地址 + 03/01`，写入发送 `F2 + 32 位大端寄存器地址 + 数据`。驱动从 `0x20000904` 读取固件原生分辨率、从 `0x20000F1C` 读取固件版本，并在 GPIO27 下降沿后读取 `0x20011120` 报点。LCD 与 TP 共用 GPIO26 复位，显示初始化后不再翻转该引脚。厂家 2 Lane 与 4 Lane 代码各有 54 条面板命令；机械比对确认唯一差异是 Page 0 / `0xCC`：2 Lane 为 `0x31`，4 Lane 为 `0x33`，因此不再写入同系列芯片推测的 `0x80` 寄存器。当前 ESP32-P4 主机配置为 2 Lane @ 750Mbps，沿用厂家 HSA/HBP/HFP=20/40/20、VSA/VBP/VFP=2/19/120 和非突发同步脉冲模式，并用可整分频的 40MHz 像素时钟（约 58.1Hz）。所有 `SSD_SEND(0x11, ...)` 严格按厂家格式使用 MIPI Generic Long Write，Sleep Out/Display On 使用 Generic Short Write。由于 ESP32-P4 v1.x 的 DSI bridge 输入/输出共用像素格式字段，当前采用 LVGL、framebuffer 和 DSI 全链路 RGB565，避免原 RGB565→RGB888 配置造成纯蓝屏；该 RGB565 链路已由 ESP32-P4 v1.3 实机确认显示正常。正常运行默认关闭硬件彩条并显示 `lv_demo_widgets`。Generic Write 通过 ESP-IDF v5.5.4 HAL 实现，升级 IDF 时必须复核私有 DSI bus 对象布局。
+
+> JD9365TX 触摸代码已通过 ESP-IDF v5.5.4 完整编译，但尚未完成本轮硬件烧录验证。实机验收需要从串口确认芯片 ID `0x9084`、原生分辨率、固件版本原始字节及坐标方向；当前 LVGL 指针只使用第一触点，避免在厂家资料未给出完整多点记录步长时误解析后续触点。
 
 > JD9365（10.1 寸）本批次无触摸，`touch_attach` 为 NULL，不初始化 TP 引脚。该屏扫描方向与 LVGL 坐标相反，面板初始化后在 `jd9365_10_1in_lcd.c` 里显式 `esp_lcd_panel_mirror(true, true)`；背光改用本工程统一的 GPIO 开关（范例原本占用 LEDC 做 PWM 调光）。
 
