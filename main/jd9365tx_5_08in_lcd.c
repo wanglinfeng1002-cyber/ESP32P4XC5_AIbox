@@ -2,31 +2,17 @@
 // JD9365TX 5.08 寸 720x720 MIPI-DSI（IVO G050PH 模组，Jadard In-Cell 触摸），
 // 自包含为一份 lcd_panel_desc_t。
 //
-// 初始化序列来自厂家《9084----code   2lane.txt》，脚本逐条转换生成（54 条）。与原
-// 4 Lane 代码机械比对后确认，面板序列仅有 Page 0 / 0xCC 一项不同：4 Lane 为
-// 0x33，2 Lane 为 0x31；其余 53 条命令及参数完全一致。厂家原文是 SSD2828 写法：
-//   - SSD_SEND(0x11, cmd, p...) 的 0x11 表示 Generic Long Write，第二个参数开始
-//     才是发送给面板的完整载荷；
-//   - Generic_Short_Write_NP(x) 表示用 Generic Short Write 发送一个命令字；
-//     紧随的 Delay(n) 归入该条 delay_ms；
-//   - Set_POWER/Set_BOOST/Set_RESET/SSD_LANE/SSD_MODE 是桥接芯片与外围电源的控制，
-//     P4 直连 DSI 不需要，已剔除（复位由本文件的 GPIO 时序代替）。
+// 初始化序列取自厂家 2 Lane 版《9084----code 2lane.txt》（54 条，脚本转换）；
+// 与 4 Lane 版仅 Page 0 / 0xCC 一项不同：0x31=2 Lane，0x33=4 Lane。
+// 原文为 SSD2828 写法（SSD_SEND(0x11,...) = Generic Long Write），桥接芯片与
+// 外围电源控制已剔除，复位由本文件 GPIO 时序实现。
 //
-// ⚠️ 与本仓库 5 寸那块 JD9365DA 不是同一套命令集：这颗 TX 用 0xDF(90 84 14) 解锁、
-//    0xDE 翻页，而 DA 用 0xE1/0xE2/0xE3 密码 + 0xE0 翻页。因此不能直接套用
-//    esp_lcd_jd9365 组件。本文件直接创建 DPI 面板，并通过 DBI 口下发厂家序列。
+// ⚠️ 与 JD9365DA(5 寸) 命令集不同（TX 用 0xDF 解锁/0xDE 翻页），不能套用
+//    esp_lcd_jd9365 组件；本文件直接建 DPI 面板并经 DBI 口下发序列。
 //
-// 厂家配套 .dsw 给出的有效区与视频时序：
-//   - 720x720，HSA/HBP/HFP=20/40/20，VSA/VBP/VFP=2/19/120；
-//   - 原测试板像素时钟为 42MHz，刷新率约 61.0Hz。
-// 厂家 C 文件最后的 SSD_MODE(0,1) 要求非突发模式 + 同步脉冲，进入 HS 视频模式。
-//
-// ⚠️ SSD_LANE(2,0) 只配置 SSD2828 测试主机；JD9365TX 面板侧的 2 Lane 参数由厂家
-//    序列中的 Page 0 / 0xCC=0x31 指定，禁止再叠加未经该 TX 版代码确认的寄存器。
-//
-// ESP32-P4 当前 IDF 默认 DPI 时钟源为 240MHz，只支持整数分频；42MHz 实际会被取整
-// 为 40MHz。此处直接配置 40MHz，避免 IDF 的时序补偿改变厂家 porch；实际刷新率
-// 约为 58.1Hz（40MHz / 800 / 861）。
+// 时序（厂家 .dsw）：HSA/HBP/HFP=20/40/20，VSA/VBP/VFP=2/19/120，pclk 42MHz；
+// P4 DPI 时钟按 240MHz 整数分频取 40MHz，刷新率约 58.1Hz。
+// SSD_MODE(0,1) 要求非突发 + 同步脉冲视频模式。
 
 #include "jd9365tx_5_08in_lcd.h"
 
@@ -55,20 +41,15 @@ static const char *TAG = "jd9365tx_5_08in";
 
 // ============ MIPI DSI / DPI 参数 ============
 #define LCD_MIPI_DSI_LANE_NUM           2      // P4 硬件上限
-// ⚠️ 非突发(sync pulses)模式下 lane 速率必须匹配像素流：pclk*bpp/lane =
-//    40MHz*16/2 = 320Mbps。此前配 750Mbps 时 host 每行提前发完像素，与面板
-//    行相位错开，画面表现为水平回卷约半屏（内容从中间断开、左右互换）。
-//    仓库其它屏不受影响是因为它们走 IDF 默认的突发模式，比率无关紧要。
+// ⚠️ 非突发模式下 lane 速率必须匹配像素流：pclk*bpp/lane = 40*16/2 = 320Mbps；
+//    配过高（如 750）会导致行相位错开、画面水平回卷半屏。
 #define LCD_MIPI_DSI_LANE_RATE_MBPS     320
 #define DPI_CLK_FREQ_MHZ                40     // 240/6 整除，取整分频无偏差
 #define MIPI_DSI_PHY_PWR_LDO_CHAN       3
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
 
-// 🧪 DPI 彩条测试图案：由 DSI **host** 图案发生器生成，且会先关掉 bridge 的帧缓冲
-//    输出。看到彩条 = host+PHY+面板+视频时序都 OK、面板也接受 2 Lane，问题只在帧
-//    缓冲侧；正常运行保持为 0，让 DPI 输出 LVGL 帧缓冲。
-// 🖐️ TP 复位补偿轮数：1=沿用原流程；2=显示序列下发后再复位一次并重下序列，
-//    以满足厂家「LCD 先点亮再复位 TP」的要求（本板 TP_RESET 与 LCD_RST 共用）。
+// 🖐️ TP 复位轮数：2 = 显示序列下发后再复位一次 TP 并重下序列
+//    （厂家要求 LCD 先点亮再复位 TP；本板 TP_RESET 与 LCD_RST 共用 IO26）。
 #ifndef JD9365TX_TP_RESET_PASSES
 #define JD9365TX_TP_RESET_PASSES  2
 #endif
@@ -77,8 +58,8 @@ static const char *TAG = "jd9365tx_5_08in";
 #define JD9365TX_TEST_PATTERN  0
 #endif
 
-// DSI 读回需要面板支持 BTA 返回链路；部分模组不支持时底层轮询可能长期阻塞。
-// 仅在实验室确认返回链路可用后开启，量产默认关闭。
+// 🧪 TEST_PATTERN=1 输出 DSI host 彩条（绕过帧缓冲，仅验证链路/时序）；
+//    DSI_READBACK 依赖面板 BTA 支持，默认关闭。
 #ifndef JD9365TX_ENABLE_DSI_READBACK
 #define JD9365TX_ENABLE_DSI_READBACK  0
 #endif
@@ -223,7 +204,7 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     ESP_LOGI(TAG, "⚡ MIPI DSI PHY 电源已启用（LDO ch%d, %dmV）",
              MIPI_DSI_PHY_PWR_LDO_CHAN, MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV);
 
-    // 2. DSI 总线（2 Lane @ 750Mbps）
+    // 2. DSI 总线
     esp_lcd_dsi_bus_handle_t dsi_bus = NULL;
     const esp_lcd_dsi_bus_config_t bus_config = {
         .bus_id = 0,
@@ -254,8 +235,7 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
         .in_color_format = LCD_COLOR_FMT_RGB565,
         .out_color_format = LCD_COLOR_FMT_RGB565,
-        // 📝 非 direct 的分块刷新用单缓冲即可。（注：并非硬性要求——本仓库
-        //    st7703_4in / axs15260_6_2in 等同为非 direct 模式却用 2，工作正常。）
+        // 非 direct 分块刷新单缓冲即可（非硬性要求）
         .num_fbs = 1,
         .video_timing = {
             .h_size = JD9365TX_5_08IN_H_RES,
@@ -297,9 +277,7 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     vTaskDelay(pdMS_TO_TICKS(200));
 
 #if JD9365TX_ENABLE_DSI_READBACK
-    // 5.5 读面板 ID：验证 DSI LP 链路双向可通、面板确实在应答。
-    //     读得到 93 65 xx 之类 = 命令能进得去，问题在视频侧（lane/时序）；
-    //     读失败或全 0/全 FF = 命令没被接受（包类型/电源/复位）。
+    // 5.5 读面板 ID：验证 DSI LP 链路双向可通（期望 93 65 xx）
     {
         uint8_t id[3] = {0};
         esp_err_t rd = esp_lcd_panel_io_rx_param(io, 0x04, id, sizeof(id));   // RDDID
@@ -315,11 +293,8 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     // 6. 下发厂家 2 Lane 初始化序列（LP 模式，视频流尚未启动）
     for (int pass = 0; pass < JD9365TX_TP_RESET_PASSES; pass++) {
     if (pass == 1) {
-        // 🖐️ 厂家《TP 调试指导》要求的顺序是「LCD 先点亮 → 再给 TP 复位」，
-        //    而本板 TP_RESET 与 LCD_RST 共用 IO26，首轮复位时显示还没起来。
-        //    这里在首轮显示序列下发完成后补一次复位（此时面板已被完整配置过、
-        //    内部 AVDD/AVEE 建立过），复位后重新下发一遍序列恢复画面。
-        //    实测若 SRAM(0x2xxxxxxx) 仍读回全 0，说明与复位时序无关。
+        // 🖐️ 厂家要求「LCD 先点亮 → 再复位 TP」；本板复位脚共用 IO26，
+        //    故首轮显示序列下发后补一次复位，再重下序列恢复画面。
         ESP_LOGW(TAG, "🖐️ 显示序列已下发，按厂家要求补一次 TP 复位后重下序列");
         gpio_set_level(pin_rst, 1);
         vTaskDelay(pdMS_TO_TICKS(5));
@@ -385,22 +360,16 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 }
 
 // ------------------------------------------------------------------
-// In-Cell 触摸（JD9365TX 内置，I2C 从机地址 0x68）
+// In-Cell 触摸（JD9365TX 内置，I2C 0x68）——协议依据 Jadard 官方文档
 // ------------------------------------------------------------------
-// 厂家《Jadard TP 调试指导 only for Linux && RTOS》确认：
-//   - 从机地址 Device ID[6:0] = 0x68（不含 R/W 位，P-113）
-//   - TCH_ATTN  低有效中断，坐标就绪时拉低（面板脚 25 → 本板 IO27）
-//   - TCH_IO_SDA/SCL 开漏 I2C（面板脚 26/27 → 本板 IO28/IO29）
-//   - TCH_RESET_N 低有效复位（面板脚 28，本板与 LCD_RST 共用 IO26）
-//   - CHIP ID 寄存器 0x40008076，JD9365TX 期望值 0x9084
-//   - 报点寄存器 0x20011120，首点 X/Y 为 16 位大端坐标
-//   - 分辨率寄存器 0x20000904，X/Y 为 16 位小端值
-//   - 常用 Backdoor 模式：先发送 F2 AA 55 0F F0 68，再用 F3/F2 读写寄存器
-//   - 默认使用下降沿、低有效、Type II 中断，报点读取后自动释放
+//   引脚：INT=IO27（低有效，Type II） SDA/SCL=IO28/29 RST 与 LCD 共用 IO26
+//   寄存器：CHIP_ID 0x40008076（期望 0x9084） 软复位 0x40008004=0xA5
+//           Por Init 0x40008081=0x00  固件版本 0x20000F1C
+//           分辨率 0x20000904（小端）  报点 0x20011120（X/Y 大端）
+//   Backdoor 进入指令：F2 AA 55 0F F0 68
 //
-// ⚠️ 铁律（仓库踩过的坑）：绝不在 LVGL 周期回调里盲读触摸 I2C——空闲时读回的
-//    是内部指针漫游的确定性乱帧，会被当成幻影触摸导致光标乱飘。这里用
-//    LV_INDEV_MODE_EVENT：ISR 只发通知 → 任务读 I2C 更新缓存 → 推送 LVGL。
+// ⚠️ 铁律：绝不在 LVGL 周期回调里盲读触摸 I2C（空闲乱帧会成幻影触摸）。
+//    用 LV_INDEV_MODE_EVENT：ISR 通知 → 任务读 I2C → 推送 LVGL。
 #define TP_I2C_PORT               I2C_NUM_0
 // 厂家调试指导明确"i2c 速率建议 100K 或 200K"，400K 超出建议范围。
 #define TP_I2C_HZ                 200000
@@ -453,23 +422,18 @@ static esp_err_t jd9365tx_touch_enter_backdoor(void)
 {
     ESP_RETURN_ON_FALSE(s_tp_dev, ESP_ERR_INVALID_STATE, TAG, "触摸 I2C 尚未初始化");
 
-    // 厂家《Jadard TP 通讯(I2C)与报点说明》的常用模式进入指令。
-    // 每次寄存器操作前重新发送，兼容软复位导致 Backdoor 状态丢失的情况。
+    // 每次寄存器操作前重发，兼容软复位后 Backdoor 状态丢失
     static const uint8_t command[] = {0xF2, 0xAA, 0x55, 0x0F, 0xF0, 0x68};
     const esp_err_t ret = i2c_master_transmit(s_tp_dev, command, sizeof(command),
                                                TP_I2C_TIMEOUT_MS);
     if (ret == ESP_OK) {
-        // 厂家未给出最短间隔；保留 1ms 让固件完成模式切换，避免紧接 F3 时仍在旧模式。
-        vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDelay(pdMS_TO_TICKS(1));   // 留 1ms 完成模式切换
     }
     return ret;
 }
 
-// 🖐️ SRAM(0x2xxxxxxx) 专用读法——照抄厂家 RTOS 参考代码 JD9261T_RD_Reg()：
-//    发「裸 4 字节寄存器地址」（无 F3 前缀、无长度字段）→ STOP → 延时 50us →
-//    新 START 直接读 N 字节。报点/固件版本/分辨率都用它，且**不进后门**
-//    （正文"非 backdoor mode：讀寄存器指令 => 0x20011120 可以直接读出报点封包"）。
-//    实测 Backdoor F3 + 重复起始只对 0x4 硬件寄存器有效，读 SRAM 恒为全 0。
+// SRAM(0x2xxxxxxx) 读法（厂家 RTOS 参考代码）：裸 4 字节地址 → STOP → 50us →
+// 新 START 连续读，不进后门。Backdoor F3 只对 0x4 硬件寄存器有效。
 static esp_err_t jd9365tx_touch_sram_read(uint32_t reg, void *data, size_t data_bytes)
 {
     ESP_RETURN_ON_FALSE(s_tp_dev && data && data_bytes, ESP_ERR_INVALID_ARG, TAG,
@@ -481,7 +445,7 @@ static esp_err_t jd9365tx_touch_sram_read(uint32_t reg, void *data, size_t data_
     ESP_RETURN_ON_ERROR(i2c_master_transmit(s_tp_dev, addr, sizeof(addr),
                                             TP_I2C_TIMEOUT_MS),
                         TAG, "发送 SRAM 地址 0x%08lX 失败", (unsigned long)reg);
-    esp_rom_delay_us(50);   // 厂家 RTOS 代码：STOP 后 delay_us(50) 再 START 读
+    esp_rom_delay_us(50);
     return i2c_master_receive(s_tp_dev, data, data_bytes, TP_I2C_TIMEOUT_MS);
 }
 
@@ -504,10 +468,7 @@ static esp_err_t jd9365tx_touch_reg_read(uint32_t reg, void *data, size_t data_b
         request[2] = (uint8_t)(reg >> 16);
         request[3] = (uint8_t)(reg >> 8);
         request[4] = (uint8_t)reg;
-        // 尾字节按地址空间区分：厂家抓包读硬件寄存器 0x40008076 用 0x03，
-        // 读 SRAM 里的报点寄存器 0x20011120 用 0x01（F3 20 01 11 20 **01**）。
-        // 实测 CHIP_ID(0x4xxxxxxx) 用 0x03 能读到 0x9084，而固件版本/分辨率
-        // (0x2xxxxxxx) 用 0x03 读回全 0 —— 故 0x2 空间改用 0x01。
+        // 尾字节按地址空间：0x4 空间用 0x03，0x2 空间用 0x01（厂家抓包）
         request[5] = ((reg >> 28) == 0x2) ? 0x01 : s_tp_backdoor_read_option;
     } else {
         ESP_RETURN_ON_FALSE(data_bytes <= UINT16_MAX, ESP_ERR_INVALID_SIZE, TAG,
@@ -521,11 +482,8 @@ static esp_err_t jd9365tx_touch_reg_read(uint32_t reg, void *data, size_t data_b
         request[5] = (uint8_t)data_bytes;
     }
 
-    // ⚠️ 必须用「重复起始(Sr)」把写地址与读数据连成一笔事务：厂家逻辑分析仪
-    //    抓包为 `Start Wr D0: 40 00 80 76 00 04` → `Repeat Start Rd D1: ...`。
-    //    早先写成 transmit(带 STOP) + 延时 + receive(新 START)，芯片按两笔独立
-    //    事务处理、第二笔没有地址上下文，读回恒为全 0（实测踩过）。
-    //    i2c_master_transmit_receive() 正是发重复起始，不要拆回两次调用。
+    // ⚠️ 写地址与读数据必须用重复起始(Sr)连成一笔事务（厂家抓包如此）；
+    //    拆成 STOP + 新 START 会读回全 0。
     return i2c_master_transmit_receive(s_tp_dev, request, sizeof(request),
                                        data, data_bytes, TP_I2C_TIMEOUT_MS);
 }
@@ -585,8 +543,7 @@ static esp_err_t jd9365tx_touch_detect_protocol(uint16_t *chip_id, uint8_t raw[2
             s_tp_backdoor_read_option = candidates[i].option;
 
             if (recovery) {
-                // 首轮全部返回无效 ID 后，按厂家要求组合执行软复位和 Por Init。
-                // 每种协议分别尝试，ACK 只表示总线收到数据，不代表固件接受了命令。
+                // 首轮无效则按厂家要求执行软复位 + Por Init 后重试
                 last_error = jd9365tx_touch_reg_write_u8(TP_SOFT_RESET_REG, 0xA5);
                 if (last_error == ESP_OK) {
                     vTaskDelay(pdMS_TO_TICKS(10));
@@ -602,9 +559,7 @@ static esp_err_t jd9365tx_touch_detect_protocol(uint16_t *chip_id, uint8_t raw[2
 
             raw[0] = 0;
             raw[1] = 0;
-            // 厂家抓包为「Wr 40 00 80 76 00 04 → Rd 69 90 00 00」：长度字段填 4、
-            // 读回 4 字节，芯片 ID 取前 2 字节小端。按 2 字节读也能 ACK，但与
-            // 抓包不一致，这里对齐厂家实测行为。
+            // 按厂家抓包读 4 字节，芯片 ID 取前 2 字节（小端）
             uint8_t id_frame[4] = {0};
             last_error = jd9365tx_touch_reg_read(TP_CHIP_ID_REG, id_frame, sizeof(id_frame));
             raw[0] = id_frame[0];
@@ -654,10 +609,8 @@ static void IRAM_ATTR jd9365tx_touch_isr(void *arg)
     }
 }
 
-// 厂家抓包给出的 JD9365TX 首点格式：
-//   data[0] = 当前触点数，data[3..4] = X（大端），data[5..6] = Y（大端）。
-// 当前 LVGL 指针设备只消费首点；其余触点仍保留在原始帧中，后续钢琴直触摸功能
-// 如需多点，可在拿到厂家完整 B_3PA 字段表后扩展，而不猜测记录步长。
+// 报点格式（厂家抓包）：buf[0]=触点数，buf[3..4]=X，buf[5..6]=Y（均大端）。
+// LVGL 指针设备只消费首点；多点扩展需厂家完整字段表。
 static int jd9365tx_touch_parse(const uint8_t *buf, size_t len, tp_point_t *pts, int max_pts)
 {
     if (!buf || !pts || len < TP_REPORT_HEADER_BYTES || max_pts < 1) {
@@ -782,8 +735,7 @@ static void jd9365tx_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pi
         return;
     }
 
-    // 先扫全总线：用于判定 0x68 的应答是否真实。若大量地址都"应答"，
-    //    说明是总线悬空导致的假应答，而不是真有器件。probe 只发地址不写数据。
+    // 全总线扫描（仅 probe，不写数据）：识别假应答与同总线器件
     {
         int n = 0;
         for (uint8_t a = 0x08; a <= 0x77; a++) {
@@ -799,8 +751,7 @@ static void jd9365tx_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pi
                  n > 8 ? "（数量异常，疑似总线悬空假应答）" : "");
     }
 
-    // 只认手册给的 0x68。同总线上还挂着 AXP2101(0x34) 等器件，
-    //    对未知地址写寄存器会切掉整板供电（曾致 Brownout 开机即关机）。
+    // ⛔ 只认 0x68：同总线的 AXP2101(0x34) 被误写会切断整板供电（Brownout）
     if (i2c_master_probe(s_tp_bus, TP_ADDR, 100) != ESP_OK) {
         ESP_LOGW(TAG, "⚠️ 触摸 0x%02X 无应答，跳过触摸（显示不受影响）；"
                       "请查 TCH_RESET_N(与 LCD 共用 IO%d) 与面板脚 25-28 接线",
@@ -836,8 +787,7 @@ static void jd9365tx_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pi
              "✅ Jadard 触摸协议已确认：%s，芯片 ID 0x%04X",
              jd9365tx_touch_access_name(), chip_id);
 
-    // LCD/TP 共用 GPIO26，显示初始化完成后不能再次硬复位；使用厂家给出的软复位和
-    // Por Init 组合刷新 TP 固件参数，然后再读取版本、分辨率与报点。
+    // 显示已初始化，不再硬复位；用软复位 + Por Init 刷新 TP 固件参数
     ret = jd9365tx_touch_reg_write_u8(TP_SOFT_RESET_REG, 0xA5);
     if (ret == ESP_OK) {
         ret = jd9365tx_touch_reg_write_u8(TP_POR_INIT_REG, 0x00);
@@ -846,8 +796,7 @@ static void jd9365tx_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pi
         ESP_LOGE(TAG, "❌ 刷新 JD9365TX 触摸固件参数失败：%s", esp_err_to_name(ret));
         goto err_release_i2c;
     }
-    // 厂家《TP 调试指导》要求复位后等 100~200ms 固件才开始上报，20ms 不够。
-    vTaskDelay(pdMS_TO_TICKS(200));
+    vTaskDelay(pdMS_TO_TICKS(200));   // 厂家要求复位后等 100~200ms 再读
 
     uint8_t resolution[4] = {0};
     ret = jd9365tx_touch_reg_read(TP_RESOLUTION_REG, resolution, sizeof(resolution));
