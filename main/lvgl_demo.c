@@ -10,6 +10,7 @@
 #include "lvgl.h"
 #include "demos/lv_demos.h"
 #include "piano_audio.h"
+#include "rotate_key.h"
 #include "ui_piano.h"
 
 static const char *TAG = "lvgl";
@@ -168,6 +169,11 @@ esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
     } else {
         ESP_LOGE(TAG, "❌ lvgl_port_lock 失败");
         return ESP_FAIL;
+    }
+
+    // BOOT 键横竖屏切换（非致命：失败只是没有按键切换，显示照常）
+    if (rotate_key_start(disp, pd->h_res, pd->v_res) != ESP_OK) {
+        ESP_LOGW(TAG, "⚠️ BOOT 键横竖屏切换未启用");
     }
 
 #if !LVGL_DEMO_BENCHMARK && LVGL_APP_PIANO

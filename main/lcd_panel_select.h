@@ -12,6 +12,7 @@
 //     - lcd_panel_st7703_4in_round 4  寸圆屏 720x720 RGB565 无触摸（8685 模组，厂家专用初始化序列）
 //     - lcd_panel_jd9365_5in     5    寸 720x1280 RGB565 无触摸（8862A 模组，厂家专用初始化序列）
 //     - lcd_panel_jd9365tx_5_08in 5.08 寸 720x720 RGB565 Jadard In-Cell 触摸（IVO G050PH + JD9365TX）
+//     - lcd_panel_fl7707n_9_2in  9.2  寸 462x1920 RGB565 无触摸（AV092K5U-N10 + FL7707N，反扫）
 //
 //   新增屏：在 lcd_panel.h 加 extern，在对应 .c 填 lcd_panel_desc_t，再改这里。
 #pragma once
@@ -29,7 +30,8 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in_round
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365_5in
-#define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_5_08in
+// #define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_5_08in
+#define LCD_PANEL_ACTIVE   lcd_panel_fl7707n_9_2in
 
 // ====== 🎹 面板身份自动判定（勿手改）======
 // 钢琴 demo 是为 12 寸条形屏(1920x140)设计的，仅在选中 gx610 时启用；
