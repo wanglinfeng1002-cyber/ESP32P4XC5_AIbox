@@ -55,7 +55,11 @@ static const char *TAG = "jd9365tx_5_08in";
 
 // ============ MIPI DSI / DPI 参数 ============
 #define LCD_MIPI_DSI_LANE_NUM           2      // P4 硬件上限
-#define LCD_MIPI_DSI_LANE_RATE_MBPS     750
+// ⚠️ 非突发(sync pulses)模式下 lane 速率必须匹配像素流：pclk*bpp/lane =
+//    40MHz*16/2 = 320Mbps。此前配 750Mbps 时 host 每行提前发完像素，与面板
+//    行相位错开，画面表现为水平回卷约半屏（内容从中间断开、左右互换）。
+//    仓库其它屏不受影响是因为它们走 IDF 默认的突发模式，比率无关紧要。
+#define LCD_MIPI_DSI_LANE_RATE_MBPS     320
 #define DPI_CLK_FREQ_MHZ                40     // 240/6 整除，取整分频无偏差
 #define MIPI_DSI_PHY_PWR_LDO_CHAN       3
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
@@ -273,7 +277,8 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     // esp_lcd_new_panel_dpi() 中固定选择突发模式，因此需在启动视频流前修正寄存器。
     // 此处依赖 ESP32-P4 私有寄存器定义，升级 ESP-IDF 后必须复核字段与调用时序。
     REG_SET_FIELD(DSI_HOST_VID_MODE_CFG_REG, DSI_HOST_VID_MODE_TYPE, 0);
-    ESP_LOGI(TAG, "📡 DSI 已配置为 2 Lane @ 750Mbps，非突发同步脉冲模式");
+    ESP_LOGI(TAG, "📡 DSI 已配置为 %d Lane @ %dMbps，非突发同步脉冲模式",
+             LCD_MIPI_DSI_LANE_NUM, LCD_MIPI_DSI_LANE_RATE_MBPS);
 
     // 5. 硬复位（低 10ms → 高 200ms，厂家时序为 RESET 低 100ms 后拉高再等 200ms）
     const gpio_config_t rst_cfg = {

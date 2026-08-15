@@ -142,7 +142,25 @@ esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
         }
         const char *app_name = "桌面钢琴 UI";
 #else
+        // ⚠️ lv_demo_widgets 按 LV_HOR_RES 选布局（lv_demo_widgets_components.c）：
+        //      <=320 SMALL / <720 MEDIUM / 否则 LARGE
+        //    720 宽正好落进 LARGE，而 LARGE 是给宽屏设计的——tab bar 直接
+        //    pad_left = LV_HOR_RES/2（左半屏让给 logo），profile 页用双列 grid。
+        //    放到 720x720 方屏或 720x1280 竖屏上宽度不够，两侧内容被裁掉。
+        //    这里在建 UI 期间把宽度临时报成 719 让它选 MEDIUM，建完立刻改回；
+        //    demo 内部用 flex/grid 相对布局，恢复真实宽度后会自动重排填满屏幕。
+        const int32_t real_w = lv_display_get_horizontal_resolution(disp);
+        const int32_t real_h = lv_display_get_vertical_resolution(disp);
+        const bool narrow_for_large = (real_w >= 720 && real_w < 800) || real_w <= real_h;
+        if (narrow_for_large) {
+            lv_display_set_resolution(disp, 719, real_h);
+        }
         lv_demo_widgets();
+        if (narrow_for_large) {
+            lv_display_set_resolution(disp, real_w, real_h);
+            ESP_LOGI(TAG, "📐 %ldx%ld 非宽屏：已让 widgets 走 MEDIUM 布局，避免两侧裁切",
+                     (long)real_w, (long)real_h);
+        }
         const char *app_name = "lv_demo_widgets";
 #endif
         lvgl_port_unlock();
