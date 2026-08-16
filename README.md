@@ -2,6 +2,15 @@
 
 本分支用于把 Sila P4+C5 AIbox 的 AXS15260D 6.2 寸 MIPI-DSI 屏作为 Windows USB 扩展显示器（含触摸回传与驱动 U 盘：设备以 MSC 曝露内置的 Windows 驱动安装包，插上即装）。默认启动 USB 副屏模式；关闭该模式后，可运行 OV2710 MIPI-CSI 摄像头直显。
 
+## 操作系统支持
+
+| 操作系统 | 当前状态 | 说明 |
+| :--- | :--- | :--- |
+| Windows 10 / 11 | 支持 | 安装 U 盘内的 Windows IDD 驱动后，可作为 1280×452 扩展显示器并回传触摸。 |
+| macOS | 不支持副屏显示 | macOS 可以挂载标准 MSC 驱动 U 盘，也可能枚举 HID 触摸接口，但当前没有 macOS 主机端显示驱动，Vendor Bulk 接口不会被系统识别为显示器。 |
+
+当前 USB 显示链路不是标准 DisplayPort Alt Mode、USB 视频类或免驱显示协议，而是 Windows IDD 驱动与设备端 Vendor Bulk 协议配套工作。要在 macOS 上输出画面，需要另行开发 macOS 主机端程序；要出现在系统显示设置中并作为真正扩展屏使用，还需要实现 macOS 虚拟显示方案。U 盘目前只预置 Windows 安装包，没有可用的 macOS 驱动。
+
 ## 默认 USB 副屏路径
 
 ```text

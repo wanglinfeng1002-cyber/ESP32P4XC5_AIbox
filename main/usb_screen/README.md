@@ -2,6 +2,14 @@
 
 本模块把 ESP32-P4 与 AXS15260D 6.2 寸屏作为 Windows USB 扩展显示器，并把面板内置触摸以 HID 触摸屏回传 Windows；同时以 MSC U 盘曝露 `assets` FAT 分区，内置 Windows 驱动安装包，插上即可安装、无需联网下载。实现基于乐鑫 `usb_extend_screen` 示例，显示走 Vendor Bulk，触摸走 HID，U 盘走 MSC，不含音频 UAC。
 
+## 平台支持边界
+
+- Windows 10 / 11：已支持。Windows IDD 驱动创建虚拟扩展显示器、压缩画面并通过 Vendor Bulk 发送，设备端完成 JPEG 解码、旋转和显示；HID 接口负责触摸回传。
+- macOS：当前不支持副屏显示。系统可以挂载 MSC U 盘，也可能把复合设备中的 HID 接口识别为输入设备，但没有 macOS 显示驱动向 Vendor Bulk 接口发送画面，因此不会出现在“系统设置 -> 显示器”中。
+- 当前协议不是 DisplayPort Alt Mode、USB 视频类或其他系统免驱显示协议，不能仅靠修改 USB 描述符获得 macOS 扩展屏功能。
+- macOS 镜像显示需要开发与当前帧协议兼容的主机应用；真正的系统扩展屏还需要 macOS 虚拟显示实现。上述两条路径目前均未实现和验证。
+- `assets` 分区当前只有 Windows 签名安装包，不包含 `.pkg`、`.dmg` 或其他 macOS 驱动文件。
+
 ## 数据路径
 
 ```text
@@ -76,6 +84,7 @@ AXS15260 触摸 INT(GPIO27) -> 触摸任务读 I2C -> 防抖滤波
 - 工程根目录 `assets/` 的内容在构建时经 `fatfs_create_spiflash_image` 打成镜像，
   随 `idf.py flash` 烧录；当前预置 `usb_graphic_250224.exe`（签名版驱动）与 `readme.txt`。
 - PC 插入设备即出现 "Driver Disk" U 盘，双击 exe 装驱动后拔插一次即可点亮副屏。
+- macOS 可挂载该 U 盘，但其中没有 macOS 显示驱动，挂载成功不代表副屏功能可用。
 - 分区可写：PC 侧可直接更新 U 盘里的驱动文件，无需重烧固件。
 - 需要 `CONFIG_FATFS_LFN_HEAP=y`（长文件名），已入 sdkconfig.defaults。
 
