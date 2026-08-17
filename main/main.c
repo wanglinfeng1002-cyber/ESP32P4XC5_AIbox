@@ -1,8 +1,9 @@
 // -*- coding: utf-8 -*-
-// ESP32-P4 + AXS15260D 6.2 寸 MIPI-DSI 屏幕 + USB 副屏或 OV2710 视频直显。
+// ESP32-P4 + MIPI-DSI 屏幕 + USB 副屏或 OV2710 视频直显。
+// 面板型号在 menuconfig「面板型号」里选，具体差异见 panel_select.h。
 
 #include "app_video.h"
-#include "axs15260_lcd.h"
+#include "panel_select.h"
 #include "config.h"
 #include "driver/i2c_master.h"
 #include "driver/ppa.h"
@@ -28,16 +29,16 @@
 #include <stdint.h>
 #include <string.h>
 
-static const char *TAG = "Axs15260Display";
+static const char *TAG = "P4Display";
 
 #if !CONFIG_APP_USB_SCREEN_MODE
 
 #define CAM_FB_COUNT CONFIG_EXAMPLE_CAM_BUF_COUNT
 
 // 官方 camera->DSI 示例的关键思路是让视频热路径绕过 LVGL，直接更新 DSI framebuffer。
-// AXS15260D 使用 RGB888 双 framebuffer，PPA 把摄像头 RGB565 裁切、旋转并转换后直写。
+// 面板使用 RGB888 双 framebuffer，PPA 把摄像头 RGB565 裁切、旋转并转换后直写。
 #define CAM_DRAW_BUF_COUNT 2
-#define CAM_LCD_DRAW_BYTES (AXS15260_LCD_H_RES * AXS15260_LCD_V_RES * 3)
+#define CAM_LCD_DRAW_BYTES (PANEL_H_RES * PANEL_V_RES * 3)
 
 static esp_lcd_panel_handle_t s_lcd_panel = NULL;
 static ppa_client_handle_t s_ppa_client = NULL;
@@ -47,8 +48,8 @@ static bool s_draw_buf_is_panel_fb = false;
 static uint8_t s_draw_idx = 1;          // panel 初始化默认从 fb0 输出，首帧写 fb1 避免边写边扫。
 static uint32_t s_crop_x = 0;
 static uint32_t s_crop_y = 0;
-static uint32_t s_crop_w = AXS15260_LCD_V_RES;
-static uint32_t s_crop_h = AXS15260_LCD_H_RES;
+static uint32_t s_crop_w = PANEL_V_RES;
+static uint32_t s_crop_h = PANEL_H_RES;
 static float s_ppa_scale_x = 1.0f;
 static float s_ppa_scale_y = 1.0f;
 static int s_scaler_state = 0;          // 0=未初始化 1=就绪 2=失败放弃
@@ -121,19 +122,19 @@ static esp_err_t prepare_draw_buffers(void)
     return ESP_OK;
 }
 
-// 首帧时按相机实际分辨率初始化 PPA 裁切通路。AXS15260D 原生坐标为 452x1280，
-// 先从横屏相机画面中心裁出 1280x452，再逆时针旋转为面板原生方向。
+// 首帧时按相机实际分辨率初始化 PPA 裁切通路：先从相机画面中心裁出
+// 面板所需区域，再按 panel_select.h 给出的角度旋转到面板原生方向。
 static esp_err_t camera_scaler_init(uint32_t src_w, uint32_t src_h)
 {
-    if (src_w < AXS15260_LCD_V_RES || src_h < AXS15260_LCD_H_RES) {
+    if (src_w < PANEL_V_RES || src_h < PANEL_H_RES) {
         ESP_LOGE(TAG, "摄像头分辨率过小：%lux%lu，无法裁切旋转到 %dx%d",
                  (unsigned long)src_w, (unsigned long)src_h,
-                 AXS15260_LCD_H_RES, AXS15260_LCD_V_RES);
+                 PANEL_H_RES, PANEL_V_RES);
         return ESP_FAIL;
     }
 
-    s_crop_w = AXS15260_LCD_V_RES;
-    s_crop_h = AXS15260_LCD_H_RES;
+    s_crop_w = PANEL_V_RES;
+    s_crop_h = PANEL_H_RES;
     s_crop_x = (src_w - s_crop_w) / 2;
     s_crop_y = (src_h - s_crop_h) / 2;
     s_ppa_scale_x = 1.0f;
@@ -155,7 +156,7 @@ static esp_err_t camera_scaler_init(uint32_t src_w, uint32_t src_h)
              (unsigned long)src_w, (unsigned long)src_h,
              (unsigned long)s_crop_x, (unsigned long)s_crop_y,
              (unsigned long)s_crop_w, (unsigned long)s_crop_h,
-             AXS15260_LCD_H_RES, AXS15260_LCD_V_RES,
+             PANEL_H_RES, PANEL_V_RES,
              s_draw_buf_is_panel_fb ? "是" : "否");
     return ESP_OK;
 }
@@ -203,8 +204,8 @@ static void camera_frame_cb(uint8_t *camera_buf,
         .out = {
             .buffer = s_draw_buf[out],
             .buffer_size = s_draw_buf_size,
-            .pic_w = AXS15260_LCD_H_RES,
-            .pic_h = AXS15260_LCD_V_RES,
+            .pic_w = PANEL_H_RES,
+            .pic_h = PANEL_V_RES,
             .srm_cm = PPA_SRM_COLOR_MODE_RGB888,
         },
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
@@ -217,7 +218,7 @@ static void camera_frame_cb(uint8_t *camera_buf,
     }
 
     esp_err_t ret = esp_lcd_panel_draw_bitmap(s_lcd_panel, 0, 0,
-                                              AXS15260_LCD_H_RES, AXS15260_LCD_V_RES,
+                                              PANEL_H_RES, PANEL_V_RES,
                                               s_draw_buf[out]);
     if (ret != ESP_OK) {
         return;
@@ -267,9 +268,11 @@ static esp_err_t start_ov2710_preview(void)
 void app_main(void)
 {
 #if CONFIG_APP_USB_SCREEN_MODE
-    ESP_LOGI(TAG, "ESP32-P4 AXS15260D 6.2 寸屏 + USB 扩展副屏启动");
+    ESP_LOGI(TAG, "ESP32-P4 " PANEL_NAME " + USB 扩展副屏启动（%dx%d）",
+             PANEL_H_RES, PANEL_V_RES);
 #else
-    ESP_LOGI(TAG, "ESP32-P4 AXS15260D 6.2 寸屏 + OV2710 视频直显启动");
+    ESP_LOGI(TAG, "ESP32-P4 " PANEL_NAME " + OV2710 视频直显启动（%dx%d）",
+             PANEL_H_RES, PANEL_V_RES);
 #endif
 
     i2c_master_bus_handle_t touch_pmu_i2c_bus = create_touch_pmu_i2c_bus();
@@ -287,7 +290,7 @@ void app_main(void)
 
     esp_lcd_panel_handle_t panel = NULL;
     esp_lcd_panel_io_handle_t io = NULL;
-    if (axs15260_lcd_init(&panel, &io) != ESP_OK) {
+    if (panel_lcd_init(&panel, &io) != ESP_OK) {
         ESP_LOGE(TAG, "AXS15260D 屏幕初始化失败");
         return;
     }

@@ -3,8 +3,9 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * USB 副屏显示层：接管本工程已初始化的 AXS15260D 452x1280 面板，
- * 把 Windows 1280x452 横屏帧旋转并转换为 RGB888 后直写 DPI 面板。
+ * USB 副屏显示层：接管本工程已初始化的 DPI 面板，把 Windows 推来的帧
+ * 解码、按需旋转并转换为 RGB888 后直写 DPI framebuffer。
+ * 具体面板（6.2 寸 / 5.08 寸）由 panel_select.h 决定，本层不认型号。
  */
 
 #ifndef USB_SCREEN_APP_LCD_H
@@ -12,16 +13,17 @@
 
 #include "esp_err.h"
 #include "esp_lcd_panel_ops.h"
-#include "axs15260_lcd.h"
+#include "panel_select.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// 面板物理坐标为竖屏 452x1280；USB 描述符向 Windows 提供横屏 1280x452。
-#define EXAMPLE_LCD_H_RES                   (AXS15260_LCD_H_RES)
-#define EXAMPLE_LCD_V_RES                   (AXS15260_LCD_V_RES)
-#define EXAMPLE_LCD_BIT_PER_PIXEL           (24)   // RGB888
+// 面板物理分辨率；Windows 侧尺寸见 CONFIG_USB_EXTEND_SCREEN_WIDTH/HEIGHT。
+// 需要旋转的面板（如 6.2 寸）两者是宽高互换关系，正方形屏则相同。
+#define EXAMPLE_LCD_H_RES                   (PANEL_H_RES)
+#define EXAMPLE_LCD_V_RES                   (PANEL_V_RES)
+#define EXAMPLE_LCD_BIT_PER_PIXEL           (PANEL_BITS_PER_PIXEL)
 
 /**
  * @brief 初始化显示层：绑定 DPI 面板，创建 JPEG 解码器和 RGB888 条带缓冲。

@@ -10,6 +10,24 @@ menu "应用模式"
 
 endmenu
 
+menu "面板型号"
+
+    choice APP_PANEL_MODEL
+        prompt "MIPI-DSI 面板型号"
+        default APP_PANEL_AXS15260_6_2IN
+        help
+            选择实际接的屏。分辨率与是否需要旋转由 panel_select.h 按此项推导，
+            Windows 侧看到的分辨率也要在下方"USB 扩展副屏配置"里同步改。
+
+        config APP_PANEL_AXS15260_6_2IN
+            bool "AXS15260D 6.2 寸 452x1280（Windows 横屏 1280x452，需旋转 90°）"
+
+        config APP_PANEL_JD9365TX_5_08IN
+            bool "JD9365TX 5.08 寸 720x720（正方形，无需旋转）"
+    endchoice
+
+endmenu
+
 menu "USB 扩展副屏配置"
 
     config TUSB_VID
@@ -42,10 +60,15 @@ menu "USB 扩展副屏配置"
             ESP32-P4 使用 OTG2.0 HS PHY（480Mbps）。副屏带宽依赖 HS，保持开启。
 
     config USB_EXTEND_SCREEN_HEIGHT
-        int "Windows 横屏高度（Vendor 字符串 R<高>x<宽>）"
+        int "Windows 侧高度（写进 Product 字符串 R<宽>x<高>）"
+        default 720 if APP_PANEL_JD9365TX_5_08IN
         default 452
+        help
+            必须与面板实际能显示的高度一致，否则 IDD 驱动推的帧尺寸对不上。
+            6.2 寸旋转 90° 后为 452；5.08 寸正方形为 720。
     config USB_EXTEND_SCREEN_WIDTH
-        int "Windows 横屏宽度"
+        int "Windows 侧宽度"
+        default 720 if APP_PANEL_JD9365TX_5_08IN
         default 1280
     config USB_EXTEND_SCREEN_JPEG_QUALITY
         int "JPEG 质量（1-10，越大越清晰）"

@@ -5,7 +5,8 @@
  *
  * USB 副屏显示层：两级硬件流水线。
  * 级 1（调用方任务）：JPEG 硬件解码为 RGB565，写入空闲解码槽位。
- * 级 2（内部显示任务）：PPA 硬件旋转+RGB888 转换，直写 DPI 双 framebuffer。
+ * 级 2（内部显示任务）：PPA 硬件旋转/搬运，直写 DPI 双 framebuffer。
+ * 色深与旋转角度随面板而定，见 panel_select.h。
  * 两级通过槽位队列衔接，解码第 N+1 帧与旋转第 N 帧并行。
  */
 
@@ -31,10 +32,10 @@
 
 static const char *TAG = "usb_screen_lcd";
 
-// Windows 横屏帧到面板竖屏的旋转方向；若画面颠倒 180°，改为 PPA_SRM_ROTATION_ANGLE_270。
-#define PANEL_ROTATION       PPA_SRM_ROTATION_ANGLE_90
+// 旋转角度由面板决定（见 panel_select.h）：6.2 寸竖屏需转 90°，5.08 寸方屏不转。
+#define PANEL_ROTATION       PANEL_USB_ROTATION
 #define PANEL_FB_COUNT       2
-#define PANEL_FB_BYTES       ((size_t)EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES * 3)
+#define PANEL_FB_BYTES       ((size_t)EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES * PANEL_COLOR_BYTES)
 #define DECODE_SLOT_COUNT    2
 
 typedef struct {
@@ -54,11 +55,14 @@ static decode_slot_t s_slots[DECODE_SLOT_COUNT];
 static QueueHandle_t s_free_slots = NULL;
 static QueueHandle_t s_filled_slots = NULL;
 
-// 全程 RGB888：解码直接输出 24 位，PPA 只旋转不升色深，避免 565 中转的量化色带。
-#define DECODE_BYTES_PER_PIXEL 3
+// 解码输出格式与面板色深保持一致，PPA 就只做旋转/搬运不做色深转换：
+//   RGB888 面板（6.2 寸）——直解 24 位，避免 565 中转的量化色带；
+//   RGB565 面板（5.08 寸）——直解 16 位，省一半带宽与 framebuffer。
+#define DECODE_BYTES_PER_PIXEL PANEL_COLOR_BYTES
 
 static const jpeg_decode_cfg_t s_decode_cfg = {
-    .output_format = JPEG_DECODE_OUT_FORMAT_RGB888,
+    .output_format = PANEL_JPEG_OUT_FMT,
+    // ⚠️ 必须是 BGR：配成 RGB 会红蓝互换（两种色深都一样）。
     .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,
 };
 
@@ -98,7 +102,7 @@ static esp_err_t ensure_slot_buffer(decode_slot_t *slot,
     return ESP_OK;
 }
 
-// PPA：RGB565 横屏帧旋转 90° 并转 RGB888，直写目标 framebuffer。
+// PPA：把解码帧按面板方向旋转后直写目标 framebuffer（进出同色深，不做转换）。
 static esp_err_t rotate_to_framebuffer(const decode_slot_t *slot,
                                        uint8_t *dst_fb)
 {
@@ -111,19 +115,21 @@ static esp_err_t rotate_to_framebuffer(const decode_slot_t *slot,
             .block_h = slot->height,
             .block_offset_x = 0,
             .block_offset_y = 0,
-            .srm_cm = PPA_SRM_COLOR_MODE_RGB888,
+            .srm_cm = PANEL_PPA_COLOR_MODE,
         },
         .out = {
             .buffer = dst_fb,
             .buffer_size = PANEL_FB_BYTES,
             .pic_w = EXAMPLE_LCD_H_RES,
             .pic_h = EXAMPLE_LCD_V_RES,
-            .srm_cm = PPA_SRM_COLOR_MODE_RGB888,
+            .srm_cm = PANEL_PPA_COLOR_MODE,
         },
         .rotation_angle = PANEL_ROTATION,
         // 输入与协商分辨率一致时即 1.0；异常尺寸帧按比例缩放兜底。
-        .scale_x = (float)EXAMPLE_LCD_V_RES / (float)slot->width,
-        .scale_y = (float)EXAMPLE_LCD_H_RES / (float)slot->height,
+        // 输入是 Windows 帧、输出是面板帧；旋转 90/270 时两者宽高互换，
+        // 所以分子取 PANEL_WIN_W/H（已按是否旋转折算好），不能写死。
+        .scale_x = (float)PANEL_WIN_W / (float)slot->width,
+        .scale_y = (float)PANEL_WIN_H / (float)slot->height,
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
     return ppa_do_scale_rotate_mirror(s_ppa_client, &srm);
@@ -219,13 +225,21 @@ void app_lcd_draw(uint8_t *buf, uint32_t len, uint16_t width, uint16_t height)
 
 static esp_err_t draw_boot_background(void)
 {
-    // framebuffer 内存字节序为 B、G、R；填充蓝色 (R0,G0,B200)。
+    // 开机蓝底。RGB888 的 framebuffer 字节序是 B、G、R；RGB565 则是小端 16 位。
     uint8_t *fb = s_fb[0];
+#if PANEL_COLOR_BYTES == 2
+    const uint16_t blue565 = 0x0019;   // R0 G0 B25 → 与 RGB888 的 B=200 同亮度
+    for (size_t i = 0; i < PANEL_FB_BYTES; i += 2) {
+        fb[i + 0] = (uint8_t)(blue565 & 0xFF);
+        fb[i + 1] = (uint8_t)(blue565 >> 8);
+    }
+#else
     for (size_t i = 0; i < PANEL_FB_BYTES; i += 3) {
         fb[i + 0] = 200;
         fb[i + 1] = 0;
         fb[i + 2] = 0;
     }
+#endif
     // draw_bitmap 传入 framebuffer 自身指针时仅做 cache 回写与扫描切换，无拷贝。
     return esp_lcd_panel_draw_bitmap(s_display, 0, 0,
                                      EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES,
@@ -279,7 +293,7 @@ esp_err_t app_lcd_init(esp_lcd_panel_handle_t panel)
                                 CONFIG_VENDOR_TASK_PRIORITY, NULL, 0) == pdPASS,
         ESP_FAIL, TAG, "创建副屏显示任务失败");
 
-    ESP_LOGI(TAG, "USB 副屏显示层已就绪：Windows横屏=%dx%d，AXS15260D物理屏=%dx%d，解码/旋转两级流水线",
+    ESP_LOGI(TAG, "USB 副屏显示层已就绪：Windows=%dx%d，" PANEL_NAME " 物理屏=%dx%d，解码/旋转两级流水线",
              CONFIG_USB_EXTEND_SCREEN_WIDTH,
              CONFIG_USB_EXTEND_SCREEN_HEIGHT,
              EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES);

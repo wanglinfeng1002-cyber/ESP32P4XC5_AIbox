@@ -1,5 +1,7 @@
 set(srcs
     "axs15260_lcd.c"
+    "jd9365tx_lcd.c"
+    "jd9365tx_touch.c"
     "app_video.c"
     "main.c"
     "boards/sila-p4c5/pmu_axp2101.cc"
