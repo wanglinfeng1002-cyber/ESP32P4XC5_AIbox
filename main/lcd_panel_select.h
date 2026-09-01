@@ -13,6 +13,8 @@
 //     - lcd_panel_jd9365_5in     5    寸 720x1280 RGB565 无触摸（8862A 模组，厂家专用初始化序列）
 //     - lcd_panel_jd9365tx_5_08in 5.08 寸 720x720 RGB565 Jadard In-Cell 触摸（IVO G050PH + JD9365TX）
 //     - lcd_panel_fl7707n_9_2in  9.2  寸 462x1920 RGB565 无触摸（AV092K5U-N10 + FL7707N，反扫）
+//     - lcd_panel_jd9365da_3_4in 3.4  寸 800x800  RGB565 触摸 GT911（BOE QV034LDQ-N80 + JD9365DA-H3）
+//     - lcd_panel_jd9365da_4in   4    寸 720x720  RGB565 触摸 GT911（BOE QV040LDQ-N80 + JD9365DA-H3）
 //
 //   新增屏：在 lcd_panel.h 加 extern，在对应 .c 填 lcd_panel_desc_t，再改这里。
 #pragma once
