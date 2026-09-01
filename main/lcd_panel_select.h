@@ -32,10 +32,10 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in_round
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365_5in
-// #define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_5_08in
+#define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_5_08in
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7707n_9_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_3_4in
-#define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_4in
+// #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_4in
 
 // ====== 🎹 面板身份自动判定（勿手改）======
 // 钢琴 demo 是为 12 寸条形屏(1920x140)设计的，仅在选中 gx610 时启用；
