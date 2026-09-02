@@ -543,6 +543,7 @@ class HostWorker(threading.Thread):
                     self.log(
                         f"协议版本不匹配: PC={codex_tail.PROTOCOL_VERSION}, 设备={event.get('v')}"
                     )
+                self.push_session_snapshot(ser)
                 boot_id = event.get("boot_id")
                 if isinstance(boot_id, int) and boot_id != self.last_boot_id:
                     rebooted = self.last_boot_id is not None
@@ -555,6 +556,8 @@ class HostWorker(threading.Thread):
                 self.handle_set_effort(ser, event)
             elif event_type == "set_fast":
                 self.handle_set_fast(ser, event)
+            elif event_type == "set_dictation":
+                self.handle_set_dictation(ser, event)
             elif event_type == "version_mismatch":
                 self.log("收到设备事件 " + json.dumps(event, ensure_ascii=False))
 
@@ -567,13 +570,26 @@ class HostWorker(threading.Thread):
         self.last_heartbeat = now
         self.sync_config_mirror(ser)
 
+    def push_session_snapshot(self, ser) -> None:
+        """设备刚上电/重新枚举时它的会话状态行是空的; 把跟踪器当前状态(会话或
+        config 兜底)立刻推一次, 不必等下一条 turn_context 或 config 变化。"""
+        tracker = codex_tail.SESSION_STATUS
+        tracker.refresh_from_config()
+        if not tracker.has_display_state():
+            return
+        status = tracker.snapshot(
+            self.current_project_meta,
+            time_label=codex_tail.event_time_label(None),
+            event_id=f"hello-snapshot-{int(time.time() * 1000):x}")
+        self.dispatch_event(ser, status)
+
     def sync_config_mirror(self, ser) -> None:
         """Desktop 改倍速/默认强度会写 config.toml; 每次心跳镜像到屏幕。"""
         tracker = codex_tail.SESSION_STATUS
         if not tracker.refresh_from_config():
             return
-        # 会话还没播种(模型未知)时不推, 否则这条会把屏幕上的模型标签刷成 "--"
-        if not tracker.model:
+        # 还没有任何可显示状态时不推, 否则这条会把屏幕上的模型标签刷成 "--"
+        if not tracker.has_display_state():
             return
         status = tracker.snapshot(
             self.current_project_meta,
@@ -590,8 +606,12 @@ class HostWorker(threading.Thread):
             self.log(f"倍速切换失败: {exc}")
             reply = {"type": "fast_set", "ok": False, "on": on, "error": str(exc)}
         else:
-            self.log(f"倍速已写入 config.toml: {'priority' if on else 'default'}")
-            reply = {"type": "fast_set", "ok": True, "on": on, "error": ""}
+            desktop = self.drive_desktop("fast", on)
+            self.log(f"倍速已写入 config.toml: {'priority' if on else 'default'}，Desktop: {desktop}")
+            ok = desktop != "failed"
+            reply = {"type": "fast_set", "ok": ok, "on": on,
+                     "desktop": desktop == "synced",
+                     "error": "" if ok else "Desktop 加速开关未能切换"}
         try:
             codex_tail.write_control_event(ser, reply)
         except (SERIAL_EXCEPTION, OSError) as exc:
@@ -701,6 +721,58 @@ class HostWorker(threading.Thread):
         self.recent_agent_keys.clear()
         self.replay_events(ser, count)
 
+    def drive_desktop(self, what: str, value) -> str:
+        """用 UI 自动化把切换真正作用到 Codex Desktop 正在开的窗口 (仅 Windows)。
+
+        Desktop 不监视 config.toml, 只有它自己的选择器变了下一条消息才会用新值。
+        返回三态: "synced" 选择器已改; "failed" Desktop 在运行但没改成 (要向设备
+        报失败, 否则屏幕显示切换成功而电脑没变); "absent" 非 Windows / 缺模块 /
+        Desktop 没运行, 此时只写 config 是合理结果。"""
+        try:
+            import codex_desktop_ui
+        except ImportError:
+            self.log("Desktop 自动化模块缺失 (codex_desktop_ui), 只写 config")
+            return "absent"
+        if not codex_desktop_ui.available():
+            return "absent"
+        started = time.time()
+        try:
+            picker = codex_desktop_ui.DesktopPicker()
+            if not picker.connect():
+                self.log("Desktop 未运行, 只写 config")
+                return "absent"
+            if what == "effort":
+                ok = picker.set_effort(str(value))
+            else:
+                ok = picker.set_fast(bool(value))
+        except Exception as exc:  # pywinauto/COM 的异常种类很杂, 一律兜住
+            self.log(f"Desktop 自动化异常 ({what}): {type(exc).__name__}: {str(exc)[:120]}")
+            return "failed"
+        self.log(f"Desktop 自动化 {what}={value}: {'成功' if ok else '失败'} ({time.time() - started:.1f}s)")
+        return "synced" if ok else "failed"
+
+    def handle_set_dictation(self, ser, event: dict) -> None:
+        """屏幕点 logo: 让 Desktop 开始听写 / 转录并发送 (仅 UI 自动化, 无 config 兜底)。"""
+        action = str(event.get("action") or "toggle")
+        ok, on = False, None
+        try:
+            import codex_desktop_ui
+            if codex_desktop_ui.available():
+                started = time.time()
+                ok, on = codex_desktop_ui.apply_dictation(action)
+                self.log(f"Desktop 听写 {action}: {'成功' if ok else '失败'} on={on} ({time.time() - started:.1f}s)")
+            else:
+                self.log("Desktop 听写: 当前系统不支持 UI 自动化")
+        except Exception as exc:
+            self.log(f"Desktop 听写异常: {type(exc).__name__}: {str(exc)[:120]}")
+        reply = {"type": "dictation_set", "ok": bool(ok),
+                 "on": bool(on) if on is not None else False,
+                 "error": "" if ok else "Desktop 未响应"}
+        try:
+            codex_tail.write_control_event(ser, reply)
+        except (SERIAL_EXCEPTION, OSError) as exc:
+            raise HostConnectionLost(f"串口发送失败: {exc}") from exc
+
     def handle_set_effort(self, ser, event: dict) -> None:
         """屏幕触摸切换推理强度: 写 config.toml 后回 effort_set 应答。
 
@@ -713,9 +785,12 @@ class HostWorker(threading.Thread):
             reply = {"type": "effort_set", "ok": False,
                      "effort": requested, "error": str(exc)}
         else:
-            self.log(f"推理强度已写入 config.toml: {effort}")
-            reply = {"type": "effort_set", "ok": True, "effort": effort,
-                     "error": ""}
+            desktop = self.drive_desktop("effort", effort)
+            self.log(f"推理强度已写入 config.toml: {effort}，Desktop: {desktop}")
+            ok = desktop != "failed"
+            reply = {"type": "effort_set", "ok": ok, "effort": effort,
+                     "desktop": desktop == "synced",
+                     "error": "" if ok else "Desktop 选择器未能切换"}
         try:
             codex_tail.write_control_event(ser, reply)
         except (SERIAL_EXCEPTION, OSError) as exc:
@@ -2066,7 +2141,40 @@ class HostApp:
         self.root.destroy()
 
 
+SELF_TEST_REPORT_PATH = HOST_STATE_DIR / "self_test.txt"
+
+
 def run_self_test() -> int:
+    """打包成 --windowed 的 exe 没有控制台, 自检结果同时写到 ~/.codex_pet_host/self_test.txt。"""
+    import io as _io
+    buffer = _io.StringIO()
+    real_stdout = sys.stdout
+
+    class _Tee:
+        def write(self, data):
+            buffer.write(data)
+            try:
+                real_stdout.write(data)
+            except Exception:
+                pass
+        def flush(self):
+            try:
+                real_stdout.flush()
+            except Exception:
+                pass
+    sys.stdout = _Tee()
+    try:
+        return _run_self_test_body()
+    finally:
+        sys.stdout = real_stdout
+        try:
+            HOST_STATE_DIR.mkdir(parents=True, exist_ok=True)
+            SELF_TEST_REPORT_PATH.write_text(buffer.getvalue(), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _run_self_test_body() -> int:
     print(f"应用: {APP_NAME}")
     print(f"配置: {CONFIG_PATH}")
     print(f"pyserial: {'OK' if codex_tail.serial is not None else '缺失'}")
@@ -2084,6 +2192,12 @@ def run_self_test() -> int:
     print(f"Codex 当前形象: {codex_tail.selected_avatar_from_codex_config() or '未设置'}")
     token_event = codex_tail.latest_token_event()
     print("最新 token_count:", json.dumps(token_event, ensure_ascii=False))
+    # Desktop 选择器自动化 (Windows): 打包后的 exe 也要能加载 pywinauto/comtypes
+    try:
+        import codex_desktop_ui
+        print("Desktop 自动化:", json.dumps(codex_desktop_ui.diagnose(), ensure_ascii=False))
+    except Exception as exc:
+        print(f"Desktop 自动化: 异常 {type(exc).__name__}: {exc}")
     return 0
 
 

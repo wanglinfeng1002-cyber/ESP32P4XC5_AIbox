@@ -68,6 +68,8 @@ $Args = @(
     "--workpath", $BuildDir,
     "--specpath", $BuildDir,
     "--collect-submodules", "serial.tools",
+    "--collect-all", "pywinauto",
+    "--collect-all", "comtypes",
     "--hidden-import", "tomllib",
     "--add-data", $PackageData,
     $Entry

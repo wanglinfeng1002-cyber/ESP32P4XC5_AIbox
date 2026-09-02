@@ -10,6 +10,7 @@ set(GENERATED_SRCS
     "src/generated/codex_pet_assets_null_signal.c"
     "src/generated/chatgpt_logo.c"
     "src/generated/codex_sound_icons.c"
+    "src/generated/codex_zap_icon.c"
 )
 
 idf_component_register(

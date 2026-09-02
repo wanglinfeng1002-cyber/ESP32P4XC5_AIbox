@@ -88,13 +88,14 @@ static lv_obj_t *s_five_reset_label = NULL;
 static lv_obj_t *s_plan_label = NULL;
 static lv_obj_t *s_session_model_label = NULL;
 static lv_obj_t *s_session_effort_label = NULL;
-static lv_obj_t *s_fast_label = NULL;
+static lv_obj_t *s_fast_icon = NULL;
+static lv_obj_t *s_logo_icon = NULL;
 static codex_link_ui_t s_link_ui = {0};
 
 /* 额度卡两档布局。左栏 420 像素高要装下标题 48 + 宠物 208 + 额度卡:
  * 单窗口时行距宽松; 双窗口三行时收紧行距并把宠物/气泡上提, 避免重叠。 */
-#define QUOTA_ROW_H_ROOMY 36
-#define QUOTA_ROW_H_COMPACT 32
+#define QUOTA_ROW_H_ROOMY 40
+#define QUOTA_ROW_H_COMPACT 34
 
 static void apply_quota_layout(bool dual) {
   int32_t pad = dual ? 10 : 12;
@@ -107,8 +108,8 @@ static void apply_quota_layout(bool dual) {
   if (s_weekly_quota_row) lv_obj_set_height(s_weekly_quota_row, row_h);
   if (s_five_quota_cell) lv_obj_set_height(s_five_quota_cell, row_h);
   if (s_is_landscape) {
-    if (s_pet) lv_obj_align(s_pet, LV_ALIGN_CENTER, 0, dual ? -30 : -16);
-    if (s_bubble) lv_obj_align(s_bubble, LV_ALIGN_CENTER, 70, dual ? -140 : -126);
+    if (s_pet) lv_obj_align(s_pet, LV_ALIGN_CENTER, 0, dual ? -34 : -16);
+    if (s_bubble) lv_obj_align(s_bubble, LV_ALIGN_CENTER, 70, dual ? -144 : -126);
   }
 }
 
@@ -129,7 +130,8 @@ static void sync_codex_link_ui(void) {
       .plan_label = s_plan_label,
       .session_model_label = s_session_model_label,
       .session_effort_label = s_session_effort_label,
-      .fast_label = s_fast_label,
+      .fast_icon = s_fast_icon,
+      .logo_icon = s_logo_icon,
       .set_dual_quota = apply_quota_layout,
   };
   codex_link_update_ui(&s_link_ui);
@@ -154,6 +156,11 @@ static void effort_label_event_cb(lv_event_t *e) {
 static void fast_label_event_cb(lv_event_t *e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
   codex_link_toggle_fast();
+}
+
+static void logo_event_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  codex_link_toggle_dictation();
 }
 
 static void sound_button_event_cb(lv_event_t *e) {
@@ -318,51 +325,64 @@ void codex_demo_stop(void) {
 
 /* 额度卡顶行: 当前会话的模型 / 推理强度 / 输出速度, 由 session_status 事件刷新. */
 static void build_session_status_row(lv_obj_t *card) {
+  /* flex 行: 模型名按内容宽, 强度标签撑满中间并居中, 闪电固定在右——
+   * 这样强度永远在模型名和闪电的正中间, 不随模型名长短漂移。 */
   lv_obj_t *row = lv_obj_create(card);
-  lv_obj_set_size(row, LV_PCT(100), 26);
+  lv_obj_set_size(row, LV_PCT(100), 32);
   lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(row, 0, 0);
   lv_obj_set_style_pad_all(row, 0, 0);
+  lv_obj_set_style_pad_column(row, 12, 0);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                        LV_FLEX_ALIGN_CENTER);
   lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
   s_session_model_label = lv_label_create(row);
   lv_label_set_text(s_session_model_label, "--");
-  lv_obj_set_width(s_session_model_label, 136);
+  lv_obj_set_width(s_session_model_label, LV_SIZE_CONTENT);
+  lv_obj_set_style_max_width(s_session_model_label, 170, 0);
   lv_label_set_long_mode(s_session_model_label, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_color(s_session_model_label, lv_color_hex(0x111827), 0);
-  lv_obj_align(s_session_model_label, LV_ALIGN_TOP_LEFT, 0, 0);
 
-  s_session_effort_label = lv_label_create(row);
-  lv_label_set_text(s_session_effort_label, "强度 --");
-  lv_obj_set_width(s_session_effort_label, 122);
+  /* 透明容器撑满模型名与闪电之间, 强度标签在其中居中 —— 闪电因此贴右边。 */
+  lv_obj_t *mid = lv_obj_create(row);
+  lv_obj_set_flex_grow(mid, 1);
+  lv_obj_set_height(mid, 32);
+  lv_obj_set_style_bg_opa(mid, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(mid, 0, 0);
+  lv_obj_set_style_pad_all(mid, 0, 0);
+  lv_obj_clear_flag(mid, LV_OBJ_FLAG_SCROLLABLE);
+
+  s_session_effort_label = lv_label_create(mid);
+  lv_label_set_text(s_session_effort_label, "--");
+  lv_obj_set_size(s_session_effort_label, LV_SIZE_CONTENT, 26);
+  lv_obj_set_style_pad_hor(s_session_effort_label, 14, 0);
+  lv_obj_center(s_session_effort_label);
   lv_label_set_long_mode(s_session_effort_label, LV_LABEL_LONG_CLIP);
   lv_obj_set_style_text_align(s_session_effort_label, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_set_style_text_color(s_session_effort_label, lv_color_hex(0x475569), 0);
-  lv_obj_align(s_session_effort_label, LV_ALIGN_TOP_LEFT, 136, 0);
   /* 强度标签可点击: 低→中→高→极高循环, 浅底色提示可触摸, 按下加深。 */
   lv_obj_add_flag(s_session_effort_label, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_set_style_bg_color(s_session_effort_label, lv_color_hex(0xE0E7FF), 0);
   lv_obj_set_style_bg_opa(s_session_effort_label, LV_OPA_COVER, 0);
   lv_obj_set_style_bg_color(s_session_effort_label, lv_color_hex(0xBFD7FA),
                             LV_STATE_PRESSED);
-  lv_obj_set_style_radius(s_session_effort_label, 11, 0);
+  lv_obj_set_style_radius(s_session_effort_label, 13, 0);
+  lv_obj_set_style_pad_ver(s_session_effort_label, 2, 0);
   lv_obj_add_event_cb(s_session_effort_label, effort_label_event_cb,
                       LV_EVENT_CLICKED, NULL);
 
-  /* 倍速开关: 镜像 Desktop 的 service_tier, 点击切换; 样式由 codex_link 按状态刷新 */
-  s_fast_label = lv_label_create(row);
-  lv_label_set_text(s_fast_label, "1.0 倍速");
-  lv_obj_set_width(s_fast_label, 90);
-  lv_label_set_long_mode(s_fast_label, LV_LABEL_LONG_CLIP);
-  lv_obj_set_style_text_align(s_fast_label, LV_TEXT_ALIGN_CENTER, 0);
-  lv_obj_set_style_text_color(s_fast_label, lv_color_hex(0x1E3A8A), 0);
-  lv_obj_set_style_bg_color(s_fast_label, lv_color_hex(0xE0E7FF), 0);
-  lv_obj_set_style_bg_opa(s_fast_label, LV_OPA_COVER, 0);
-  lv_obj_set_style_bg_color(s_fast_label, lv_color_hex(0xBFD7FA), LV_STATE_PRESSED);
-  lv_obj_set_style_radius(s_fast_label, 11, 0);
-  lv_obj_add_flag(s_fast_label, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_add_event_cb(s_fast_label, fast_label_event_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_align(s_fast_label, LV_ALIGN_TOP_RIGHT, 0, 0);
+  /* 倍速开关: 与 Desktop 相同的闪电图标, 镜像 service_tier, 点击切换;
+   * 颜色由 codex_link 按状态 recolor (灰=关, 琥珀=开)。 */
+  s_fast_icon = lv_image_create(row);
+  lv_image_set_src(s_fast_icon, &codex_zap_icon_32);
+  lv_obj_set_size(s_fast_icon, 32, 32);
+  lv_obj_set_style_image_recolor(s_fast_icon, lv_color_hex(0x94A3B8), 0);
+  lv_obj_set_style_image_recolor_opa(s_fast_icon, LV_OPA_COVER, 0);
+  lv_obj_add_flag(s_fast_icon, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_ext_click_area(s_fast_icon, 8);
+  lv_obj_add_event_cb(s_fast_icon, fast_label_event_cb, LV_EVENT_CLICKED, NULL);
 }
 
 /* 左下额度卡片: 替代旧状态卡, 只显示真实 Token 剩余额度. */
@@ -463,6 +483,11 @@ static lv_obj_t *build_left_panel(lv_obj_t *root, int32_t w, int32_t h) {
   lv_image_set_src(logo, &chatgpt_logo_48);
   /* 使用原生 48x48 资源，并与消息中心共用 Y=32 中心线。 */
   lv_obj_align(logo, LV_ALIGN_TOP_LEFT, 8, -8);
+  /* logo 可点击: 让 Desktop 开始听写 / 转录并发送; 听写中由 codex_link 染红呼吸。 */
+  lv_obj_add_flag(logo, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_ext_click_area(logo, 10);
+  lv_obj_add_event_cb(logo, logo_event_cb, LV_EVENT_CLICKED, NULL);
+  s_logo_icon = logo;
 
   lv_obj_t *title = lv_label_create(panel);
   lv_label_set_text(title, "Codex");

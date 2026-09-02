@@ -90,9 +90,17 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 
 ## 倍速开关与 Desktop 镜像
 
-会话状态行右侧原来的速度位改为**倍速开关**（`1.0 倍速` / `1.5 倍速`，对应 Codex Desktop 选择器里的闪电"加速"按钮）。Desktop 开关加速时会把 `service_tier = "priority"` 写进 config.toml，上位机每次心跳（5 秒）按 mtime 检查顶层键并随 `session_status.fast` 镜像到屏幕；同理 Desktop 改选择器的默认强度会写 `model_reasoning_effort`，随 `config_effort` 镜像，"高→中"箭头逻辑对两个方向都成立。屏幕点击倍速标签发 `set_fast {on}`，上位机写 `service_tier`（priority/default）后回 `fast_set`。加速开启时两条进度条切换为常驻特效（高光循环扫过 + 三粒光点漂移），关闭恢复静态。
+会话状态行布局：左侧模型名按 `gpt-5.6-sol → 5.6-Sol` 规则显示（去 `gpt-` 前缀、各段首字母大写、保留连字符）；中间只显示强度档位本身（最低/低/中/高/Ultra，优先取 Desktop 选择器/config 的默认值，切换待定时加省略号；标签放在撑满模型名与闪电之间的透明容器里居中，闪电固定贴右）；右侧是与 Desktop 相同的 Lucide 闪电图标作**倍速开关**（灰=关、琥珀=开，`tools/build_zap_icon.py` 生成 24×24 ARGB 资源，固件 recolor 上色）。Desktop 开关加速时会把 `service_tier = "priority"` 写进 config.toml，上位机每次心跳（5 秒）按 mtime 检查顶层键并随 `session_status.fast` 镜像到屏幕；同理 Desktop 改选择器的默认强度会写 `model_reasoning_effort`，随 `config_effort` 镜像，"高→中"箭头逻辑对两个方向都成立。屏幕点击倍速标签发 `set_fast {on}`，上位机写 `service_tier`（priority/default）后回 `fast_set`。进度条加宽到 12 像素。常驻动效由**能量档位**驱动：档位 = 展示强度在 minimal..xhigh 中的序号，minimal 静态，低/中/高/Ultra 的高光扫过与光点漂移速度按 1.6× / 1.0× / 0.65× / 0.38× 基准时长逐级加快；倍速开启再快 25%；Ultra 档无视剩余量改用红→品红的狂暴配色。
 
-**Desktop 侧的限制（已实测）**：Codex Desktop 启动时读一次 config.toml，之后不再监视文件；外部改写只对终端 CLI 和 Desktop 重启后生效，Desktop 正在开的窗口、包括下一条消息，仍用它自己选择器里的值。它的 Electron 窗口不暴露可访问树（UIA/MSAA 都只有 7 个 Pane），UI 自动化也走不通。因此屏幕上的切换语义是"改默认值"，屏幕显示则始终以实际生效值为准。
+**Desktop 同步（Windows，`tools/codex_desktop_ui.py`）**：Codex Desktop 启动时只读一次 config.toml，之后不监视文件，所以光写 config 改不了它正在开的窗口。开机/设备重启/新线程还没有 turn_context 时，模型、档位、倍速直接取 config.toml 里 Desktop 写的 `model` / `model_reasoning_effort` / `service_tier` 兜底，设备 hello 后立即推一次，不再等第一轮对话。上位机在写完 config 后再用 UI Automation 驱动 Desktop 自己的选择器：找到标题 "ChatGPT" 的 Electron 窗口；Chromium 默认不开无障碍树（只暴露 7 个 Pane），对根 IAccessible 做一次 IServiceProvider/IAccessible2 查询后才升到完整模式，之后整个进程生命周期保持；点开输入框右下的"选择强度"按钮，菜单里 `MenuItem "强度"` 用左右方向键在 5 档（minimal/low/medium/high/ultra，文案 轻度/标准/深度/极高/Ultra；新版 Codex 第 5 档的运行时 id 是 `ultra`，`xhigh`/`max` 作为别名一律归入最高档）间移动，`CheckBox "启用快速模式"/"启用标准模式"`（名字随状态翻转）点击切换倍速，最后 ESC 关菜单并把鼠标放回原位。点击按屏幕坐标发出，若按钮所在点被其它窗口（截图工具、终端）遮挡，会先把 Codex 窗口拉到前台（最小化则还原）并校验该点属于 Codex 进程，操作完把原前台窗口还回去。实测每次 1.2~1.7 秒，Desktop 选择器随之改变，下一条消息即用新值；倍速切换 Desktop 会自己回写 config.toml。窗口不存在或非 Windows 时静默退回"只写 config"。屏幕显示始终以实际生效值为准。
+
+## logo 一键语音对话
+
+点左上角 ChatGPT logo：板端发 `set_dictation {action:"toggle"}`，上位机用 UI Automation 点 Desktop 输入框旁的**"听写"**按钮开始语音输入；再点一次 logo 则点**"转录并发送"**，说过的话转成文字直接发出成为新一轮对话。听写中 Desktop 那排按钮变为"取消听写 / 停止听写 / 转录并发送"，上位机按此判定状态并回 `dictation_set {ok, on}`；板端听写中把 logo 染红呼吸、开始/结束各有提示音。此功能只有 Windows 的 UI 自动化路径，没有 config 兜底。
+
+**应答语义**：`effort_set` / `fast_set` 的 `ok` 以 Desktop 选择器是否真的改变为准——Desktop 在运行但自动化失败（被遮挡、控件没找到）回 `ok=false`，板端回退并播错误音；Desktop 没运行（或 macOS）时只写 config 也算 `ok=true`，并附 `desktop=false`。板端所有待定态都有 1 秒看门狗，5 秒没应答自动回退。USB 发送不完整时重试 3 次，仍不完整则把剩余字节放回队首下次继续，不会丢半条命令。
+
+**macOS 现状**：`codex_desktop_ui.py` 只支持 Windows（UI Automation），Mac 上位机目前只能写 config.toml，不能操控正在运行的 Desktop；要做需要用 macOS Accessibility（pyobjc/AppleScript）另写一套。
 
 ## 设备重启与消息补发
 

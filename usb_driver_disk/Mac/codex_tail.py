@@ -329,7 +329,9 @@ def find_nested_key(data: Any, key: str) -> Any:
     return None
 
 
-CODEX_EFFORT_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
+# 新版 Codex 第 5 档 id 为 ultra (turn_context 实测), 旧版为 xhigh; 写入时统一用 ultra
+CODEX_EFFORT_LEVELS = ("minimal", "low", "medium", "high", "ultra")
+CODEX_EFFORT_ALIASES = {"xhigh": "ultra", "max": "ultra"}
 # Desktop 的"倍速"开关写入 config.toml 的值; 关闭时写回 default。
 CODEX_FAST_SERVICE_TIER = "priority"
 CODEX_DEFAULT_SERVICE_TIER = "default"
@@ -424,6 +426,7 @@ def write_codex_config_value(key: str, value: str,
 def set_codex_reasoning_effort(effort: str, path: Path | None = None) -> str:
     """校验并写入 model_reasoning_effort; 返回规范化后的值, 非法值抛 ValueError。"""
     normalized = str(effort or "").strip().lower()
+    normalized = CODEX_EFFORT_ALIASES.get(normalized, normalized)
     if normalized not in CODEX_EFFORT_LEVELS:
         raise ValueError(f"不支持的推理强度: {effort!r}")
     write_codex_config_value("model_reasoning_effort", normalized, path)
@@ -1420,9 +1423,10 @@ class SessionStatusTracker:
         self.model = ""
         self.effort = ""
         self.tps_tenths = -1
-        # config.toml 镜像: Desktop 的倍速开关与选择器默认强度 (None = 未读到)
+        # config.toml 镜像: Desktop 的倍速开关、选择器默认强度与模型 (None = 未读到)
         self.fast: bool | None = None
         self.config_effort = ""
+        self.config_model = ""
         self._smoothed: float | None = None
         self._baseline: tuple[float, int] | None = None
         self._sent: tuple | None = None
@@ -1498,11 +1502,11 @@ class SessionStatusTracker:
         else:
             return None
         changed = self.refresh_from_config() or changed
-        if not changed and not self.model:
+        if not changed and not self.has_display_state():
             return None
 
         state = (self.model, self.effort, self.tps_tenths, self.fast,
-                 self.config_effort)
+                 self.config_effort, self.config_model)
         if state == self._sent:
             return None
         return self.snapshot(project_meta, time_label=event_time_label(raw),
@@ -1514,6 +1518,7 @@ class SessionStatusTracker:
         tier = top.get("service_tier")
         fast_on = None if tier is None else tier == CODEX_FAST_SERVICE_TIER
         config_effort = str(top.get("model_reasoning_effort") or "")
+        config_model = str(top.get("model") or "")
         changed = False
         if fast_on != self.fast:
             self.fast = fast_on
@@ -1521,16 +1526,25 @@ class SessionStatusTracker:
         if config_effort != self.config_effort:
             self.config_effort = config_effort
             changed = True
+        if config_model != self.config_model:
+            self.config_model = config_model
+            changed = True
         return changed
+
+    def has_display_state(self) -> bool:
+        """有会话模型或 config 模型任一即可上屏; 开机/新线程还没 turn 时靠 config。"""
+        return bool(self.model or self.config_model)
 
     def snapshot(self, project_meta: dict | None = None, *,
                  time_label: str, event_id: str) -> dict:
         """当前状态的 session_status 事件; 同时记为已发送, 避免紧接着重复推。"""
         self._sent = (self.model, self.effort, self.tps_tenths, self.fast,
-                      self.config_effort)
+                      self.config_effort, self.config_model)
+        # 会话里还没有 turn_context 时, 用 Desktop 选择器写进 config 的模型兜底,
+        # 这样开机/新线程一连上就能显示, 不用等第一轮对话。
         event = {
             "type": "session_status",
-            "model": self.model or "--",
+            "model": self.model or self.config_model or "--",
             "effort": self.effort,
             "tps_tenths": self.tps_tenths,
             "config_effort": self.config_effort,
@@ -1574,7 +1588,7 @@ def seed_session_status(path: Path | None,
                 continue
             SESSION_STATUS.observe(raw, project_meta)
     SESSION_STATUS.refresh_from_config()
-    if not SESSION_STATUS.model:
+    if not SESSION_STATUS.has_display_state():
         return None
     return SESSION_STATUS.snapshot(
         project_meta, time_label=event_time_label(None),

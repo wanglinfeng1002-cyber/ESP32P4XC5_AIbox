@@ -1,0 +1,454 @@
+"""Codex Desktop (Windows) 选择器自动化: 用 UI Automation 改推理强度与倍速。
+
+Desktop 启动后只读一次 config.toml, 不监视外部改动; 屏幕上的切换要真正作用到
+正在开的窗口, 只能操作它自己的选择器。实测要点 (Codex Desktop 26.8):
+
+- 主窗口标题 "ChatGPT", 类名 Chrome_WidgetWin_1, 进程 ChatGPT.exe。
+- Chromium 默认不开无障碍树 (UIA 只看到 7 个 Pane); 对根 IAccessible 做一次
+  IServiceProvider/IAccessible2 查询后, 才升到完整模式, 之后整个进程生命周期内
+  保持开启。
+- 输入框右下角按钮 "选择强度" (可访问名也可能是 "5.6 Sol 极高" 这类), 点开后
+  是 Menu "选择强度": CheckBox "启用快速模式" (闪电)、MenuItem "选择模型"、
+  MenuItem "强度" (用左右方向键调, 旁边 Text "5.6 Sol 极高，第 4 项，共 5 项")。
+- 5 档顺序 = minimal/low/medium/high/xhigh, 文案 轻度/标准/深度/极高/(第 5 档
+  当前不可达)。方向键改动立即作用于 Desktop 选择器, 不一定回写 config.toml。
+
+不做鼠标点击以外的任何全局操作; click_input 会短暂移动鼠标并让 Desktop 获得
+焦点, 用完把鼠标放回原位。所有函数在非 Windows 或找不到窗口时返回 False/None。
+"""
+from __future__ import annotations
+
+import logging
+import re
+import sys
+import time
+
+LOG = logging.getLogger("codex_desktop_ui")
+
+# Desktop 菜单 5 档 (轻度/标准/深度/极高/Ultra); 第 5 档运行时 id 是 ultra, xhigh 为旧名
+EFFORT_ORDER = ("minimal", "low", "medium", "high", "ultra")
+EFFORT_ALIASES = {"xhigh": "ultra", "max": "ultra"}
+# 按钮可访问名要么是 "选择强度", 要么是 "<版本> <模型名> <档位文案>" 三段式;
+# 档位文案随版本/档位变化 (轻度/标准/深度/极高/最高...), 不写死。
+PICKER_NAME_RE = re.compile(r"^(选择强度|\d+(\.\d+)? \S+ \S+)$")
+POSITION_RE = re.compile(r"(.+?)，第 (\d+) 项，共 (\d+) 项")
+MENU_NAME = "选择强度"
+STRENGTH_ITEM = "强度"
+# 闪电勾选框的名字随状态翻转: 关闭时 "启用快速模式"(toggle=0), 开启时 "启用标准模式"(toggle=1)
+FAST_CHECKBOX_RE = re.compile(r"^启用(快速|标准)模式$")
+FAST_ON_NAME = "启用标准模式"
+WINDOW_TITLE = "ChatGPT"
+WINDOW_CLASS = "Chrome_WidgetWin_1"
+
+_ACCESSIBILITY_PRIMED = False
+
+
+def available() -> bool:
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import pywinauto  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+class DesktopPicker:
+    """一次操作一个上下文: connect() 找窗口, set_effort()/set_fast() 各自开关菜单。"""
+
+    def __init__(self) -> None:
+        self.window = None
+        self.handle = None
+
+    # ---- 窗口与无障碍 ----
+    def connect(self) -> bool:
+        if not available():
+            return False
+        from pywinauto import Application
+        from pywinauto.findwindows import find_windows
+        handles = find_windows(title=WINDOW_TITLE, class_name=WINDOW_CLASS)
+        if not handles:
+            LOG.info("未找到 Codex Desktop 窗口")
+            return False
+        self.handle = handles[0]
+        self.window = Application(backend="uia").connect(handle=self.handle).window(handle=self.handle)
+        self._prime_accessibility()
+        return True
+
+    def _prime_accessibility(self) -> None:
+        """让 Chromium 打开完整无障碍树: 对根 IAccessible 查询 IAccessible2。"""
+        global _ACCESSIBILITY_PRIMED
+        if _ACCESSIBILITY_PRIMED:
+            return
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            import comtypes
+            import comtypes.client
+            from comtypes import GUID, IUnknown
+            comtypes.client.GetModule("oleacc.dll")
+            from comtypes.gen import Accessibility as acc_mod
+            oleacc = ctypes.oledll.oleacc
+            root = ctypes.POINTER(acc_mod.IAccessible)()
+            oleacc.AccessibleObjectFromWindow(wt.HWND(self.handle), wt.DWORD(0xFFFFFFFC),
+                                              ctypes.byref(acc_mod.IAccessible._iid_), ctypes.byref(root))
+
+            class IServiceProvider(IUnknown):
+                _iid_ = GUID("{6d5140c1-7436-11ce-8034-00aa006009fa}")
+                _methods_ = [comtypes.COMMETHOD([], ctypes.HRESULT, "QueryService",
+                                                (["in"], ctypes.POINTER(GUID), "guidService"),
+                                                (["in"], ctypes.POINTER(GUID), "riid"),
+                                                (["out"], ctypes.POINTER(ctypes.c_void_p), "ppv"))]
+            ia2 = GUID("{E89F726E-C4F4-4c19-BB19-B647D7FA8478}")
+            try:
+                sp = root.QueryInterface(IServiceProvider)
+                sp.QueryService(ia2, ia2)
+            except Exception:
+                pass  # 查询本身就是触发条件, 返回值无所谓
+        except Exception as exc:
+            LOG.debug("无障碍预热失败: %s", exc)
+        # 等 Chromium 把树建起来
+        for _ in range(8):
+            try:
+                if len(self.window.descendants()) > 50:
+                    _ACCESSIBILITY_PRIMED = True
+                    return
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+    # ---- 控件定位 ----
+    def _picker_button(self):
+        buttons = [c for c in self.window.descendants(control_type="Button")
+                   if PICKER_NAME_RE.match(c.element_info.name or "")]
+        return buttons[-1] if buttons else None
+
+    def _menu(self):
+        for c in self.window.descendants(control_type="Menu"):
+            if c.element_info.name == MENU_NAME:
+                return c
+        return None
+
+    def _read_position(self) -> tuple[str, int, int] | None:
+        for c in self.window.descendants(control_type="Text"):
+            m = POSITION_RE.search(c.element_info.name or "")
+            if m:
+                return m.group(1), int(m.group(2)), int(m.group(3))
+        return None
+
+    def _find(self, control_type: str, name: str):
+        for c in self.window.descendants(control_type=control_type):
+            if c.element_info.name == name:
+                return c
+        return None
+
+    def _fast_checkbox(self):
+        for c in self.window.descendants(control_type="CheckBox"):
+            if FAST_CHECKBOX_RE.match(c.element_info.name or ""):
+                return c
+        return None
+
+    @staticmethod
+    def _fast_state(box) -> bool | None:
+        if box is None:
+            return None
+        try:
+            return box.get_toggle_state() == 1
+        except Exception:
+            return (box.element_info.name or "") == FAST_ON_NAME
+
+    # ---- 前台与点击安全 ----
+    def _bring_to_front(self) -> None:
+        """点击是按屏幕坐标发的, 被别的窗口(截图工具/终端)盖住就会点错。
+        先记住原前台窗口, 把 Codex 拉到前台; 操作结束后由 _restore_front 还回去。"""
+        import ctypes
+        user32 = ctypes.windll.user32
+        if getattr(self, "_prev_front", None) is None:
+            self._prev_front = user32.GetForegroundWindow()
+        if user32.IsIconic(self.handle):
+            user32.ShowWindow(self.handle, 9)  # SW_RESTORE
+        try:
+            self.window.set_focus()
+        except Exception:
+            user32.SetForegroundWindow(self.handle)
+        time.sleep(0.25)
+
+    def _restore_front(self) -> None:
+        import ctypes
+        prev = getattr(self, "_prev_front", None)
+        self._prev_front = None
+        if prev and prev != self.handle and ctypes.windll.user32.IsWindow(prev):
+            try:
+                ctypes.windll.user32.SetForegroundWindow(prev)
+            except Exception:
+                pass
+
+    def _point_owned_by_us(self, x: int, y: int) -> bool:
+        import ctypes
+        import ctypes.wintypes as wt
+        user32 = ctypes.windll.user32
+        h = user32.WindowFromPoint(wt.POINT(x, y))
+        return user32.GetAncestor(h, 2) == self.handle
+
+    # ---- 菜单开关 ----
+    def open_menu(self) -> bool:
+        # 残留的菜单(例如上次误入模型子菜单)先关掉, 保证从主菜单开始
+        if self._menu():
+            self.close_menu()
+        button = self._picker_button()
+        if button is None:
+            LOG.info("未找到选择器按钮")
+            return False
+        import ctypes
+        import ctypes.wintypes as wt
+        user32 = ctypes.windll.user32
+        rect = button.element_info.rectangle
+        cx, cy = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+        if not self._point_owned_by_us(cx, cy):
+            self._bring_to_front()
+            if not self._point_owned_by_us(cx, cy):
+                LOG.info("选择器按钮被其它窗口遮挡, 放弃点击")
+                return False
+        pt = wt.POINT()
+        try:
+            user32.GetCursorPos(ctypes.byref(pt))
+        except Exception:
+            pt = None
+        button.click_input()
+        if pt is not None:
+            try:
+                user32.SetCursorPos(pt.x, pt.y)
+            except Exception:
+                pass
+        for _ in range(10):
+            if self._menu():
+                return True
+            time.sleep(0.15)
+        return False
+
+    def close_menu(self) -> None:
+        """连按 ESC 直到菜单(含模型子菜单)全部关闭, 最多 3 次; 然后把前台窗口还给用户。"""
+        try:
+            for _ in range(3):
+                if not self._menu():
+                    return
+                self.window.type_keys("{ESC}", set_foreground=False)
+                time.sleep(0.3)
+        finally:
+            self._restore_front()
+
+    # ---- 读取 ----
+    def read_state(self) -> dict | None:
+        """返回 {"effort": str|None, "fast": bool|None, "label": str}; 会短暂打开菜单。"""
+        if not self.open_menu():
+            return None
+        try:
+            pos = self._read_position()
+            effort = None
+            label = ""
+            if pos:
+                label, index, total = pos
+                if 1 <= index <= len(EFFORT_ORDER):
+                    effort = EFFORT_ORDER[index - 1]
+            fast = self._fast_state(self._fast_checkbox())
+            return {"effort": effort, "fast": fast, "label": label}
+        finally:
+            self.close_menu()
+
+    # ---- 写入 ----
+    def set_effort(self, effort: str) -> bool:
+        effort = (effort or "").strip().lower()
+        effort = EFFORT_ALIASES.get(effort, effort)
+        if effort not in EFFORT_ORDER:
+            return False
+        target = EFFORT_ORDER.index(effort) + 1
+        if not self.open_menu():
+            return False
+        try:
+            item = self._find("MenuItem", STRENGTH_ITEM)
+            if item is None:
+                return False
+            try:
+                item.set_focus()
+            except Exception:
+                pass
+            time.sleep(0.2)
+            for _ in range(8):
+                pos = self._read_position()
+                if not pos:
+                    return False
+                _, index, _ = pos
+                if index == target:
+                    return True
+                self.window.type_keys("{RIGHT}" if target > index else "{LEFT}",
+                                      set_foreground=False)
+                time.sleep(0.3)
+                after = self._read_position()
+                if after is None:
+                    # 最右档不可达时 RIGHT 会把焦点带进"选择模型"子菜单
+                    LOG.info("强度档位 %d 不可达 (焦点离开强度项), 已回退", target)
+                    return False
+                if after[1] == index:
+                    LOG.info("强度档位 %d 不可达 (停在 %d)", target, index)
+                    return False
+            return False
+        finally:
+            self.close_menu()
+
+    def set_fast(self, on: bool) -> bool:
+        if not self.open_menu():
+            return False
+        try:
+            box = self._fast_checkbox()
+            if box is None:
+                return False
+            if self._fast_state(box) == bool(on):
+                return True
+            box.click_input()
+            time.sleep(0.5)
+            # 点击后勾选框会改名重建, 重新查找再核对
+            return self._fast_state(self._fast_checkbox()) == bool(on)
+        finally:
+            self.close_menu()
+
+
+    # ---- 听写 (语音对话) ----
+    # 空闲: 输入框右侧 Button "听写"; 听写中: "取消听写" / "停止听写" / "转录并发送"。
+    def _composer_button(self, name: str):
+        for c in self.window.descendants(control_type="Button"):
+            if c.element_info.name == name:
+                return c
+        return None
+
+    def _click_button(self, button) -> bool:
+        rect = button.element_info.rectangle
+        cx, cy = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+        if not self._point_owned_by_us(cx, cy):
+            self._bring_to_front()
+            if not self._point_owned_by_us(cx, cy):
+                LOG.info("按钮 %r 被其它窗口遮挡, 放弃点击", button.element_info.name)
+                return False
+        import ctypes
+        import ctypes.wintypes as wt
+        pt = wt.POINT()
+        ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+        button.click_input()
+        try:
+            ctypes.windll.user32.SetCursorPos(pt.x, pt.y)
+        except Exception:
+            pass
+        return True
+
+    def dictation_state(self) -> bool | None:
+        """True 听写中, False 空闲, None 找不到输入框按钮。"""
+        if self._composer_button("停止听写") is not None:
+            return True
+        if self._composer_button("听写") is not None:
+            return False
+        return None
+
+    def set_dictation(self, action: str) -> tuple[bool, bool | None]:
+        """action: start / send / cancel / toggle。返回 (成功, 结束后是否在听写)。"""
+        state = self.dictation_state()
+        if state is None:
+            return False, None
+        if action == "toggle":
+            action = "send" if state else "start"
+        try:
+            if action == "start":
+                if state:
+                    return True, True
+                button = self._composer_button("听写")
+            elif action == "send":
+                if not state:
+                    return True, False
+                button = self._composer_button("转录并发送")
+            elif action == "cancel":
+                if not state:
+                    return True, False
+                button = self._composer_button("取消听写")
+            else:
+                return False, state
+            if button is None or not self._click_button(button):
+                return False, state
+            # 等输入框那排按钮切换完成
+            want = action == "start"
+            for _ in range(12):
+                time.sleep(0.25)
+                now = self.dictation_state()
+                if now == want:
+                    return True, now
+            return False, self.dictation_state()
+        finally:
+            self._restore_front()
+
+
+def apply_dictation(action: str) -> tuple[bool, bool | None]:
+    picker = DesktopPicker()
+    if not picker.connect():
+        return False, None
+    return picker.set_dictation(action)
+
+
+def apply_effort(effort: str) -> bool:
+    """给上位机用的一次性入口: 找窗口 -> 改强度 -> 关菜单。找不到窗口返回 False。"""
+    picker = DesktopPicker()
+    if not picker.connect():
+        return False
+    return picker.set_effort(effort)
+
+
+def apply_fast(on: bool) -> bool:
+    picker = DesktopPicker()
+    if not picker.connect():
+        return False
+    return picker.set_fast(on)
+
+
+def read_state() -> dict | None:
+    picker = DesktopPicker()
+    if not picker.connect():
+        return None
+    return picker.read_state()
+
+
+def diagnose() -> dict:
+    """分步自检: 窗口 -> 无障碍树规模 -> 选择器按钮 -> 打开菜单 -> 读取状态。"""
+    report: dict = {"available": available()}
+    if not report["available"]:
+        return report
+    picker = DesktopPicker()
+    report["window"] = picker.connect()
+    if not report["window"]:
+        return report
+    try:
+        report["descendants"] = len(picker.window.descendants())
+    except Exception as exc:
+        report["descendants_error"] = f"{type(exc).__name__}: {str(exc)[:80]}"
+        return report
+    button = picker._picker_button()
+    report["picker_button"] = button.element_info.name if button is not None else None
+    if button is None:
+        return report
+    try:
+        report["state"] = picker.read_state()
+    except Exception as exc:
+        report["state_error"] = f"{type(exc).__name__}: {str(exc)[:80]}"
+    finally:
+        picker.close_menu()
+    return report
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    argv = sys.argv[1:]
+    if not argv or argv[0] == "read":
+        print(read_state())
+    elif argv[0] == "effort" and len(argv) > 1:
+        print("ok" if apply_effort(argv[1]) else "fail")
+    elif argv[0] == "fast" and len(argv) > 1:
+        print("ok" if apply_fast(argv[1].lower() in ("1", "on", "true")) else "fail")
+    elif argv[0] == "dictation" and len(argv) > 1:
+        print(apply_dictation(argv[1]))
+    else:
+        print("用法: codex_desktop_ui.py read | effort <level> | fast on|off")

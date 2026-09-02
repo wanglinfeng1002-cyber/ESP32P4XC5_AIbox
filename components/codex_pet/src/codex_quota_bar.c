@@ -2,24 +2,38 @@
 
 #include "codex_quota_bar.h"
 
-#define QBAR_H 8
-#define QBAR_SHINE_W 36
+#define QBAR_H 12
+#define QBAR_SHINE_W 44
 #define QBAR_FILL_ANIM_MS 700
 #define QBAR_SHINE_ANIM_MS 900
-/* 加速模式常驻特效: 高光循环扫过 + 几粒光点以不同速度漂移。 */
+/* 常驻特效: 高光循环扫过 + 几粒光点以不同速度漂移; 速度随能量档位缩放。 */
 #define QBAR_BOOST_SWEEP_DELAY_MS 1400
 #define QBAR_DOT_COUNT 3
-#define QBAR_DOT_SIZE 3
+#define QBAR_DOT_SIZE 4
+#define QBAR_ENERGY_MAX 4
 
 typedef struct {
     lv_obj_t *shine;
     lv_obj_t *dots[QBAR_DOT_COUNT];
     int32_t fill_w;
-    bool boost;
+    int value;
+    int level;   /* 0 静态, 1..4 越高越快, 4 = 狂暴配色 */
+    bool fast;
 } qbar_ctx_t;
 
 static const uint32_t DOT_PERIOD_MS[QBAR_DOT_COUNT] = {2600, 3400, 4300};
-static const int32_t DOT_Y[QBAR_DOT_COUNT] = {1, QBAR_H - QBAR_DOT_SIZE - 1, 2};
+static const int32_t DOT_Y[QBAR_DOT_COUNT] = {2, QBAR_H - QBAR_DOT_SIZE - 2, 4};
+/* 各档速度系数 (千分比): 时长 = 基准 × 系数 / 1000。0 表示不做常驻动效。 */
+static const uint16_t LEVEL_SPEED_PERMILLE[QBAR_ENERGY_MAX + 1] = {0, 1600, 1000, 650, 380};
+
+static uint32_t scaled_ms(const qbar_ctx_t *ctx, uint32_t base_ms) {
+    uint32_t permille = LEVEL_SPEED_PERMILLE[ctx->level < 0 ? 0 :
+                        (ctx->level > QBAR_ENERGY_MAX ? QBAR_ENERGY_MAX : ctx->level)];
+    if (permille == 0) permille = 1000;
+    if (ctx->fast) permille = permille * 3 / 4;  /* 倍速再快 25% */
+    uint32_t ms = base_ms * permille / 1000;
+    return ms < 220 ? 220 : ms;
+}
 
 static void obj_x_cb(void *var, int32_t v) {
     lv_obj_set_x((lv_obj_t *)var, v);
@@ -59,8 +73,8 @@ static void start_boost_anims(qbar_ctx_t *ctx) {
     lv_anim_set_var(&a, ctx->shine);
     lv_anim_set_exec_cb(&a, obj_x_cb);
     lv_anim_set_values(&a, -QBAR_SHINE_W, ctx->fill_w);
-    lv_anim_set_duration(&a, QBAR_SHINE_ANIM_MS);
-    lv_anim_set_repeat_delay(&a, QBAR_BOOST_SWEEP_DELAY_MS);
+    lv_anim_set_duration(&a, scaled_ms(ctx, QBAR_SHINE_ANIM_MS));
+    lv_anim_set_repeat_delay(&a, scaled_ms(ctx, QBAR_BOOST_SWEEP_DELAY_MS));
     lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
     lv_anim_start(&a);
@@ -76,18 +90,23 @@ static void start_boost_anims(qbar_ctx_t *ctx) {
         lv_anim_set_exec_cb(&d, obj_x_cb);
         /* 各粒起点错开, 避免同时从左边缘出发 */
         lv_anim_set_values(&d, 0, span);
-        lv_anim_set_duration(&d, DOT_PERIOD_MS[i]);
-        lv_anim_set_delay(&d, (uint32_t)i * 500u);
+        lv_anim_set_duration(&d, scaled_ms(ctx, DOT_PERIOD_MS[i]));
+        lv_anim_set_delay(&d, scaled_ms(ctx, (uint32_t)i * 500u));
         lv_anim_set_repeat_count(&d, LV_ANIM_REPEAT_INFINITE);
         lv_anim_set_path_cb(&d, lv_anim_path_linear);
         lv_anim_start(&d);
     }
 }
 
-/* 剩余量档位配色: >50 蓝, 20~50 琥珀, <=20 红, 与低额度提示音阈值一致。 */
+/* 剩余量档位配色: >50 蓝, 20~50 琥珀, <=20 红, 与低额度提示音阈值一致;
+ * 能量 Ultra 档时无视剩余量, 用红→品红的狂暴配色。 */
 static void apply_level_colors(lv_obj_t *bar, int value) {
+    const qbar_ctx_t *ctx = lv_obj_get_user_data(bar);
     uint32_t start, end;
-    if (value <= 20) {
+    if (ctx && ctx->level >= QBAR_ENERGY_MAX) {
+        start = 0xEF4444;
+        end = 0xD946EF;
+    } else if (value <= 20) {
         start = 0xEF4444;
         end = 0xF87171;
     } else if (value <= 50) {
@@ -122,6 +141,7 @@ lv_obj_t *codex_quota_bar_create(lv_obj_t *parent) {
      * 作为 bar 的子对象会被裁剪在轨道内; 扫动终点不越过填充区。 */
     qbar_ctx_t *ctx = lv_malloc_zeroed(sizeof(*ctx));
     if (!ctx) return bar;
+    ctx->value = 100;
 
     lv_obj_t *shine = lv_obj_create(bar);
     lv_obj_remove_style_all(shine);
@@ -158,9 +178,10 @@ void codex_quota_bar_set_value(lv_obj_t *bar, int value) {
 
     qbar_ctx_t *ctx = lv_obj_get_user_data(bar);
     if (!ctx) return;
+    ctx->value = value;
     lv_obj_update_layout(bar);
     ctx->fill_w = lv_obj_get_width(bar) * value / 100;
-    if (ctx->boost) {
+    if (ctx->level > 0) {
         start_boost_anims(ctx);
         return;
     }
@@ -181,12 +202,17 @@ void codex_quota_bar_set_value(lv_obj_t *bar, int value) {
     lv_anim_start(&a);
 }
 
-void codex_quota_bar_set_boost(lv_obj_t *bar, bool on) {
+void codex_quota_bar_set_energy(lv_obj_t *bar, int level, bool fast) {
     if (!bar) return;
     qbar_ctx_t *ctx = lv_obj_get_user_data(bar);
-    if (!ctx || ctx->boost == on) return;
-    ctx->boost = on;
-    if (on) {
+    if (!ctx) return;
+    if (level < 0) level = 0;
+    if (level > QBAR_ENERGY_MAX) level = QBAR_ENERGY_MAX;
+    if (ctx->level == level && ctx->fast == fast) return;
+    ctx->level = level;
+    ctx->fast = fast;
+    apply_level_colors(bar, ctx->value);
+    if (level > 0) {
         start_boost_anims(ctx);
     } else {
         stop_boost_anims(ctx);

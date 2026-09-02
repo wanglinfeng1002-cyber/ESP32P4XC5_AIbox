@@ -41,10 +41,15 @@
  *                                       不同时标签显示 "高→中"。
  *
  *   推理强度切换应答 (板端点击强度标签后, 上位机写完 config.toml 回复):
- *     effort_set       { type, ok, effort, error }
+ *     effort_set       { type, ok, effort, desktop, error }
  *                       ok=true 时板端把标签定格为 effort; 失败则回退并提示。
+ *                       ok 以 Desktop 选择器是否真的改变为准 (desktop=true);
+ *                       Desktop 没运行时只写 config 也算 ok, 此时 desktop=false。
+ *                       板端 5 秒未收到应答会自动回退待定态。
  *   倍速切换应答:
  *     fast_set         { type, ok, on, error }
+ *   听写(语音对话)应答: 板端点 logo 后上位机点 Desktop 的"听写"/"转录并发送"
+ *     dictation_set    { type, ok, on, error }   on=true 正在听写
  *
  *   宠物形象 (设备端本地内置):
  *     pet_avatar       { type, avatar }
@@ -58,6 +63,7 @@
  *     version_mismatch { type, v, board_v, pc_v }    // 收到的事件 v 与本机不一致
  *     set_effort       { type, effort }              // 用户点击强度标签, 请求切换
  *     set_fast         { type, on }                  // 用户点击倍速标签, 请求开关
+ *     set_dictation    { type, action }              // 用户点 logo: toggle = 空闲则开始听写, 听写中则转录并发送
  *
  * 板端接收行上限 LINE_BUF_SIZE (32768), 超过会丢整行并打 warning.
  */
@@ -85,7 +91,8 @@ typedef struct {
     lv_obj_t *plan_label;         /* 标题旁订阅徽章, 收到 plan 前隐藏 */
     lv_obj_t *session_model_label;
     lv_obj_t *session_effort_label;
-    lv_obj_t *fast_label;         /* 倍速开关标签 (1.0/1.5 倍速), 可点击 */
+    lv_obj_t *fast_icon;          /* 倍速闪电图标 (lv_image), 可点击, recolor 表示状态 */
+    lv_obj_t *logo_icon;          /* 左上角 logo (lv_image), 听写中红色呼吸 */
     /* 短窗口行显示/隐藏时切换额度卡紧凑档并让宠物避让, 由 main.c 实现。 */
     void (*set_dual_quota)(bool dual);
 } codex_link_ui_t;
@@ -102,6 +109,9 @@ void codex_link_cycle_effort(void);
 
 /* 触摸倍速标签: 向上位机发 set_fast 切换 service_tier, 收到应答后定格. */
 void codex_link_toggle_fast(void);
+
+/* 触摸左上角 logo: 空闲时让 Desktop 开始听写, 听写中则转录并发送. */
+void codex_link_toggle_dictation(void);
 
 #ifdef __cplusplus
 }
