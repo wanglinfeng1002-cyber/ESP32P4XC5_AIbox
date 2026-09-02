@@ -54,6 +54,7 @@ echo "正在复制 Codex Pet macOS 上位机..."
 mkdir -p "$INSTALL_DIR"
 cp "$SOURCE_DIR/codex_host_ui.py" "$INSTALL_DIR/codex_host_ui.py"
 cp "$SOURCE_DIR/codex_tail.py" "$INSTALL_DIR/codex_tail.py"
+cp "$SOURCE_DIR/codex_desktop_mac.py" "$INSTALL_DIR/codex_desktop_mac.py"
 cp "$SOURCE_DIR/requirements-host.txt" "$INSTALL_DIR/requirements-host.txt"
 
 if [[ -x "$VENV_PYTHON" ]] && ! python_has_tkinter "$VENV_PYTHON"; then

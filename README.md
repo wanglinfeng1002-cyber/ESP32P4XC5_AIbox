@@ -80,7 +80,7 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 
 ## 触摸切换推理强度
 
-点击额度卡顶行的"强度 X"标签，按 低 → 中 → 高 → 极高 循环：板端发 `set_effort {effort}`，标签先显示"强度 X…"待定态；上位机把 `model_reasoning_effort` 写入 `~/.codex/config.toml` 顶层（临时文件 + 原子替换，其余内容不动），回 `effort_set {ok, effort, error}`，板端据此定格或回退并播放提示音。5 秒内未应答允许重试。
+点击额度卡顶行的"强度 X"标签，按 低 → 中 → 高 → 极高 循环：板端发 `set_effort {effort}`，标签先显示"强度 X…"待定态；上位机把 `model_reasoning_effort` 写入 `~/.codex/config.toml` 顶层（临时文件 + 原子替换，其余内容不动），回 `effort_set {ok, effort, error}`，板端据此定格或回退并播放提示音。15 秒内未应答允许重试，覆盖首次无障碍树初始化和听写转录的最长等待时间。
 
 生效语义：改的是 Codex 的默认值，对之后新开的会话或新一轮生效；正在运行的 turn 不受影响，Desktop 里手动选过的强度会覆盖该默认值。标签始终以 `turn_context` 实际生效的值为准：已写入的默认值与当前 turn 不同时显示为"强度 高→中"，新一轮按新值启动后恢复单值。循环切换从已写入的默认值继续。
 
@@ -98,9 +98,11 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 
 点左上角 ChatGPT logo：板端发 `set_dictation {action:"toggle"}`，上位机用 UI Automation 点 Desktop 输入框旁的**"听写"**按钮开始语音输入；再点一次 logo 则点**"转录并发送"**，说过的话转成文字直接发出成为新一轮对话。听写中 Desktop 那排按钮变为"取消听写 / 停止听写 / 转录并发送"，上位机按此判定状态并回 `dictation_set {ok, on}`；板端听写中把 logo 染红呼吸、开始/结束各有提示音。此功能只有 Windows 的 UI 自动化路径，没有 config 兜底。
 
-**应答语义**：`effort_set` / `fast_set` 的 `ok` 以 Desktop 选择器是否真的改变为准——Desktop 在运行但自动化失败（被遮挡、控件没找到）回 `ok=false`，板端回退并播错误音；Desktop 没运行（或 macOS）时只写 config 也算 `ok=true`，并附 `desktop=false`。板端所有待定态都有 1 秒看门狗，5 秒没应答自动回退。USB 发送不完整时重试 3 次，仍不完整则把剩余字节放回队首下次继续，不会丢半条命令。
+**应答语义**：`effort_set` / `fast_set` 的 `ok` 以 Desktop 选择器是否真的改变为准——Desktop 在运行但自动化失败（被遮挡、控件没找到）回 `ok=false`，同时把刚写入的 config 恢复为旧值，板端回退并播错误音；Desktop 没运行时只写 config 也算 `ok=true`，并附 `desktop=false`。macOS 若检测到 Desktop 正在运行但没有实时自动化能力，则明确失败并回滚，避免屏幕与电脑显示不一致。板端所有待定态都有 1 秒看门狗，15 秒没应答自动回退。USB 发送不完整时重试 3 次，仍不完整则把剩余字节放回队首下次继续，不会丢半条命令。
 
-**macOS 现状**：`codex_desktop_ui.py` 只支持 Windows（UI Automation），Mac 上位机目前只能写 config.toml，不能操控正在运行的 Desktop；要做需要用 macOS Accessibility（pyobjc/AppleScript）另写一套。
+**macOS**：`tools/codex_desktop_mac.py` 用 Accessibility API 实现与 Windows 对等的接口（`available / DesktopPicker / apply_dictation / diagnose`），上位机按平台由 `desktop_backend()` 选择后端。原理：给 Codex 应用元素设 `AXManualAccessibility=true` 让 Chromium 建 AX 树（对应 Windows 的 IAccessible2 查询），按 AXRole/标题找"选择强度"按钮、菜单里的 AXCheckBox/AXMenuItem 与"听写/转录并发送"按钮，用 `AXPress` 代替鼠标点击，方向键通过 `CGEventPostToPid` 只发给 Codex 进程（不抢前台、不动鼠标）。前置条件是给运行上位机的 python 授予"辅助功能"权限，首次调用会弹系统提示；未授权时退回只写 config。**该模块按 Chromium/Electron 的 AX 行为编写，尚未在 Mac 上实测**：请先执行 `python3 codex_desktop_mac.py dump` 导出实际控件树核对名字，`python3 codex_desktop_mac.py read` 输出分步诊断。依赖 `pyobjc-framework-Cocoa/ApplicationServices/Quartz`（requirements-host.txt 的 darwin 条件），U 盘 `Mac/install.command` 会一并复制并安装。
+
+**后台日志**：上位机自行维护 `~/.codex_pet_host/logs/host.log`，单文件上限 8 MiB、最多保留 3 个历史文件；PM2 的标准输出改送系统空设备，避免双重持有同一日志文件和长期运行后无限增长。
 
 ## 设备重启与消息补发
 
@@ -210,5 +212,5 @@ python tools\build_pet_assets.py --format package --pets codex seedy
 - 动态素材：协议 v4、素材协议 v2 实测 613.3 KiB 高清素材首次上传 2.467～2.483 秒，A/B 已缓存素材复用 47 ms；Dewey 与 Fireball 两次真实擦写后连续动画无 Guru、panic 或 WDT，硬件复位可从槽 A 恢复 Dewey 57 帧 `96x104` I8 素材。
 - 社区形象：2026-08-09 已移除 GUGUGAGA、ikunchick 和 Usagi，改为安装 Snoopy & Woodstock、Lucky Cat 和 Azukisan；三个网站 V2 包均通过 8×11、1536×2288 与透明度校验，设备 CPET 包已逐个真实上传和切换，硬件复位可从素材分区恢复 `snoopy-woodstock` 57 帧素材。
 - USB MSC：4 MiB `assets.bin` 已解包校验，根目录、`Mac/`、`Windows/` 内共 13 个文件，文件大小和 SHA-256 与 `usb_driver_disk/` 源文件全部一致。
-- 上位机成品：协议 v4 `CodexPetHost.exe` 大小 13,419,909 字节，归档内包含 8 个 CPET v2 素材包；2026-08-11 构建产物与 PM2 部署副本 SHA-256 均为 `03681CC72C4CAEA9ECCEE43E5A31C2F553E91D9BFCB2F2AB8B9D998C71C7388B`。2026-08-09 实测旧上位机仍保存 `snoopy-woodstock` 时，PM2 新版启动后以 Codex Desktop 的 `custom:azukisan` 为准，连接设备至完成缓存切换共 2 秒；运行期间设置变化每 0.5 秒检查一次。
+- 上位机成品：当前协议 v5，归档内包含 8 个 CPET v2 素材包。Windows 打包排除了 pywinauto/comtypes 的测试模块和 Linux 后端；2026-09-02 本地验证生成的 `CodexPetHost.exe` 为 23,780,089 字节，SHA-256 为 `CBC29657F5CD4F93E65DEAF5C7E5C76AA45A6D9486CF11E049B4AD62C3153BA7`。该值用于核对本次构建产物，重新构建后应重新计算。2026-08-09 实测旧上位机仍保存 `snoopy-woodstock` 时，PM2 新版启动后以 Codex Desktop 的 `custom:azukisan` 为准，连接设备至完成缓存切换共 2 秒；运行期间设置变化每 0.5 秒检查一次。
 - 屏幕方向与颜色、实际触摸坐标、左右喇叭出声效果仍需人工观察或操作确认；不能仅凭初始化日志判定物理效果。

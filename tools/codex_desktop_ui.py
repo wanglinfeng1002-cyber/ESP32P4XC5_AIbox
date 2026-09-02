@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import re
+import subprocess
 import sys
 import time
 
@@ -28,9 +29,9 @@ LOG = logging.getLogger("codex_desktop_ui")
 # Desktop 菜单 5 档 (轻度/标准/深度/极高/Ultra); 第 5 档运行时 id 是 ultra, xhigh 为旧名
 EFFORT_ORDER = ("minimal", "low", "medium", "high", "ultra")
 EFFORT_ALIASES = {"xhigh": "ultra", "max": "ultra"}
-# 按钮可访问名要么是 "选择强度", 要么是 "<版本> <模型名> <档位文案>" 三段式;
-# 档位文案随版本/档位变化 (轻度/标准/深度/极高/最高...), 不写死。
-PICKER_NAME_RE = re.compile(r"^(选择强度|\d+(\.\d+)? \S+ \S+)$")
+# 按钮可访问名要么是 "选择强度"，要么以版本号开头、档位文案结尾；模型名
+# 可能由多个单词组成（例如 "5.3 Codex Spark 极高"），不能按固定三段解析。
+PICKER_NAME_RE = re.compile(r"^(?:选择强度|\d+(?:\.\d+)?(?:\s+\S+){2,})$")
 POSITION_RE = re.compile(r"(.+?)，第 (\d+) 项，共 (\d+) 项")
 MENU_NAME = "选择强度"
 STRENGTH_ITEM = "强度"
@@ -51,6 +52,21 @@ def available() -> bool:
         return True
     except ImportError:
         return False
+
+
+def desktop_process_running() -> bool:
+    """窗口暂时不可访问时，区分 Desktop 未启动与自动化定位失败。"""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq ChatGPT.exe", "/NH"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and "chatgpt.exe" in result.stdout.lower()
 
 
 class DesktopPicker:

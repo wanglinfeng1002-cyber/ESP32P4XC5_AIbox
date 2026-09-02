@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import queue
 import shutil
@@ -22,6 +23,7 @@ import time
 import tkinter as tk
 import traceback
 from pathlib import Path
+from logging.handlers import RotatingFileHandler
 from tkinter import messagebox, scrolledtext, ttk
 
 import codex_tail
@@ -39,6 +41,8 @@ HOST_INSTALLED_EXE = HOST_BIN_DIR / (
 )
 HOST_LOG_DIR = HOST_STATE_DIR / "logs"
 HOST_LOG_PATH = HOST_LOG_DIR / "host.log"
+HOST_LOG_MAX_BYTES = 8 * 1024 * 1024
+HOST_LOG_BACKUP_COUNT = 3
 # 最近一次见到的设备 boot_id 落盘: 上位机自身重启后再次收到同一 boot_id 的
 # hello 时不能再补发, 否则设备端未清空的消息中心会追加重复卡片。
 LAST_BOOT_ID_PATH = HOST_STATE_DIR / "last_boot_id"
@@ -379,6 +383,21 @@ class HostConnectionLost(RuntimeError):
     """串口短暂断开；worker 保持运行并等待设备重新枚举。"""
 
 
+def desktop_backend():
+    """按平台返回 Desktop 自动化模块: Windows=codex_desktop_ui (UI Automation),
+    macOS=codex_desktop_mac (Accessibility API); 其它平台或缺依赖返回 None。
+    两个模块对外接口一致 (available/DesktopPicker/apply_dictation/diagnose)。"""
+    name = "codex_desktop_ui" if sys.platform.startswith("win") else (
+        "codex_desktop_mac" if sys.platform == "darwin" else None)
+    if name is None:
+        return None
+    try:
+        module = __import__(name)
+    except ImportError:
+        return None
+    return module if module.available() else None
+
+
 class HostWorker(threading.Thread):
     def __init__(
         self,
@@ -600,6 +619,7 @@ class HostWorker(threading.Thread):
     def handle_set_fast(self, ser, event: dict) -> None:
         """屏幕触摸切换倍速: 写 config.toml service_tier 后回 fast_set 应答。"""
         on = bool(event.get("on"))
+        previous = codex_tail.read_codex_config_top().get("service_tier")
         try:
             codex_tail.set_codex_fast_mode(on)
         except OSError as exc:
@@ -608,7 +628,13 @@ class HostWorker(threading.Thread):
         else:
             desktop = self.drive_desktop("fast", on)
             self.log(f"倍速已写入 config.toml: {'priority' if on else 'default'}，Desktop: {desktop}")
-            ok = desktop != "failed"
+            ok = desktop not in {"failed", "unsupported"}
+            if not ok:
+                try:
+                    codex_tail.restore_codex_config_value("service_tier", previous)
+                    self.log("Desktop 未完成倍速切换，已恢复原配置")
+                except OSError as exc:
+                    self.log(f"倍速配置回滚失败: {exc}")
             reply = {"type": "fast_set", "ok": ok, "on": on,
                      "desktop": desktop == "synced",
                      "error": "" if ok else "Desktop 加速开关未能切换"}
@@ -725,20 +751,20 @@ class HostWorker(threading.Thread):
         """用 UI 自动化把切换真正作用到 Codex Desktop 正在开的窗口 (仅 Windows)。
 
         Desktop 不监视 config.toml, 只有它自己的选择器变了下一条消息才会用新值。
-        返回三态: "synced" 选择器已改; "failed" Desktop 在运行但没改成 (要向设备
-        报失败, 否则屏幕显示切换成功而电脑没变); "absent" 非 Windows / 缺模块 /
-        Desktop 没运行, 此时只写 config 是合理结果。"""
-        try:
-            import codex_desktop_ui
-        except ImportError:
-            self.log("Desktop 自动化模块缺失 (codex_desktop_ui), 只写 config")
-            return "absent"
-        if not codex_desktop_ui.available():
+        返回四态: "synced" 选择器已改; "failed" Desktop 在运行但没改成;
+        "unsupported" 平台暂不支持实时控制; "absent" Desktop 没运行，此时只写
+        config 是合理结果。"""
+        backend = desktop_backend()
+        if backend is None:
+            self.log("当前平台没有可用的 Desktop 自动化后端, 只写 config")
             return "absent"
         started = time.time()
         try:
-            picker = codex_desktop_ui.DesktopPicker()
+            picker = backend.DesktopPicker()
             if not picker.connect():
+                if backend.desktop_process_running():
+                    self.log("Desktop 正在运行但窗口不可访问")
+                    return "failed"
                 self.log("Desktop 未运行, 只写 config")
                 return "absent"
             if what == "effort":
@@ -756,10 +782,10 @@ class HostWorker(threading.Thread):
         action = str(event.get("action") or "toggle")
         ok, on = False, None
         try:
-            import codex_desktop_ui
-            if codex_desktop_ui.available():
+            backend = desktop_backend()
+            if backend is not None:
                 started = time.time()
-                ok, on = codex_desktop_ui.apply_dictation(action)
+                ok, on = backend.apply_dictation(action)
                 self.log(f"Desktop 听写 {action}: {'成功' if ok else '失败'} on={on} ({time.time() - started:.1f}s)")
             else:
                 self.log("Desktop 听写: 当前系统不支持 UI 自动化")
@@ -778,6 +804,7 @@ class HostWorker(threading.Thread):
 
         只改默认值, 对之后新开的会话/新一轮生效; 当前正在跑的 turn 不受影响。"""
         requested = str(event.get("effort") or "")
+        previous = codex_tail.read_codex_config_top().get("model_reasoning_effort")
         try:
             effort = codex_tail.set_codex_reasoning_effort(requested)
         except (ValueError, OSError) as exc:
@@ -787,7 +814,14 @@ class HostWorker(threading.Thread):
         else:
             desktop = self.drive_desktop("effort", effort)
             self.log(f"推理强度已写入 config.toml: {effort}，Desktop: {desktop}")
-            ok = desktop != "failed"
+            ok = desktop not in {"failed", "unsupported"}
+            if not ok:
+                try:
+                    codex_tail.restore_codex_config_value(
+                        "model_reasoning_effort", previous)
+                    self.log("Desktop 未完成强度切换，已恢复原配置")
+                except OSError as exc:
+                    self.log(f"强度配置回滚失败: {exc}")
             reply = {"type": "effort_set", "ok": ok, "effort": effort,
                      "desktop": desktop == "synced",
                      "error": "" if ok else "Desktop 选择器未能切换"}
@@ -1243,6 +1277,21 @@ def ensure_pm2() -> tuple[str, dict]:
     return pm2, env
 
 
+def macos_codex_desktop_running() -> bool:
+    """判断 macOS Codex/ChatGPT Desktop 是否正在运行。"""
+    if sys.platform != "darwin":
+        return False
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", r"/(Codex|ChatGPT)\.app/Contents/MacOS/"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
 def _pid_parent(pid: int) -> int | None:
     """返回 pid 的父进程 PID, 取不到返回 None. 用于判断当前 headless 是否是 pm2 子进程."""
     if pid <= 0:
@@ -1391,6 +1440,7 @@ def write_pm2_ecosystem(exe_override: Path | None = None,
     args = extra_args + ["--headless"]
     args_json = ", ".join(json.dumps(a) for a in args)
     root = cwd_override or tool_root()
+    null_log = "NUL" if sys.platform.startswith("win") else "/dev/null"
     # autorestart 保留为 true 让进程异常退出时自动拉起;
     # min_uptime=10000 + max_restarts=10: 10s 内连续退出超过 10 次就停止重启, 避免端口/锁冲突时的风暴;
     # exp_backoff_restart_delay: 失败时退避到 10s, 给 OS 释放端口/锁的时间.
@@ -1409,8 +1459,8 @@ def write_pm2_ecosystem(exe_override: Path | None = None,
       restart_delay: 2000,
       exp_backoff_restart_delay: 200,
       kill_timeout: 4000,
-      out_file: {json.dumps(str(HOST_LOG_PATH))},
-      error_file: {json.dumps(str(HOST_LOG_PATH))},
+      out_file: {json.dumps(null_log)},
+      error_file: {json.dumps(null_log)},
       merge_logs: true,
       env: {{
         PYTHONUTF8: "1",
@@ -1640,11 +1690,86 @@ def install_background_host() -> str:
     return f"{autostart}，后台同步已由 PM2 托管"
 
 
-def run_headless() -> int:
+class _LineLogStream:
+    """把 print/traceback 按行送入 RotatingFileHandler。"""
+
+    def __init__(self, logger: logging.Logger, level: int) -> None:
+        self.logger = logger
+        self.level = level
+        self.buffer = ""
+
+    def write(self, value: str) -> int:
+        text = str(value or "")
+        self.buffer += text
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            if line:
+                self.logger.log(self.level, line)
+        return len(text)
+
+    def flush(self) -> None:
+        if self.buffer:
+            self.logger.log(self.level, self.buffer)
+            self.buffer = ""
+
+
+def compact_oversized_host_log() -> None:
+    """首次启用轮转时只保留旧日志尾部，避免把历史超大文件整体留作备份。"""
+    try:
+        size = HOST_LOG_PATH.stat().st_size
+    except OSError:
+        return
+    if size <= HOST_LOG_MAX_BYTES:
+        return
+    marker = "[日志轮转] 已丢弃过旧日志，仅保留最近内容。\n".encode("utf-8")
+    keep_bytes = max(1, HOST_LOG_MAX_BYTES - len(marker))
+    temp = HOST_LOG_PATH.with_suffix(".log.compact.tmp")
+    try:
+        with HOST_LOG_PATH.open("rb") as source:
+            source.seek(-keep_bytes, os.SEEK_END)
+            tail = source.read()
+        newline = tail.find(b"\n")
+        if newline >= 0:
+            tail = tail[newline + 1:]
+        with temp.open("wb") as output:
+            output.write(marker)
+            output.write(tail)
+        os.replace(temp, HOST_LOG_PATH)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def configure_headless_log() -> tuple[_LineLogStream, _LineLogStream, RotatingFileHandler]:
+    """后台日志固定为 8 MiB × 4，避免常驻运行无限占用磁盘。"""
     HOST_LOG_DIR.mkdir(parents=True, exist_ok=True)
-    with HOST_LOG_PATH.open("a", encoding="utf-8", buffering=1) as log:
-        sys.stdout = log
-        sys.stderr = log
+    compact_oversized_host_log()
+    logger = logging.getLogger("codex_pet_host_file")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    for old_handler in list(logger.handlers):
+        old_handler.close()
+        logger.removeHandler(old_handler)
+    handler = RotatingFileHandler(
+        HOST_LOG_PATH,
+        maxBytes=HOST_LOG_MAX_BYTES,
+        backupCount=HOST_LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(handler)
+    return (_LineLogStream(logger, logging.INFO),
+            _LineLogStream(logger, logging.ERROR), handler)
+
+
+def run_headless() -> int:
+    stdout_before, stderr_before = sys.stdout, sys.stderr
+    stdout_log, stderr_log, handler = configure_headless_log()
+    sys.stdout = stdout_log
+    sys.stderr = stderr_log
+    try:
         print(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] 静默后台启动")
         print(f"工作目录: {tool_root()}")
         print(f"命令: {format_cmd_for_log([str(host_python_path()), str(host_script_path()), '--headless'])}")
@@ -1675,6 +1800,12 @@ def run_headless() -> int:
             worker.join(timeout=2.0)
             print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 静默后台退出")
         return exit_code
+    finally:
+        stdout_log.flush()
+        stderr_log.flush()
+        handler.close()
+        sys.stdout = stdout_before
+        sys.stderr = stderr_before
 
 
 class InstallerApp:
@@ -2194,8 +2325,11 @@ def _run_self_test_body() -> int:
     print("最新 token_count:", json.dumps(token_event, ensure_ascii=False))
     # Desktop 选择器自动化 (Windows): 打包后的 exe 也要能加载 pywinauto/comtypes
     try:
-        import codex_desktop_ui
-        print("Desktop 自动化:", json.dumps(codex_desktop_ui.diagnose(), ensure_ascii=False))
+        backend = desktop_backend()
+        if backend is None:
+            print("Desktop 自动化: 当前平台不可用 (Windows 需 pywinauto, macOS 需 pyobjc)")
+        else:
+            print(f"Desktop 自动化 ({backend.__name__}):", json.dumps(backend.diagnose(), ensure_ascii=False))
     except Exception as exc:
         print(f"Desktop 自动化: 异常 {type(exc).__name__}: {exc}")
     return 0
