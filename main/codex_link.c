@@ -35,7 +35,7 @@ extern void codex_demo_stop(void);
 static const char *TAG = "codex_link";
 
 #define LINE_BUF_SIZE 32768
-#define CODEX_LINK_PROTOCOL_VERSION 4
+#define CODEX_LINK_PROTOCOL_VERSION 5
 #define CODEX_AVATAR_PROTOCOL_VERSION 2
 #define CODEX_USB_TOTAL_LEN \
     (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_MSC_DESC_LEN)
@@ -124,12 +124,17 @@ typedef struct {
     char *avatar_id;
     char *primary_reset;
     char *secondary_reset;
+    char *plan;
+    char *session_model;
+    char *session_effort;
+    int session_tps_tenths;   /* 输出 token/秒 * 10, 负值 = 未知 */
     bool change_state;
     bool add_card;
     bool show_bubble;
     bool hide_bubble;
     bool stop_demo;
     bool update_usage;
+    bool update_session;
     bool update_avatar;
     bool builtin_avatar;
     bool reload_avatar_asset;
@@ -238,6 +243,20 @@ static const char *weekly_reset_from_raw(const ui_event_t *ev) {
     return ev->secondary_percent >= 0 ? ev->secondary_reset : ev->primary_reset;
 }
 
+/* 订阅套餐 ID 映射为徽章文案, 未知套餐原样显示。 */
+static const char *plan_display_name(const char *plan) {
+    if (!plan || !plan[0]) return "";
+    if (strcmp(plan, "plus") == 0) return "Plus";
+    if (strcmp(plan, "pro") == 0) return "Pro";
+    if (strcmp(plan, "prolite") == 0) return "Pro";
+    if (strcmp(plan, "free") == 0) return "Free";
+    if (strcmp(plan, "team") == 0) return "Team";
+    if (strcmp(plan, "business") == 0) return "Business";
+    if (strcmp(plan, "enterprise") == 0) return "Enterprise";
+    if (strcmp(plan, "edu") == 0) return "Edu";
+    return plan;
+}
+
 static void update_usage(const ui_event_t *ev) {
     if (!ev->update_usage) return;
 
@@ -247,7 +266,7 @@ static void update_usage(const ui_event_t *ev) {
         lv_label_set_text(s_ui.token_total_label, tokens);
     }
 
-    /* 新版账号只有一周窗口时数据位于 primary；旧版双窗口优先取 secondary。 */
+    /* 一周额度优先取 secondary；单窗口账号的周额度落在 primary。 */
     int weekly_raw = weekly_percent_from_raw(ev->primary_percent,
                                              ev->secondary_percent);
     const char *weekly_reset = weekly_reset_from_raw(ev);
@@ -263,8 +282,80 @@ static void update_usage(const ui_event_t *ev) {
             lv_label_set_text(s_ui.weekly_reset_label, weekly_reset);
         }
     }
-    ESP_LOGI(TAG, "📊 一周用量 UI 已刷新 total=%s weekly=%d%%/%s",
-             tokens, weekly_raw, weekly_reset ? weekly_reset : "--");
+
+    /* 双窗口才有 5 小时额度: primary=5小时, secondary=1周。单窗口时隐藏,
+     * 让周额度格独占整行。 */
+    bool five_known = ev->primary_percent >= 0 && ev->secondary_percent >= 0;
+    if (s_ui.five_quota_cell) {
+        if (five_known) {
+            int five = clamp_percent(ev->primary_percent);
+            lv_obj_clear_flag(s_ui.five_quota_cell, LV_OBJ_FLAG_HIDDEN);
+            if (s_ui.five_quota_bar) {
+                lv_bar_set_value(s_ui.five_quota_bar, five, LV_ANIM_ON);
+            }
+            if (s_ui.five_quota_label) {
+                lv_label_set_text_fmt(s_ui.five_quota_label, "%d%%", five);
+            }
+            if (s_ui.five_reset_label && ev->primary_reset) {
+                lv_label_set_text(s_ui.five_reset_label, ev->primary_reset);
+            }
+        } else {
+            lv_obj_add_flag(s_ui.five_quota_cell, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    if (s_ui.plan_label && ev->plan && ev->plan[0]) {
+        lv_label_set_text(s_ui.plan_label, plan_display_name(ev->plan));
+        lv_obj_clear_flag(lv_obj_get_parent(s_ui.plan_label),
+                          LV_OBJ_FLAG_HIDDEN);
+    }
+    ESP_LOGI(TAG, "📊 用量 UI 已刷新 total=%s weekly=%d%%/%s five=%d%%/%s plan=%s",
+             tokens, weekly_raw, weekly_reset ? weekly_reset : "--",
+             five_known ? ev->primary_percent : -1,
+             five_known && ev->primary_reset ? ev->primary_reset : "--",
+             ev->plan && ev->plan[0] ? ev->plan : "--");
+}
+
+/* 推理强度统一成短标签, 免得 "medium" 把 88px 的 label 挤成省略号。 */
+static const char *effort_label(const char *effort) {
+    if (!effort || !effort[0]) return "--";
+    if (strcmp(effort, "minimal") == 0) return "最低";
+    if (strcmp(effort, "low") == 0) return "低";
+    if (strcmp(effort, "medium") == 0) return "中";
+    if (strcmp(effort, "high") == 0) return "高";
+    if (strcmp(effort, "xhigh") == 0) return "极高";
+    return effort;
+}
+
+static void update_session(const ui_event_t *ev) {
+    if (!ev->update_session) return;
+
+    if (s_ui.session_model_label && ev->session_model) {
+        lv_label_set_text(s_ui.session_model_label, ev->session_model);
+    }
+    if (s_ui.session_effort_label) {
+        lv_label_set_text_fmt(s_ui.session_effort_label, "强度 %s",
+                              effort_label(ev->session_effort));
+    }
+    if (s_ui.session_speed_label) {
+        if (ev->session_tps_tenths >= 0) {
+            lv_label_set_text_fmt(s_ui.session_speed_label, "%d.%d t/s",
+                                  ev->session_tps_tenths / 10,
+                                  ev->session_tps_tenths % 10);
+        } else {
+            lv_label_set_text(s_ui.session_speed_label, "-- t/s");
+        }
+    }
+    if (ev->session_tps_tenths >= 0) {
+        ESP_LOGI(TAG, "🧠 会话状态已刷新 model=%s effort=%s tps=%d.%d",
+                 ev->session_model ? ev->session_model : "--",
+                 effort_label(ev->session_effort),
+                 ev->session_tps_tenths / 10, ev->session_tps_tenths % 10);
+    } else {
+        ESP_LOGI(TAG, "🧠 会话状态已刷新 model=%s effort=%s tps=未知",
+                 ev->session_model ? ev->session_model : "--",
+                 effort_label(ev->session_effort));
+    }
 }
 
 static void update_avatar(const ui_event_t *ev) {
@@ -299,6 +390,9 @@ static void free_ui_event(ui_event_t *ev) {
     if (ev->project_icon) lv_free(ev->project_icon);
     if (ev->primary_reset) lv_free(ev->primary_reset);
     if (ev->secondary_reset) lv_free(ev->secondary_reset);
+    if (ev->plan) lv_free(ev->plan);
+    if (ev->session_model) lv_free(ev->session_model);
+    if (ev->session_effort) lv_free(ev->session_effort);
     lv_free(ev);
 }
 
@@ -308,6 +402,7 @@ static void apply_ui_event(void *arg) {
 
     if (ev->stop_demo) codex_demo_stop();
     update_usage(ev);
+    update_session(ev);
     update_avatar(ev);
 
     if (ev->change_state && s_ui.pet) {
@@ -466,7 +561,8 @@ static void send_avatar_status(void) {
 static void post_usage_event(int64_t total_tokens, int primary_percent,
                              int secondary_percent,
                              const char *primary_reset,
-                             const char *secondary_reset) {
+                             const char *secondary_reset,
+                             const char *plan) {
     ui_event_t *ev = lv_malloc_zeroed(sizeof(*ev));
     if (!ev) {
         ESP_LOGE(TAG, "❌ Token 事件内存分配失败");
@@ -479,12 +575,32 @@ static void post_usage_event(int64_t total_tokens, int primary_percent,
     ev->secondary_percent = secondary_percent;
     ev->primary_reset = dup_lv_text(primary_reset ? primary_reset : "--");
     ev->secondary_reset = dup_lv_text(secondary_reset ? secondary_reset : "--");
+    ev->plan = dup_lv_text(plan);
     ev->update_usage = true;
     ESP_LOGI(TAG, "📊 用量同步 total=%" PRId64 " primary=%d%%/%s secondary=%d%%/%s",
              total_tokens, primary_percent, primary_reset ? primary_reset : "--",
              secondary_percent, secondary_reset ? secondary_reset : "--");
 
     post_event_async(ev, "Token");
+}
+
+static void post_session_event(const char *model, const char *effort,
+                               int tps_tenths) {
+    ui_event_t *ev = lv_malloc_zeroed(sizeof(*ev));
+    if (!ev) {
+        ESP_LOGE(TAG, "❌ 会话状态事件内存分配失败");
+        return;
+    }
+
+    ev->kind = CODEX_FEED_TASK_DONE;
+    ev->session_model = dup_lv_text(model && model[0] ? model : "--");
+    ev->session_effort = dup_lv_text(effort);
+    ev->session_tps_tenths = tps_tenths;
+    ev->update_session = true;
+    ESP_LOGI(TAG, "🧠 会话状态同步 model=%s effort=%s tps_tenths=%d",
+             model ? model : "--", effort ? effort : "--", tps_tenths);
+
+    post_event_async(ev, "会话状态");
 }
 
 static int json_number_or(const cJSON *root, const char *name, int fallback) {
@@ -574,7 +690,8 @@ static void handle_line(const char *line) {
                          primary_percent,
                          secondary_percent,
                          json_string_or(root, "primary_reset", "--"),
-                         json_string_or(root, "secondary_reset", "--"));
+                         json_string_or(root, "secondary_reset", "--"),
+                         json_string_or(root, "plan", NULL));
         play_quota_alert_if_needed(primary_percent, secondary_percent);
     }
 
@@ -634,6 +751,11 @@ static void handle_line(const char *line) {
                       project_icon, project_color);
     } else if (strcmp(t, "token_count") == 0) {
         // 用量快照已在上方统一处理
+    } else if (strcmp(t, "session_status") == 0) {
+        /* tps 用一位小数传输, 板端不做浮点格式化。 */
+        post_session_event(json_string_or(root, "model", NULL),
+                           json_string_or(root, "effort", NULL),
+                           json_number_or(root, "tps_tenths", -1));
     } else if (strcmp(t, "pet_avatar") == 0) {
         codex_sound_play(CODEX_SOUND_AVATAR);
         post_avatar_event(

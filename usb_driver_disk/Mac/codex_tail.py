@@ -9,6 +9,7 @@
 
 支持的事件 → P4 端协议:
     user_message    → {type: user_message, text} 只更新宠物任务卡
+    turn_context    → {type: session_status, model, effort, tps_tenths}
     reasoning       → {type: reasoning, text}      只更新宠物任务卡
     function_call   → {type: function_call, text}  只更新宠物任务卡
     tool_result     → {type: tool_result, text}    只更新宠物任务卡
@@ -82,7 +83,7 @@ STATE_DB = CODEX_HOME / "state_5.sqlite"
 CODEX_CONFIG = CODEX_HOME / "config.toml"
 CODEX_USB_VID = 0x303A
 CODEX_USB_PID = 0x4001
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 AVATAR_PROTOCOL_VERSION = 2
 PET_PACKAGE_MAGIC = b"CPET"
 PET_PACKAGE_VERSION = 2
@@ -142,6 +143,7 @@ USAGE_FIELDS = (
     "secondary_percent",
     "primary_reset",
     "secondary_reset",
+    "plan",
 )
 
 # 状态气泡渐进参数: 只用于 reasoning/function_call 等短状态文本。
@@ -650,15 +652,54 @@ def _windows_running_codex_candidates() -> list[Path]:
     return [Path(line.strip()) for line in completed.stdout.splitlines() if line.strip()]
 
 
+# VS Code Codex 扩展按平台分目录发布，扩展名和内层三元组都不一样。
+_VSCODE_CODEX_GLOBS: dict[str, tuple[str, ...]] = {
+    "win32": ("openai.chatgpt-*-win32-x64/bin/windows-x86_64/codex.exe",),
+    "darwin": (
+        "openai.chatgpt-*-darwin-arm64/bin/aarch64-apple-darwin/codex",
+        "openai.chatgpt-*-darwin-x64/bin/x86_64-apple-darwin/codex",
+    ),
+    "linux": (
+        "openai.chatgpt-*-linux-x64/bin/x86_64-unknown-linux-musl/codex",
+        "openai.chatgpt-*-linux-arm64/bin/aarch64-unknown-linux-musl/codex",
+    ),
+}
+
+
+def _vscode_codex_globs() -> tuple[str, ...]:
+    if sys.platform.startswith("win"):
+        return _VSCODE_CODEX_GLOBS["win32"]
+    if sys.platform == "darwin":
+        return _VSCODE_CODEX_GLOBS["darwin"]
+    return _VSCODE_CODEX_GLOBS["linux"]
+
+
 def _vscode_codex_candidates() -> list[Path]:
     """查找 VS Code Codex 扩展自带的 app-server，作为桌面版之外的后备。"""
     extension_root = Path.home() / ".vscode" / "extensions"
-    try:
-        candidates = list(extension_root.glob(
-            "openai.chatgpt-*-win32-x64/bin/windows-x86_64/codex.exe"
-        ))
-    except OSError:
+    candidates: list[Path] = []
+    for pattern in _vscode_codex_globs():
+        try:
+            candidates.extend(extension_root.glob(pattern))
+        except OSError:
+            continue
+    return candidates
+
+
+def _macos_codex_app_candidates() -> list[Path]:
+    """macOS 上 Codex Desktop 装成 .app，可执行文件不在 PATH 里。"""
+    if sys.platform != "darwin":
         return []
+    roots = (
+        Path("/Applications"),
+        Path.home() / "Applications",
+    )
+    candidates: list[Path] = []
+    for root in roots:
+        for app in ("Codex.app", "ChatGPT.app"):
+            bundle = root / app / "Contents" / "Resources"
+            candidates.append(bundle / "codex")
+            candidates.append(bundle / "app" / "resources" / "codex")
     return candidates
 
 
@@ -683,6 +724,10 @@ def _codex_app_server_candidates() -> list[Path]:
         if not any(path.is_file() for path in appx):
             candidates.extend(_windows_running_codex_candidates())
 
+    mac_app = _macos_codex_app_candidates()
+    mac_app.sort(key=_path_sort_mtime, reverse=True)
+    candidates.extend(mac_app)
+
     vscode = _vscode_codex_candidates()
     vscode.sort(key=_path_sort_mtime, reverse=True)
     candidates.extend(vscode)
@@ -697,7 +742,8 @@ def _codex_app_server_candidates() -> list[Path]:
 
     cache_dir = Path.home() / ".codex_pet_host" / "runtime"
     try:
-        cached = list(cache_dir.glob("codex-app-server*.exe"))
+        cached = [path for path in cache_dir.glob("codex-app-server*")
+                  if path.is_file()]
     except OSError:
         cached = []
     cached.sort(key=_path_sort_mtime, reverse=True)
@@ -875,7 +921,8 @@ def _prune_codex_app_server_cache(active: Path) -> None:
     """新版本验证成功后只保留当前与一个后备版本，避免升级缓存持续膨胀。"""
     cache_dir = Path.home() / ".codex_pet_host" / "runtime"
     try:
-        cached = list(cache_dir.glob("codex-app-server*.exe"))
+        cached = [path for path in cache_dir.glob("codex-app-server*")
+                  if path.is_file()]
     except OSError:
         return
     cached.sort(key=_path_sort_mtime, reverse=True)
@@ -918,8 +965,28 @@ def _app_server_request_rate_limits(timeout_seconds: float = 12.0) -> dict | Non
     return None
 
 
+def _remaining_and_reset(window: dict | None) -> tuple[int, str] | None:
+    """把官方窗口对象转成 (剩余百分比, 重置时间标签)."""
+    if not isinstance(window, dict) or window.get("usedPercent") is None:
+        return None
+    try:
+        used_percent = float(window.get("usedPercent"))
+    except (TypeError, ValueError):
+        return None
+    remaining = max(0, min(100, int(round(100 - used_percent))))
+    reset = reset_label({
+        "resets_at": window.get("resetsAt"),
+        "window_minutes": window.get("windowDurationMins"),
+    })
+    return remaining, reset
+
+
 def _account_weekly_event_from_result(result: dict) -> dict | None:
-    """只接收 limitId=codex 且窗口为 10080 分钟的账号周额度。"""
+    """只接收 limitId=codex 的账号额度。
+
+    周窗口(10080 分钟)放 secondary(固件优先取 secondary 当周额度);
+    Plus 等套餐的账号级限额还有一个 5 小时(300 分钟)短窗口, 放 primary。
+    prolite/pro 只有周窗口, primary 保持未知, 固件自动隐藏 5 小时格。"""
     by_limit_id = result.get("rateLimitsByLimitId") or {}
     limits = by_limit_id.get("codex")
     if not isinstance(limits, dict):
@@ -930,6 +997,7 @@ def _account_weekly_event_from_result(result: dict) -> dict | None:
         return None
 
     weekly = None
+    short = None
     for name in ("primary", "secondary"):
         candidate = limits.get(name)
         if not isinstance(candidate, dict):
@@ -940,25 +1008,20 @@ def _account_weekly_event_from_result(result: dict) -> dict | None:
             continue
         if window_minutes == CODEX_WEEKLY_WINDOW_MINUTES:
             weekly = candidate
-            break
-    if weekly is None or weekly.get("usedPercent") is None:
+        elif 0 < window_minutes < CODEX_WEEKLY_WINDOW_MINUTES:
+            short = candidate
+    weekly_parsed = _remaining_and_reset(weekly)
+    if weekly_parsed is None:
         return None
-    try:
-        used_percent = float(weekly.get("usedPercent"))
-    except (TypeError, ValueError):
-        return None
-    remaining = max(0, min(100, int(round(100 - used_percent))))
-    reset = reset_label({
-        "resets_at": weekly.get("resetsAt"),
-        "window_minutes": weekly.get("windowDurationMins"),
-    })
+    short_parsed = _remaining_and_reset(short)
     return {
         "type": "token_count",
         "total_tokens": 0,
-        "primary_percent": remaining,
-        "secondary_percent": PERCENT_UNKNOWN,
-        "primary_reset": reset,
-        "secondary_reset": "--",
+        "primary_percent": short_parsed[0] if short_parsed else PERCENT_UNKNOWN,
+        "secondary_percent": weekly_parsed[0],
+        "primary_reset": short_parsed[1] if short_parsed else "--",
+        "secondary_reset": weekly_parsed[1],
+        "plan": str(limits.get("planType") or ""),
         "_limit_id": "codex",
         "_limit_name": str(limits.get("limitName") or "Codex Weekly"),
     }
@@ -1153,6 +1216,7 @@ def token_event_key(event: dict) -> tuple:
         int(event.get("secondary_percent") or 0),
         str(event.get("primary_reset") or ""),
         str(event.get("secondary_reset") or ""),
+        str(event.get("plan") or ""),
     )
 
 
@@ -1222,6 +1286,155 @@ def cumulative_tokens_from_state(fallback: int = 0) -> int:
     value = int(row[0] or fallback)
     _CUMULATIVE_TOKENS_CACHE = (now, value)
     return value
+
+
+# 会话状态: 模型 / 推理强度来自 turn_context, 输出速度由 token_count 增量推算.
+# 空闲超过这个秒数就认为不是同一次连续输出, 重新取基准而不是算出一个虚低的均速.
+SESSION_SPEED_IDLE_GAP_SECONDS = 300.0
+# tok/s 变化小于这个幅度不重发, 避免把 CDC 和屏幕刷成抖动的数字.
+SESSION_SPEED_MIN_DELTA_TENTHS = 5
+# 工具调用期间不产出 token 但时间在走, 单次采样会被拉到个位数.
+# 用指数平滑压掉这种毛刺, 新样本权重 0.4 大约相当于 4 次采样的窗口.
+SESSION_SPEED_SMOOTHING = 0.4
+
+
+class SessionStatusTracker:
+    """跟踪当前会话的模型、推理强度和输出 tok/s，按需生成 session_status 事件。"""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.model = ""
+        self.effort = ""
+        self.tps_tenths = -1
+        self._smoothed: float | None = None
+        self._baseline: tuple[float, int] | None = None
+        self._sent: tuple[str, str, int] | None = None
+
+    def _observe_turn_context(self, raw: dict) -> bool:
+        payload = raw.get("payload") or {}
+        model = str(payload.get("model") or "")
+        mode = payload.get("collaboration_mode") or {}
+        settings = mode.get("settings") or {}
+        if not model:
+            model = str(settings.get("model") or "")
+        effort = str(settings.get("reasoning_effort") or
+                     payload.get("reasoning_effort") or "")
+        changed = False
+        if model and model != self.model:
+            self.model = model
+            changed = True
+        if effort != self.effort:
+            self.effort = effort
+            changed = True
+        return changed
+
+    def _observe_token_count(self, raw: dict) -> bool:
+        payload = raw.get("payload") or {}
+        info = payload.get("info") or {}
+        total = info.get("total_token_usage") or {}
+        try:
+            output_tokens = int(total.get("output_tokens") or 0)
+        except (TypeError, ValueError):
+            return False
+        now = event_sort_time(raw, 0.0)
+        if now <= 0:
+            return False
+
+        baseline = self._baseline
+        self._baseline = (now, output_tokens)
+        if baseline is None:
+            return False
+
+        elapsed = now - baseline[0]
+        produced = output_tokens - baseline[1]
+        # 会话切换或计数回绕时 produced 会为负; 空闲太久的均速没有参考价值.
+        if produced <= 0 or elapsed <= 0 or elapsed > SESSION_SPEED_IDLE_GAP_SECONDS:
+            return False
+
+        sample = produced / elapsed
+        if self._smoothed is None:
+            self._smoothed = sample
+        else:
+            self._smoothed += SESSION_SPEED_SMOOTHING * (sample - self._smoothed)
+
+        tps_tenths = int(round(self._smoothed * 10))
+        if self.tps_tenths >= 0 and                 abs(tps_tenths - self.tps_tenths) < SESSION_SPEED_MIN_DELTA_TENTHS:
+            return False
+        self.tps_tenths = tps_tenths
+        return True
+
+    def observe(self, raw: dict,
+                project_meta: dict | None = None) -> dict | None:
+        """喂一行 rollout; 需要推送时返回 session_status 事件, 否则 None。"""
+        if not isinstance(raw, dict):
+            return None
+        kind = raw.get("type")
+        if kind == "turn_context":
+            changed = self._observe_turn_context(raw)
+        elif kind == "event_msg" and                 (raw.get("payload") or {}).get("type") == "token_count":
+            changed = self._observe_token_count(raw)
+        else:
+            return None
+        if not changed and not self.model:
+            return None
+
+        state = (self.model, self.effort, self.tps_tenths)
+        if state == self._sent:
+            return None
+        self._sent = state
+        return with_project({
+            "type": "session_status",
+            "model": self.model or "--",
+            "effort": self.effort,
+            "tps_tenths": self.tps_tenths,
+            "time": event_time_label(raw),
+            "event_id": event_id_label(raw),
+        }, project_meta)
+
+
+SESSION_STATUS = SessionStatusTracker()
+
+
+def parse_session_status(raw: dict,
+                         project_meta: dict | None = None) -> dict | None:
+    """共享跟踪器入口: codex_tail 和图形上位机走同一份会话状态。"""
+    return SESSION_STATUS.observe(raw, project_meta)
+
+
+def seed_session_status(path: Path | None,
+                        project_meta: dict | None = None) -> dict | None:
+    """切换会话时重扫整个 rollout, 让屏幕立刻显示当前模型/强度/速度。
+
+    turn_context 通常在文件开头, 不能像 token_count 那样只读尾部窗口。
+    每次会话切换只扫一遍, 之后由 tail 增量喂给同一个跟踪器。"""
+    SESSION_STATUS.reset()
+    if path is None:
+        return None
+    try:
+        f = path.open("rb")
+    except OSError:
+        return None
+    with f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                raw = json.loads(line.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                continue
+            SESSION_STATUS.observe(raw, project_meta)
+    if not SESSION_STATUS.model:
+        return None
+    return with_project({
+        "type": "session_status",
+        "model": SESSION_STATUS.model,
+        "effort": SESSION_STATUS.effort,
+        "tps_tenths": SESSION_STATUS.tps_tenths,
+        "time": event_time_label(None),
+        "event_id": f"session-status-{stable_hash(str(path)):08x}",
+    }, project_meta)
 
 
 def parse_event(raw: dict, project_meta: dict | None = None) -> dict | None:
@@ -1888,6 +2101,7 @@ def latest_token_event(*, project_meta: dict | None = None) -> dict:
             "secondary_percent": PERCENT_UNKNOWN,
             "primary_reset": "--",
             "secondary_reset": "--",
+            "plan": "",
         }
     else:
         event = dict(event)
@@ -1945,6 +2159,9 @@ def tail_loop(ser: serial.Serial) -> None:
             pos = latest.stat().st_size
             project_meta = session_project_meta(latest)
             invalidate_usage_cache()
+            status = seed_session_status(current, project_meta)
+            if status:
+                send(ser, status)
             last_token_key = None
             last_token_sync = 0.0
 
@@ -1988,6 +2205,13 @@ def tail_loop(ser: serial.Serial) -> None:
                 raw = json.loads(line.decode("utf-8", "replace"))
             except json.JSONDecodeError:
                 continue
+            status = parse_session_status(raw, project_meta)
+            if status:
+                try:
+                    send(ser, status)
+                except serial.SerialException as e:
+                    print(f"⚠️ 串口异常: {e}", file=sys.stderr)
+                    return
             ev = parse_event(raw, project_meta) or parse_response_item(raw, project_meta)
             if ev:
                 try:

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Codex 数据链路: USB CDC-ACM JSONL 协议 (v4).
+ * Codex 数据链路: USB CDC-ACM JSONL 协议 (v5).
  *
- * 每行一个完整 JSON, 顶层可携带 "v":<int> 协议版本号 (当前 = 4).
+ * 每行一个完整 JSON, 顶层可携带 "v":<int> 协议版本号 (当前 = 5).
  * 板端与 PC 双向通信, 字符集 UTF-8, 换行符 '\n' 或 '\r' 都视为帧边界.
  *
  * == PC -> 板 ==
@@ -17,9 +17,11 @@
  *
  *   用量同步 (只更新左下 Token 卡, 不动状态):
  *     token_count      { type, total_tokens, primary_percent, secondary_percent,
- *                        primary_reset, secondary_reset }
- *   新版账号只有一周额度时通常落在 primary；兼容旧版双窗口数据时优先取
- *   secondary 作为一周额度，secondary 未知时回退到 primary。
+ *                        primary_reset, secondary_reset, plan }
+ *   一周额度优先取 secondary，secondary 未知时回退到 primary。
+ *   Plus 等含 5 小时短窗口的套餐: primary=5小时, secondary=1周,
+ *   两者同时有效时额度卡显示 5 小时格; 否则 5 小时格保持隐藏。
+ *   plan 为订阅类型 (plus/pro/prolite/...), 空串或缺失时徽章不更新。
  *   任意事件可在顶层附带 total_tokens 字段, 板端会顺便刷一次用量.
  *
  *   伪打字机增量帧 (PC 端把完整 agent_message 拆成 N 帧, 只更新气泡):
@@ -27,6 +29,13 @@
  *                      role = "agent"|"thinking"|"user"|"system" 决定文字颜色;
  *                      text 一般是累积截尾文本 (约 100 字符).
  *                      不创建消息卡, 不切宠物状态, 不刷用量.
+ *
+ *   会话状态 (只更新左下额度卡顶行, 不动状态/不进消息中心):
+ *     session_status   { type, model, effort, tps }
+ *                       model  = 当前会话模型名, 例如 "gpt-5.6-sol";
+ *                       effort = 推理强度 "minimal|low|medium|high|xhigh"，
+ *                                空串表示该会话未声明;
+ *                       tps    = 最近一次采样的输出 token/秒, 负值 = 未知。
  *
  *   宠物形象 (设备端本地内置):
  *     pet_avatar       { type, avatar }
@@ -54,6 +63,14 @@ typedef struct {
     lv_obj_t *weekly_quota_bar;
     lv_obj_t *weekly_quota_label;
     lv_obj_t *weekly_reset_label;
+    lv_obj_t *five_quota_cell;    /* 5 小时格容器, 无双窗口数据时隐藏 */
+    lv_obj_t *five_quota_bar;
+    lv_obj_t *five_quota_label;
+    lv_obj_t *five_reset_label;
+    lv_obj_t *plan_label;         /* 标题旁订阅徽章, 收到 plan 前隐藏 */
+    lv_obj_t *session_model_label;
+    lv_obj_t *session_effort_label;
+    lv_obj_t *session_speed_label;
 } codex_link_ui_t;
 
 /* 横竖屏重建 UI 后刷新目标对象, 避免 USB 事件写到旧控件. */

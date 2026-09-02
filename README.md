@@ -55,6 +55,7 @@ GPIO27 INT
 | `components/esp_lcd_axs15260/` | AXS15260D LCD 与稳定触摸底层驱动 |
 | `main/boards/sila-p4c5/` | AXP2101 和 AIbox 板级引脚配置 |
 | `tools/` | Codex 会话跟踪、图形上位机、安装和自检工具 |
+| `usb_driver_disk/` | 驱动 U 盘镜像源：`Windows/` 副屏 INF/CAT/DLL，`Mac/` macOS 上位机 |
 
 ## 构建
 
@@ -68,6 +69,28 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 ```
 
 构建成功以输出包含 `Project build complete` 为准。构建成功只能证明固件可编译；烧录后仍需通过串口日志和实机确认供电、方向、颜色、触摸及左右声道。
+
+## 订阅与额度显示
+
+`token_count` 事件携带可选 `plan` 字段（`plus/pro/prolite/free/team/business/enterprise/edu`），来自官方 app-server 返回的 `planType`——auth.json 里的 JWT claim 可能过期，不用它。固件在 "Codex" 标题右侧显示徽章（`plus`→Plus、`pro`/`prolite`→Pro，未知套餐原样显示），收到 plan 前徽章隐藏。
+
+额度槽位约定（v5 起）：周窗口(10080 分钟)固定放 `secondary`，账号级短窗口(如 Plus 的 5 小时/300 分钟)放 `primary`；单窗口套餐 `primary=-1`。固件额度行是两格 flex 布局——"5 小时"格默认隐藏，`primary` 和 `secondary` 同时有效才显示，此时与"1 周"格并排各占一半；隐藏时"1 周"格自动占满整行，卡高恒定 88 像素，不挤宠物。模型专属限额（如 `codex_bengalfox`）仍然只做排除处理。
+
+## 会话状态显示
+
+上位机解析 rollout 的 `turn_context` 与 `token_count`，通过新增的 `session_status` 事件推送三个字段：
+
+| 字段 | 来源 | 说明 |
+| :--- | :--- | :--- |
+| `model` | `turn_context.payload.model`，缺失时回退 `collaboration_mode.settings.model` | 例如 `gpt-5.6-sol` |
+| `effort` | `turn_context.payload.collaboration_mode.settings.reasoning_effort` | 板端映射为 `最低/低/中/高/极高` |
+| `tps_tenths` | 相邻两次 `token_count` 的 `total_token_usage.output_tokens` 增量 ÷ 时间差 | 输出 token/秒 ×10，负值表示未知 |
+
+速度用 α=0.4 的指数平滑：工具调用期间不产出 token 但时间在走，单次采样会掉到个位数，平滑后实测区间从 3.3~49.1 收敛到 17.7~40.2。相邻两次差值小于 0.5 t/s 不重发；空闲超过 300 秒重新取基准而不是算出虚低的均速。
+
+切换会话时整扫一遍 rollout 播种（`turn_context` 在文件开头，不能像 `token_count` 那样只读尾部窗口），之后由 tail 增量喂给同一个跟踪器。设备重新枚举时上位机也会补推一次。
+
+协议版本随之从 4 升到 5，旧固件配新上位机会明确回 `version_mismatch` 并提示刷固件，而不是静默丢事件。
 
 ## 上位机
 
@@ -96,7 +119,9 @@ chmod +x tools/install_mac.sh tools/run_host_mac.command
 python tools\codex_tail.py
 ```
 
-上位机默认查找 `VID:PID=303A:4001` 的 USB CDC 设备。生成的 `dist/CodexPetHost.exe` 和 `dist/CodexPetHost` 不纳入源码分支，可分别通过 `tools/build_exe.ps1 -Clean` 和 `tools/build_exe.sh --clean` 重建。
+上位机默认查找 `VID:PID=303A:4001` 的 USB CDC 设备。macOS 使用系统自带的 CDC/MSC 驱动，不需要安装任何 INF；`Windows/` 目录里的 xfz1986 是副屏 IDD 驱动，macOS 上没有对应实现。
+
+app-server 候选路径按平台区分：Windows 走 AppX 仓库 → 运行中进程 → VS Code `win32-x64` 扩展；macOS 走 `/Applications` 与 `~/Applications` 下的 `Codex.app` / `ChatGPT.app`，再退到 VS Code 的 `darwin-arm64` / `darwin-x64` 扩展。两个 mac 安装脚本都会挑一个自带 tkinter 的 Python（Darwin 上优先 `/usr/bin/python3`），已有虚拟环境缺 tkinter 时自动重建。生成的 `dist/CodexPetHost.exe` 和 `dist/CodexPetHost` 不纳入源码分支，可分别通过 `tools/build_exe.ps1 -Clean` 和 `tools/build_exe.sh --clean` 重建。
 
 ## 动态宠物素材
 

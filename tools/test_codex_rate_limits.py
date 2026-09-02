@@ -131,8 +131,32 @@ class CodexRateLimitTest(unittest.TestCase):
         event = codex_tail._account_weekly_event_from_result(result)
         self.assertIsNotNone(event)
         assert event is not None
-        self.assertEqual(event["primary_percent"], 89)
+        # 新约定: 周额度固定在 secondary, 短窗口(此处 15 分钟)在 primary
+        self.assertEqual(event["secondary_percent"], 89)
+        self.assertEqual(event["primary_percent"], 97)
         self.assertEqual(event["_limit_id"], "codex")
+
+    def test_weekly_only_account_hides_short_window(self) -> None:
+        result = {
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "limitId": "codex",
+                    "planType": "prolite",
+                    "primary": {
+                        "usedPercent": 23,
+                        "windowDurationMins": codex_tail.CODEX_WEEKLY_WINDOW_MINUTES,
+                        "resetsAt": 1787016549,
+                    },
+                    "secondary": None,
+                }
+            }
+        }
+        event = codex_tail._account_weekly_event_from_result(result)
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event["secondary_percent"], 77)
+        self.assertEqual(event["primary_percent"], codex_tail.PERCENT_UNKNOWN)
+        self.assertEqual(event["plan"], "prolite")
 
 
 if __name__ == "__main__":

@@ -475,7 +475,8 @@ class HostWorker(threading.Thread):
             self.last_token_key = token_key
             self.last_token_sync = time.time()
         kind = "消息" if sent_event.get("type") == "agent_message" else "状态"
-        if sent_event.get("type") in {"ping", "reasoning", "function_call", "tool_result", "bubble"}:
+        if sent_event.get("type") in {"ping", "reasoning", "function_call",
+                                      "tool_result", "bubble", "session_status"}:
             return True
         self.log(f"发送{kind} " + codex_tail.event_log_summary(sent_event))
         return True
@@ -669,6 +670,9 @@ class HostWorker(threading.Thread):
             self.current_project_meta = meta
             self.log(f"当前活跃项目: {meta.get('project')} ({latest.name})")
             codex_tail.invalidate_usage_cache()
+            status = codex_tail.seed_session_status(latest, meta)
+            if status and not self.dispatch_event(ser, status):
+                return
             self.last_token_key = None
             self.last_token_sync = 0.0
 
@@ -720,6 +724,9 @@ class HostWorker(threading.Thread):
                     raw = json.loads(line.decode("utf-8", "replace"))
                 except json.JSONDecodeError:
                     continue
+                status = codex_tail.parse_session_status(raw, project_meta)
+                if status and not self.dispatch_event(ser, status):
+                    return
                 event = (codex_tail.parse_event(raw, project_meta) or
                          codex_tail.parse_response_item(raw, project_meta))
                 if event:
@@ -754,6 +761,13 @@ class HostWorker(threading.Thread):
         except (TypeError, ValueError):
             ms = codex_tail.TYPEWRITER_DEFAULT_DELAY_MS
         return max(5, ms) / 1000.0
+
+    def sync_session_status(self, ser, path) -> bool:
+        status = codex_tail.seed_session_status(
+            path, self.current_project_meta)
+        if not status:
+            return True
+        return self.dispatch_event(ser, status)
 
     def dispatch_event(self, ser, event: dict) -> bool:
         """常规事件直接发送；正式回复只进入消息中心，不再拆成状态气泡。"""
@@ -854,6 +868,9 @@ class HostWorker(threading.Thread):
                 if self.config.get("sync_token_on_start", True):
                     self.sync_token(ser, force=True)
                 self.sync_avatar(ser, force=True)
+                # 重新插拔后 self.current 可能没变, 这里补一次会话状态,
+                # 否则设备重新枚举后额度卡顶行会一直停在 "--".
+                self.sync_session_status(ser, latest)
                 if self.config.get("replay_on_start", False):
                     self.replay_events(ser, int(self.config.get("replay_last") or 0))
 
