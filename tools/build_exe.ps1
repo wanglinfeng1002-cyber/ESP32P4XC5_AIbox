@@ -71,6 +71,8 @@ $Args = @(
     "--collect-all", "pywinauto",
     "--collect-all", "comtypes",
     "--hidden-import", "tomllib",
+    "--hidden-import", "codex_desktop_ui",
+    "--hidden-import", "codex_desktop_mac",
     "--add-data", $PackageData,
     $Entry
 )

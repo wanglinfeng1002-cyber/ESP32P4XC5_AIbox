@@ -387,12 +387,15 @@ def desktop_backend():
     """按平台返回 Desktop 自动化模块: Windows=codex_desktop_ui (UI Automation),
     macOS=codex_desktop_mac (Accessibility API); 其它平台或缺依赖返回 None。
     两个模块对外接口一致 (available/DesktopPicker/apply_dictation/diagnose)。"""
-    name = "codex_desktop_ui" if sys.platform.startswith("win") else (
-        "codex_desktop_mac" if sys.platform == "darwin" else None)
-    if name is None:
-        return None
+    # 必须是静态 import 语句: PyInstaller 只收集静态分析到的模块, 动态
+    # __import__ 会导致冻结包里没有该模块, 上位机静默退化成只写 config。
     try:
-        module = __import__(name)
+        if sys.platform.startswith("win"):
+            import codex_desktop_ui as module
+        elif sys.platform == "darwin":
+            import codex_desktop_mac as module
+        else:
+            return None
     except ImportError:
         return None
     return module if module.available() else None

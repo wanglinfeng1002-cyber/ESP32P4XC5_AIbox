@@ -120,6 +120,8 @@ PYINSTALLER_ARGS=(
     --specpath "$BUILD_DIR"
     --collect-submodules "serial.tools"
     --hidden-import "tomllib"
+    --hidden-import "codex_desktop_ui"
+    --hidden-import "codex_desktop_mac"
     --add-data "$PACKAGE_DIR:assets/codex_pets/packages"
 )
 if [[ "$(uname -s)" == "Darwin" ]]; then
