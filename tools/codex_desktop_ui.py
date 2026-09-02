@@ -31,7 +31,7 @@ EFFORT_ORDER = ("minimal", "low", "medium", "high", "ultra")
 EFFORT_ALIASES = {"xhigh": "ultra", "max": "ultra"}
 # 按钮可访问名要么是 "选择强度"，要么以版本号开头、档位文案结尾；模型名
 # 可能由多个单词组成（例如 "5.3 Codex Spark 极高"），不能按固定三段解析。
-PICKER_NAME_RE = re.compile(r"^(?:选择强度|\d+(?:\.\d+)?(?:\s+\S+){2,})$")
+PICKER_NAME_RE = re.compile(r"^(?:选择强度|\d+(?:\.\d+)?(?:\s+\S+)+\s+(?:轻度|标准|深度|极高|Ultra|最低|低|中|高))$")
 POSITION_RE = re.compile(r"(.+?)，第 (\d+) 项，共 (\d+) 项")
 MENU_NAME = "选择强度"
 STRENGTH_ITEM = "强度"
@@ -80,16 +80,40 @@ class DesktopPicker:
     def connect(self) -> bool:
         if not available():
             return False
+        import ctypes
         from pywinauto import Application
         from pywinauto.findwindows import find_windows
-        handles = find_windows(title=WINDOW_TITLE, class_name=WINDOW_CLASS)
+        user32 = ctypes.windll.user32
+        # 含隐藏窗口: Desktop 收进托盘后主窗口不可见, 但进程仍在; 同名的还有
+        # 头像悬浮小窗等辅助窗口, 用"树里有选择器按钮"来辨认主窗口。
+        handles = find_windows(title=WINDOW_TITLE, class_name=WINDOW_CLASS, visible_only=False)
         if not handles:
             LOG.info("未找到 Codex Desktop 窗口")
             return False
-        self.handle = handles[0]
-        self.window = Application(backend="uia").connect(handle=self.handle).window(handle=self.handle)
-        self._prime_accessibility()
-        return True
+        # 可见的优先
+        handles.sort(key=lambda h: 0 if user32.IsWindowVisible(h) else 1)
+        for handle in handles:
+            shown_by_us = False
+            if not user32.IsWindowVisible(handle):
+                user32.ShowWindow(handle, 9)  # SW_RESTORE: 从托盘/最小化还原
+                user32.ShowWindow(handle, 5)  # SW_SHOW
+                shown_by_us = True
+                time.sleep(0.6)
+            try:
+                window = Application(backend="uia").connect(handle=handle).window(handle=handle)
+                self.handle, self.window = handle, window
+                self._prime_accessibility()
+                if self._picker_button() is not None:
+                    if shown_by_us:
+                        LOG.info("Codex Desktop 主窗口已从托盘还原")
+                    return True
+            except Exception as exc:
+                LOG.debug("窗口 %#x 不可用: %s", handle, exc)
+            if shown_by_us:
+                user32.ShowWindow(handle, 0)  # SW_HIDE: 不是主窗口, 还原成隐藏
+        self.handle, self.window = None, None
+        LOG.info("Codex Desktop 进程在跑, 但没有找到带选择器的主窗口")
+        return False
 
     def _prime_accessibility(self) -> None:
         """让 Chromium 打开完整无障碍树: 对根 IAccessible 查询 IAccessible2。"""
@@ -175,27 +199,75 @@ class DesktopPicker:
 
     # ---- 前台与点击安全 ----
     def _bring_to_front(self) -> None:
-        """点击是按屏幕坐标发的, 被别的窗口(截图工具/终端)盖住就会点错。
-        先记住原前台窗口, 把 Codex 拉到前台; 操作结束后由 _restore_front 还回去。"""
+        """点击是按屏幕坐标发的, 被别的窗口(截图工具/微信/终端)盖住就会点错。
+        先记住原前台窗口, 把 Codex 拉到前台; 操作结束后由 _restore_front 还回去。
+
+        后台进程直接 SetForegroundWindow 会被系统前台锁拒绝, 依次尝试:
+        1) 直接 SetForegroundWindow; 2) AttachThreadInput 挂到当前前台线程再切;
+        3) 都不行就临时 TOPMOST 置顶保证至少能点到。"""
         import ctypes
         user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
         if getattr(self, "_prev_front", None) is None:
             self._prev_front = user32.GetForegroundWindow()
         if user32.IsIconic(self.handle):
             user32.ShowWindow(self.handle, 9)  # SW_RESTORE
-        try:
-            self.window.set_focus()
-        except Exception:
-            user32.SetForegroundWindow(self.handle)
-        time.sleep(0.25)
+        if user32.GetForegroundWindow() == self.handle:
+            return
+        # 注意: 不能用 "轻按 ALT" 解前台锁 —— 会激活 Electron 的菜单栏, 之后的
+        # 点击被菜单栏模式吃掉, 选择器打不开。
+        user32.SetForegroundWindow(self.handle)
+        time.sleep(0.15)
+        if user32.GetForegroundWindow() == self.handle:
+            return
+        # 2) 挂到前台线程
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        my_tid = kernel32.GetCurrentThreadId()
+        if fg_tid and fg_tid != my_tid:
+            user32.AttachThreadInput(my_tid, fg_tid, True)
+            try:
+                user32.BringWindowToTop(self.handle)
+                user32.SetForegroundWindow(self.handle)
+            finally:
+                user32.AttachThreadInput(my_tid, fg_tid, False)
+            time.sleep(0.15)
+        if user32.GetForegroundWindow() == self.handle:
+            return
+        # 3) 临时置顶: 至少保证按钮不被遮挡; 操作完由 _restore_front 取消置顶
+        HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW = 0x0002, 0x0001, 0x0040
+        user32.SetWindowPos(self.handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        self._topmost_applied = True
+        time.sleep(0.15)
+
+    def _is_foreground(self) -> bool:
+        import ctypes
+        return ctypes.windll.user32.GetForegroundWindow() == self.handle
+
+    def _send_key(self, key_name: str) -> None:
+        """方向键/ESC: Codex 在前台就用 type_keys; 否则用 PostMessage 投递给
+        Codex 窗口, 绝不把按键打进当前前台的其它程序。"""
+        import ctypes
+        vk = {"{LEFT}": 0x25, "{RIGHT}": 0x27, "{ESC}": 0x1B}[key_name]
+        if self._is_foreground():
+            self.window.type_keys(key_name, set_foreground=False)
+            return
+        user32 = ctypes.windll.user32
+        user32.PostMessageW(self.handle, 0x0100, vk, 0)           # WM_KEYDOWN
+        user32.PostMessageW(self.handle, 0x0101, vk, 0xC0000000)  # WM_KEYUP
 
     def _restore_front(self) -> None:
         import ctypes
+        user32 = ctypes.windll.user32
+        if getattr(self, "_topmost_applied", False):
+            user32.SetWindowPos(self.handle, -2, 0, 0, 0, 0, 0x0002 | 0x0001)  # HWND_NOTOPMOST
+            self._topmost_applied = False
         prev = getattr(self, "_prev_front", None)
         self._prev_front = None
-        if prev and prev != self.handle and ctypes.windll.user32.IsWindow(prev):
+        if prev and prev != self.handle and user32.IsWindow(prev):
             try:
-                ctypes.windll.user32.SetForegroundWindow(prev)
+                user32.SetForegroundWindow(prev)
             except Exception:
                 pass
 
@@ -220,7 +292,9 @@ class DesktopPicker:
         user32 = ctypes.windll.user32
         rect = button.element_info.rectangle
         cx, cy = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
-        if not self._point_owned_by_us(cx, cy):
+        # 非前台窗口收到的第一下点击往往只被当作"激活", 不会真正触发按钮;
+        # 所以只要 Codex 不在前台就先拉前台, 点完没出菜单再补点一次。
+        if not self._is_foreground() or not self._point_owned_by_us(cx, cy):
             self._bring_to_front()
             if not self._point_owned_by_us(cx, cy):
                 LOG.info("选择器按钮被其它窗口遮挡, 放弃点击")
@@ -230,17 +304,22 @@ class DesktopPicker:
             user32.GetCursorPos(ctypes.byref(pt))
         except Exception:
             pt = None
-        button.click_input()
+        for attempt in range(2):
+            button.click_input()
+            for _ in range(8):
+                if self._menu():
+                    break
+                time.sleep(0.15)
+            if self._menu():
+                break
+            LOG.info("选择器点击第 %d 次未打开菜单, 重试", attempt + 1)
+            button = self._picker_button() or button
         if pt is not None:
             try:
                 user32.SetCursorPos(pt.x, pt.y)
             except Exception:
                 pass
-        for _ in range(10):
-            if self._menu():
-                return True
-            time.sleep(0.15)
-        return False
+        return self._menu() is not None
 
     def close_menu(self) -> None:
         """连按 ESC 直到菜单(含模型子菜单)全部关闭, 最多 3 次; 然后把前台窗口还给用户。"""
@@ -248,7 +327,7 @@ class DesktopPicker:
             for _ in range(3):
                 if not self._menu():
                     return
-                self.window.type_keys("{ESC}", set_foreground=False)
+                self._send_key("{ESC}")
                 time.sleep(0.3)
         finally:
             self._restore_front()
@@ -296,8 +375,7 @@ class DesktopPicker:
                 _, index, _ = pos
                 if index == target:
                     return True
-                self.window.type_keys("{RIGHT}" if target > index else "{LEFT}",
-                                      set_foreground=False)
+                self._send_key("{RIGHT}" if target > index else "{LEFT}")
                 time.sleep(0.3)
                 after = self._read_position()
                 if after is None:
@@ -339,7 +417,7 @@ class DesktopPicker:
     def _click_button(self, button) -> bool:
         rect = button.element_info.rectangle
         cx, cy = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
-        if not self._point_owned_by_us(cx, cy):
+        if not self._is_foreground() or not self._point_owned_by_us(cx, cy):
             self._bring_to_front()
             if not self._point_owned_by_us(cx, cy):
                 LOG.info("按钮 %r 被其它窗口遮挡, 放弃点击", button.element_info.name)
