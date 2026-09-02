@@ -51,7 +51,7 @@ echo "使用 Python: $BASE_PYTHON"
 
 echo "🔧 准备 Codex 宠物屏上位机环境..."
 if [[ -x "$VENV_PYTHON" ]] && ! python_has_tkinter "$VENV_PYTHON"; then
-    echo "🧹 现有虚拟环境缺少 tkinter，正在重建: $VENV"
+    echo "现有虚拟环境缺少 tkinter，正在重建: $VENV"
     rm -rf "$VENV"
 fi
 

@@ -39,6 +39,9 @@ HOST_INSTALLED_EXE = HOST_BIN_DIR / (
 )
 HOST_LOG_DIR = HOST_STATE_DIR / "logs"
 HOST_LOG_PATH = HOST_LOG_DIR / "host.log"
+# 最近一次见到的设备 boot_id 落盘: 上位机自身重启后再次收到同一 boot_id 的
+# hello 时不能再补发, 否则设备端未清空的消息中心会追加重复卡片。
+LAST_BOOT_ID_PATH = HOST_STATE_DIR / "last_boot_id"
 PM2_ECOSYSTEM_PATH = HOST_STATE_DIR / "codex_pet_host.pm2.config.cjs"
 PM2_WINDOWS_RESURRECT = HOST_STATE_DIR / "codex_pet_pm2_resurrect.cmd"
 PM2_WINDOWS_RESURRECT_VBS = HOST_STATE_DIR / "codex_pet_pm2_resurrect.vbs"
@@ -51,6 +54,10 @@ INSTANCE_LOCK_PORT = 40321
 AGENT_DEDUPE_SECONDS = 10 * 60
 AGENT_DEDUPE_LIMIT = 128
 AVATAR_CHECK_INTERVAL_SECONDS = 0.5
+# 设备重启后补发的最近回复条数。是否"重启"由 hello 里的 boot_id 判断:
+# 固件每次上电随机生成, 只在它变化时补发, 单纯重新打开串口不会重放。
+DEFAULT_HELLO_REPLAY_COUNT = 3
+
 DEFAULT_CONFIG = {
     "port": "",
     "baud": 115200,
@@ -59,11 +66,28 @@ DEFAULT_CONFIG = {
     "token_refresh_seconds": 30,
     "sync_token_on_start": True,
     "replay_on_start": False,
+    "replay_on_hello": True,
+    "hello_replay_count": DEFAULT_HELLO_REPLAY_COUNT,
     "typewriter_enabled": False,
     "typewriter_step": 14,
     "typewriter_delay_ms": 45,
     "heartbeat_seconds": 5,
 }
+
+
+def load_last_boot_id() -> int | None:
+    try:
+        return int(LAST_BOOT_ID_PATH.read_text(encoding="utf-8").strip(), 0)
+    except (OSError, ValueError):
+        return None
+
+
+def save_last_boot_id(boot_id: int) -> None:
+    try:
+        HOST_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        LAST_BOOT_ID_PATH.write_text(f"{boot_id:#010x}\n", encoding="utf-8")
+    except OSError as exc:
+        codex_tail.LOG.warning("boot_id 落盘失败: %s", exc)
 
 
 def is_frozen() -> bool:
@@ -389,6 +413,7 @@ class HostWorker(threading.Thread):
         self.last_heartbeat = 0.0
         self.connected_at = 0.0
         self.last_hello_log = 0.0
+        self.last_boot_id: int | None = load_last_boot_id()
         self.last_status_key: tuple[str, str, str] | None = None
         self.last_status_sent_at = 0.0
 
@@ -518,6 +543,18 @@ class HostWorker(threading.Thread):
                     self.log(
                         f"协议版本不匹配: PC={codex_tail.PROTOCOL_VERSION}, 设备={event.get('v')}"
                     )
+                boot_id = event.get("boot_id")
+                if isinstance(boot_id, int) and boot_id != self.last_boot_id:
+                    rebooted = self.last_boot_id is not None
+                    self.last_boot_id = boot_id
+                    save_last_boot_id(boot_id)
+                    if rebooted:
+                        self.log(f"设备已重启 (boot_id={boot_id:#010x}), 补发最近回复")
+                    self.replay_after_hello(ser)
+            elif event_type == "set_effort":
+                self.handle_set_effort(ser, event)
+            elif event_type == "set_fast":
+                self.handle_set_fast(ser, event)
             elif event_type == "version_mismatch":
                 self.log("收到设备事件 " + json.dumps(event, ensure_ascii=False))
 
@@ -528,6 +565,37 @@ class HostWorker(threading.Thread):
             return
         self.safe_send(ser, {"type": "ping"}, dedupe=False)
         self.last_heartbeat = now
+        self.sync_config_mirror(ser)
+
+    def sync_config_mirror(self, ser) -> None:
+        """Desktop 改倍速/默认强度会写 config.toml; 每次心跳镜像到屏幕。"""
+        tracker = codex_tail.SESSION_STATUS
+        if not tracker.refresh_from_config():
+            return
+        # 会话还没播种(模型未知)时不推, 否则这条会把屏幕上的模型标签刷成 "--"
+        if not tracker.model:
+            return
+        status = tracker.snapshot(
+            self.current_project_meta,
+            time_label=codex_tail.event_time_label(None),
+            event_id=f"config-mirror-{int(time.time() * 1000):x}")
+        self.dispatch_event(ser, status)
+
+    def handle_set_fast(self, ser, event: dict) -> None:
+        """屏幕触摸切换倍速: 写 config.toml service_tier 后回 fast_set 应答。"""
+        on = bool(event.get("on"))
+        try:
+            codex_tail.set_codex_fast_mode(on)
+        except OSError as exc:
+            self.log(f"倍速切换失败: {exc}")
+            reply = {"type": "fast_set", "ok": False, "on": on, "error": str(exc)}
+        else:
+            self.log(f"倍速已写入 config.toml: {'priority' if on else 'default'}")
+            reply = {"type": "fast_set", "ok": True, "on": on, "error": ""}
+        try:
+            codex_tail.write_control_event(ser, reply)
+        except (SERIAL_EXCEPTION, OSError) as exc:
+            raise HostConnectionLost(f"串口发送失败: {exc}") from exc
 
     def sync_token(self, ser, *, force: bool = False) -> None:
         event = codex_tail.latest_token_event(project_meta=self.current_project_meta)
@@ -620,6 +688,39 @@ class HostWorker(threading.Thread):
         self.last_session_scan = now
         return self.cached_sessions
 
+    def replay_after_hello(self, ser) -> None:
+        """设备 boot_id 变化(刚上电/重启, 消息中心已清空)时补发最近回复。
+
+        重启后设备端消息中心是空的, 但上位机的去重缓存仍记着这些消息, 直接
+        replay 会被 should_skip_duplicate 跳过; 因此先清空去重缓存再补发。"""
+        if not self.config.get("replay_on_hello", True):
+            return
+        count = max(1, int(self.config.get("hello_replay_count")
+                           or DEFAULT_HELLO_REPLAY_COUNT))
+        # 设备端已清空, 解除去重以便这些消息重新入消息中心
+        self.recent_agent_keys.clear()
+        self.replay_events(ser, count)
+
+    def handle_set_effort(self, ser, event: dict) -> None:
+        """屏幕触摸切换推理强度: 写 config.toml 后回 effort_set 应答。
+
+        只改默认值, 对之后新开的会话/新一轮生效; 当前正在跑的 turn 不受影响。"""
+        requested = str(event.get("effort") or "")
+        try:
+            effort = codex_tail.set_codex_reasoning_effort(requested)
+        except (ValueError, OSError) as exc:
+            self.log(f"推理强度切换失败 ({requested}): {exc}")
+            reply = {"type": "effort_set", "ok": False,
+                     "effort": requested, "error": str(exc)}
+        else:
+            self.log(f"推理强度已写入 config.toml: {effort}")
+            reply = {"type": "effort_set", "ok": True, "effort": effort,
+                     "error": ""}
+        try:
+            codex_tail.write_control_event(ser, reply)
+        except (SERIAL_EXCEPTION, OSError) as exc:
+            raise HostConnectionLost(f"串口发送失败: {exc}") from exc
+
     def replay_events(self, ser, count: int) -> None:
         events = collect_latest_agent_messages(count)
         if not events:
@@ -670,8 +771,7 @@ class HostWorker(threading.Thread):
             self.current_project_meta = meta
             self.log(f"当前活跃项目: {meta.get('project')} ({latest.name})")
             codex_tail.invalidate_usage_cache()
-            status = codex_tail.seed_session_status(latest, meta)
-            if status and not self.dispatch_event(ser, status):
+            if not self.sync_session_status(ser, latest):
                 return
             self.last_token_key = None
             self.last_token_sync = 0.0
@@ -724,9 +824,12 @@ class HostWorker(threading.Thread):
                     raw = json.loads(line.decode("utf-8", "replace"))
                 except json.JSONDecodeError:
                     continue
-                status = codex_tail.parse_session_status(raw, project_meta)
-                if status and not self.dispatch_event(ser, status):
-                    return
+                # 会话状态跟踪器只描述当前活跃会话; 其它监听文件的行不能喂进去,
+                # 否则两个会话的 output_tokens 相减会算出假速度、模型标签来回跳。
+                if path == self.current:
+                    status = codex_tail.parse_session_status(raw, project_meta)
+                    if status and not self.dispatch_event(ser, status):
+                        return
                 event = (codex_tail.parse_event(raw, project_meta) or
                          codex_tail.parse_response_item(raw, project_meta))
                 if event:
@@ -868,9 +971,9 @@ class HostWorker(threading.Thread):
                 if self.config.get("sync_token_on_start", True):
                     self.sync_token(ser, force=True)
                 self.sync_avatar(ser, force=True)
-                # 重新插拔后 self.current 可能没变, 这里补一次会话状态,
-                # 否则设备重新枚举后额度卡顶行会一直停在 "--".
-                self.sync_session_status(ser, latest)
+                # 置空让 poll_session_once 走一次会话切换分支: 重新插拔后
+                # 补发会话状态, 且整轮只整扫一次 rollout。
+                self.current = None
                 if self.config.get("replay_on_start", False):
                     self.replay_events(ser, int(self.config.get("replay_last") or 0))
 
@@ -1087,6 +1190,18 @@ def _pid_parent(pid: int) -> int | None:
                 except ValueError:
                     return None
         return None
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(
+                ["ps", "-o", "ppid=", "-p", str(pid)],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=3,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return int(result.stdout.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return None
     try:
         with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
             for line in f:
@@ -1097,29 +1212,58 @@ def _pid_parent(pid: int) -> int | None:
     return None
 
 
-def _is_pm2_child(pid: int) -> bool:
-    """粗略判 pid 是否在 pm2 daemon 的进程树里, 通过 cmdline 包含 pm2 / PM2GodDaemon."""
-    parent = _pid_parent(pid)
-    if not parent:
-        return False
+def _process_command(pid: int) -> str:
+    """读取进程命令行；macOS 使用 ps，Linux 使用 /proc，Windows 使用 WMI。"""
+    if pid <= 0:
+        return ""
     if sys.platform.startswith("win"):
         try:
             result = subprocess.run(
-                ["wmic", "process", "where", f"ProcessId={parent}", "get",
+                ["wmic", "process", "where", f"ProcessId={pid}", "get",
                  "CommandLine", "/value"],
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=3,
             )
         except (OSError, subprocess.SubprocessError):
-            return False
-        text = (result.stdout or "").lower()
-        return "pm2" in text or "godd" in text  # PM2 GodDaemon
+            return ""
+        for line in (result.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("CommandLine="):
+                return line.split("=", 1)[1].strip()
+        return ""
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(
+                ["ps", "-o", "command=", "-p", str(pid)],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return result.stdout.strip() if result.returncode == 0 else ""
     try:
-        with open(f"/proc/{parent}/cmdline", "rb") as f:
-            cmdline = f.read().decode("utf-8", "replace").lower()
-        return "pm2" in cmdline
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
     except OSError:
+        return ""
+
+
+def _is_pm2_child(pid: int) -> bool:
+    """粗略判 pid 是否在 pm2 daemon 的进程树里, 通过 cmdline 包含 pm2 / PM2GodDaemon."""
+    parent = _pid_parent(pid)
+    if not parent:
         return False
+    cmdline = _process_command(parent).lower()
+    return "pm2" in cmdline or "godd" in cmdline  # PM2 GodDaemon
+
+
+def _is_codex_pet_host_process(pid: int) -> bool:
+    """只允许终止明确属于本程序的进程，避免锁文件中的陈旧 PID 误伤其它程序。"""
+    cmdline = _process_command(pid).lower()
+    return bool(cmdline) and (
+        "codexpethost" in cmdline or
+        "codex_host_ui.py" in cmdline
+    )
 
 
 def stop_existing_background_host() -> None:
@@ -1134,6 +1278,11 @@ def stop_existing_background_host() -> None:
     # 如果这个 headless 是 PM2 当前正在托管的子进程, 不要 taskkill;
     # 让前一步的 `pm2 delete` 自然清理, 避免触发 PM2 autorestart 与后续 startOrReload 撞车.
     if _is_pm2_child(pid):
+        return
+    if (not sys.platform.startswith("win") and
+            not _is_codex_pet_host_process(pid)):
+        codex_tail.LOG.warning(
+            "忽略陈旧进程锁: pid=%d 不是 Codex Pet 上位机", pid)
         return
     if sys.platform.startswith("win"):
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=False,

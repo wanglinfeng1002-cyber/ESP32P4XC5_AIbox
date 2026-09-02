@@ -5,7 +5,7 @@
 ## 当前功能
 
 - AXS15260D 6.2 寸 MIPI-DSI 显示，物理分辨率 452×1280，应用横屏 1280×452。
-- LVGL 9.5 Codex Pet 界面，左上角使用 48x48 黑色 ChatGPT 结形标识并与消息中心标题对齐；内置 8 套兜底形象、消息中心和一周剩余额度显示，不再显示已取消的 5 小时窗口，横屏左侧宠物及其右上气泡已同步下移 16 像素。
+- LVGL 9.5 Codex Pet 界面，左上角使用 48x48 黑色 ChatGPT 结形标识并与消息中心标题对齐；内置 8 套兜底形象、消息中心、额度卡（1 周剩余 + 双窗口套餐的短窗口剩余）、订阅徽章，以及当前会话的模型 / 推理强度 / 输出速度；横屏左侧宠物及其右上气泡相对旧位置上移 24 像素。
 - USB CDC + MSC 复合设备：上位机通过 CDC 推送 Codex 事件和动态宠物素材，同时提供按 `Mac/`、`Windows/` 分类的内置工具 U 盘。
 - 独立 `pet_assets` A/B 素材分区：电脑切换形象后按 SHA-256 判断是否需要上传，完整 CRC 校验通过后热切换，传输中断继续使用旧槽。
 - AXS15260D 触摸使用 GPIO27 INT 唤醒独立任务，LVGL 回调只读取缓存；触摸与 AXP2101 复用 I2C1。
@@ -74,7 +74,29 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 
 `token_count` 事件携带可选 `plan` 字段（`plus/pro/prolite/free/team/business/enterprise/edu`），来自官方 app-server 返回的 `planType`——auth.json 里的 JWT claim 可能过期，不用它。固件在 "Codex" 标题右侧显示徽章（`plus`→Plus、`pro`/`prolite`→Pro，未知套餐原样显示），收到 plan 前徽章隐藏。
 
-额度槽位约定（v5 起）：周窗口(10080 分钟)固定放 `secondary`，账号级短窗口(如 Plus 的 5 小时/300 分钟)放 `primary`；单窗口套餐 `primary=-1`。固件额度行是两格 flex 布局——"5 小时"格默认隐藏，`primary` 和 `secondary` 同时有效才显示，此时与"1 周"格并排各占一半；隐藏时"1 周"格自动占满整行，卡高恒定 88 像素，不挤宠物。模型专属限额（如 `codex_bengalfox`）仍然只做排除处理。
+额度卡有两档布局：单窗口时内边距 12、行距 10、额度行 36 像素（文字与 8 像素进度条之间留 6 像素）；短窗口行出现时切紧凑档（10 / 8 / 32）并把宠物与气泡上提 14 像素避让，由 `codex_link_ui_t.set_dual_quota` 回调驱动。进度条是 `components/codex_pet/src/codex_quota_bar.c` 小组件：横向渐变、按剩余量变色（>50 蓝 / 20~50 琥珀 / ≤20 红，与低额度提示音阈值一致）、700 ms 缓动填充、填充到位后一道高光扫过填充区一次（不常驻动画）。
+
+额度槽位约定（v5 起）：周窗口(10080 分钟)固定放 `secondary`，账号级短窗口(如 Plus 的 5 小时/300 分钟)放 `primary`，并附 `primary_window_minutes` 说明短窗口时长；单窗口套餐 `primary=-1`。固件额度卡是三行堆叠（会话状态 / 短窗口 / 1 周），高度自适应、底部对齐；短窗口行默认隐藏，`primary` 和 `secondary` 同时有效才显示，行标题按 `primary_window_minutes` 命名（300 → "5 小时剩余"，其余按小时/分钟），不再靠固件写死。`plan` 为空串时徽章隐藏（登出/未知）。模型专属限额（如 `codex_bengalfox`）仍然只做排除处理。
+
+## 触摸切换推理强度
+
+点击额度卡顶行的"强度 X"标签，按 低 → 中 → 高 → 极高 循环：板端发 `set_effort {effort}`，标签先显示"强度 X…"待定态；上位机把 `model_reasoning_effort` 写入 `~/.codex/config.toml` 顶层（临时文件 + 原子替换，其余内容不动），回 `effort_set {ok, effort, error}`，板端据此定格或回退并播放提示音。5 秒内未应答允许重试。
+
+生效语义：改的是 Codex 的默认值，对之后新开的会话或新一轮生效；正在运行的 turn 不受影响，Desktop 里手动选过的强度会覆盖该默认值。标签始终以 `turn_context` 实际生效的值为准：已写入的默认值与当前 turn 不同时显示为"强度 高→中"，新一轮按新值启动后恢复单值。循环切换从已写入的默认值继续。
+
+## 气泡文本
+
+**文本显示不全**：气泡随文本拉伸到上限宽度（210px，受左栏宽度约束）；超过后标签在可视区内以 45 px/s 左右往返平移，两端各停 700 ms，放得下则居中不动。不用 LVGL 自带的 `SCROLL_CIRCULAR`——它会先按固定宽度换行（中文逐字可断），结果是上下滚。
+
+## 倍速开关与 Desktop 镜像
+
+会话状态行右侧原来的速度位改为**倍速开关**（`1.0 倍速` / `1.5 倍速`，对应 Codex Desktop 选择器里的闪电"加速"按钮）。Desktop 开关加速时会把 `service_tier = "priority"` 写进 config.toml，上位机每次心跳（5 秒）按 mtime 检查顶层键并随 `session_status.fast` 镜像到屏幕；同理 Desktop 改选择器的默认强度会写 `model_reasoning_effort`，随 `config_effort` 镜像，"高→中"箭头逻辑对两个方向都成立。屏幕点击倍速标签发 `set_fast {on}`，上位机写 `service_tier`（priority/default）后回 `fast_set`。加速开启时两条进度条切换为常驻特效（高光循环扫过 + 三粒光点漂移），关闭恢复静态。
+
+**Desktop 侧的限制（已实测）**：Codex Desktop 启动时读一次 config.toml，之后不再监视文件；外部改写只对终端 CLI 和 Desktop 重启后生效，Desktop 正在开的窗口、包括下一条消息，仍用它自己选择器里的值。它的 Electron 窗口不暴露可访问树（UIA/MSAA 都只有 7 个 Pane），UI 自动化也走不通。因此屏幕上的切换语义是"改默认值"，屏幕显示则始终以实际生效值为准。
+
+## 设备重启与消息补发
+
+固件每次上电随机生成 `boot_id` 随 `hello` 上报。上位机只在 `boot_id` 变化时补发最近 3 条回复（消息中心不持久化，重启后为空）；单纯重启上位机或 USB 抖动重连不会重放，避免重复卡片。
 
 ## 会话状态显示
 
@@ -85,6 +107,8 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 | `model` | `turn_context.payload.model`，缺失时回退 `collaboration_mode.settings.model` | 例如 `gpt-5.6-sol` |
 | `effort` | `turn_context.payload.collaboration_mode.settings.reasoning_effort` | 板端映射为 `最低/低/中/高/极高` |
 | `tps_tenths` | 相邻两次 `token_count` 的 `total_token_usage.output_tokens` 增量 ÷ 时间差 | 输出 token/秒 ×10，负值表示未知 |
+
+上位机只把当前活跃会话的行喂给会话状态跟踪器；其它被监听的会话文件不参与，避免两个会话的 `output_tokens` 相减得出假速度。`info` 为空的 `token_count`（只更新限额）不动速度基线。`session_status` 不附带用量快照，不会触发额度刷新或低额度提示音。
 
 速度用 α=0.4 的指数平滑：工具调用期间不产出 token 但时间在走，单次采样会掉到个位数，平滑后实测区间从 3.3~49.1 收敛到 17.7~40.2。相邻两次差值小于 0.5 t/s 不重发；空闲超过 300 秒重新取基准而不是算出虚低的均速。
 
@@ -109,7 +133,6 @@ tools\run_host_debug_windows.cmd
 macOS 入口：
 
 ```bash
-chmod +x tools/install_mac.sh tools/run_host_mac.command
 ./tools/run_host_mac.command
 ```
 
@@ -121,7 +144,19 @@ python tools\codex_tail.py
 
 上位机默认查找 `VID:PID=303A:4001` 的 USB CDC 设备。macOS 使用系统自带的 CDC/MSC 驱动，不需要安装任何 INF；`Windows/` 目录里的 xfz1986 是副屏 IDD 驱动，macOS 上没有对应实现。
 
-app-server 候选路径按平台区分：Windows 走 AppX 仓库 → 运行中进程 → VS Code `win32-x64` 扩展；macOS 走 `/Applications` 与 `~/Applications` 下的 `Codex.app` / `ChatGPT.app`，再退到 VS Code 的 `darwin-arm64` / `darwin-x64` 扩展。两个 mac 安装脚本都会挑一个自带 tkinter 的 Python（Darwin 上优先 `/usr/bin/python3`），已有虚拟环境缺 tkinter 时自动重建。生成的 `dist/CodexPetHost.exe` 和 `dist/CodexPetHost` 不纳入源码分支，可分别通过 `tools/build_exe.ps1 -Clean` 和 `tools/build_exe.sh --clean` 重建。
+app-server 候选路径按平台区分：Windows 走 AppX 仓库 → 运行中进程 → VS Code `win32-x64` 扩展；macOS 走 `/Applications` 与 `~/Applications` 下的 `Codex.app` / `ChatGPT.app`，再退到 VS Code 的 `darwin-arm64` / `darwin-x64` 扩展。两个 mac 安装脚本都会挑一个自带 tkinter 的 Python（Darwin 上优先 `/usr/bin/python3`），已有虚拟环境缺 tkinter 时自动重建。macOS 进程检查使用系统 `ps`，终止旧后台前还会核对命令行确属 Codex Pet，陈旧锁文件不会误伤复用同一 PID 的其它程序。
+
+生成的 `dist/CodexPetHost.exe` 和 `dist/CodexPetHost` 不纳入源码分支，可分别通过 `tools/build_exe.ps1 -Clean` 和 `tools/build_exe.sh --clean` 重建。Mac 本地测试包默认以 `universal2` 架构构建，并使用 PyInstaller ad-hoc 签名；如果构建 Python 不含 universal2 运行库，PyInstaller 会直接报架构不兼容，需改用 python.org 的 universal2 Python，或仅为内部测试显式设置 `MACOS_TARGET_ARCH=arm64|x86_64`。
+
+正式交付 Mac 客户前必须配置 Developer ID 与 notarytool 钥匙串凭据，并使用发布模式；该模式会执行签名、公证、票据装订和 Gatekeeper 校验，任何一步失败都会终止：
+
+```bash
+xcrun notarytool store-credentials "codex-pet-notary" \
+  --apple-id "你的 Apple ID" --team-id "TEAMID" --password "app 专用密码"
+export MACOS_CODESIGN_IDENTITY="Developer ID Application: 公司名 (TEAMID)"
+export MACOS_NOTARY_PROFILE="codex-pet-notary"
+./tools/build_exe.sh --release
+```
 
 ## 动态宠物素材
 

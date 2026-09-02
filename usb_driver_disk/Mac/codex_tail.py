@@ -9,18 +9,25 @@
 
 支持的事件 → P4 端协议:
     user_message    → {type: user_message, text} 只更新宠物任务卡
-    turn_context    → {type: session_status, model, effort, tps_tenths}
     reasoning       → {type: reasoning, text}      只更新宠物任务卡
     function_call   → {type: function_call, text}  只更新宠物任务卡
     tool_result     → {type: tool_result, text}    只更新宠物任务卡
     agent_message   → {type: agent_message, text, time, project, project_icon, project_color}
     token_count     → {type: token_count, total_tokens, primary_percent, secondary_percent,
-                       primary_reset, secondary_reset}
+                       primary_reset, secondary_reset, primary_window_minutes, plan}
     pet_avatar      → {type: pet_avatar, avatar}
                       消息中心只显示 agent_message 正文；其余过程事件不推送
                       total_tokens 来自 state_5.sqlite 历史累计,
-                      primary_percent 为官方账号周剩余额度百分比,
-                      primary_reset 为本地周额度重置日期
+                      secondary_percent 为官方账号周(10080 分钟)剩余额度百分比,
+                      primary_percent 为账号级短窗口(Plus 的 5 小时)剩余, 无则 -1,
+                      primary_window_minutes 为短窗口时长(分钟), 板端据此命名该行,
+                      plan 为订阅类型 planType (plus/pro/prolite/...), 未知为空串
+    turn_context    → {type: session_status, model, effort, tps_tenths, fast, config_effort}
+                      tps_tenths = 输出 token/秒 ×10 取整, 负值 = 未知
+                      fast = config.toml service_tier == "priority" (Desktop 倍速开关)
+                      config_effort = config.toml model_reasoning_effort (Desktop 选择器默认值)
+    板 → PC: set_effort {effort} / set_fast {on} 由屏幕触摸发出, 上位机写 config.toml
+             后回 effort_set {ok, effort, error} / fast_set {ok, on, error}
 """
 
 from __future__ import annotations
@@ -144,6 +151,7 @@ USAGE_FIELDS = (
     "primary_reset",
     "secondary_reset",
     "plan",
+    "primary_window_minutes",
 )
 
 # 状态气泡渐进参数: 只用于 reasoning/function_call 等短状态文本。
@@ -319,6 +327,107 @@ def find_nested_key(data: Any, key: str) -> Any:
             if found is not None:
                 return found
     return None
+
+
+CODEX_EFFORT_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
+# Desktop 的"倍速"开关写入 config.toml 的值; 关闭时写回 default。
+CODEX_FAST_SERVICE_TIER = "priority"
+CODEX_DEFAULT_SERVICE_TIER = "default"
+
+_CONFIG_TOP_CACHE: tuple[int, dict] | None = None
+
+
+def read_codex_config_top() -> dict:
+    """config.toml 第一个 [section] 之前的顶层字符串键 (model/effort/service_tier)。
+
+    Desktop 改选择器或倍速开关时会写这里, 按 mtime 缓存, 每次心跳 stat 一下即可。"""
+    global _CONFIG_TOP_CACHE
+    try:
+        stat = CODEX_CONFIG.stat()
+    except OSError:
+        return {}
+    if _CONFIG_TOP_CACHE and _CONFIG_TOP_CACHE[0] == stat.st_mtime_ns:
+        return _CONFIG_TOP_CACHE[1]
+    values: dict = {}
+    try:
+        text = CODEX_CONFIG.read_text(encoding="utf-8-sig")
+    except OSError:
+        return {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            break
+        match = re.match(r'^([A-Za-z_][\w.-]*)\s*=\s*"([^"]*)"', stripped)
+        if match:
+            values[match.group(1)] = match.group(2)
+    _CONFIG_TOP_CACHE = (stat.st_mtime_ns, values)
+    return values
+
+
+def codex_fast_mode_enabled() -> bool | None:
+    tier = read_codex_config_top().get("service_tier")
+    if tier is None:
+        return None
+    return tier == CODEX_FAST_SERVICE_TIER
+
+
+def set_codex_fast_mode(on: bool, path: Path | None = None) -> bool:
+    write_codex_config_value(
+        "service_tier",
+        CODEX_FAST_SERVICE_TIER if on else CODEX_DEFAULT_SERVICE_TIER, path)
+    return bool(on)
+
+
+def write_codex_config_value(key: str, value: str,
+                             path: Path | None = None) -> Path:
+    """改写 config.toml 顶层的一个字符串键, 其余内容原样保留。
+
+    只在第一个 [section] 之前的顶层区域查找; 没有就插到 model = 行后面,
+    再没有就插到文件开头。临时文件 + os.replace 原子写入, 避免 Codex 读到半截。"""
+    target = path or CODEX_CONFIG
+    try:
+        text = target.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        text = ""
+    lines = text.splitlines()
+    top_end = len(lines)
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            top_end = index
+            break
+    new_line = f'{key} = "{value}"'
+    replaced = False
+    for index in range(top_end):
+        stripped = lines[index].lstrip()
+        if stripped.startswith(f"{key} ") or stripped.startswith(f"{key}="):
+            lines[index] = new_line
+            replaced = True
+            break
+    if not replaced:
+        insert_at = 0
+        for index in range(top_end):
+            stripped = lines[index].lstrip()
+            if stripped.startswith("model ") or stripped.startswith("model="):
+                insert_at = index + 1
+                break
+        lines.insert(insert_at, new_line)
+    output = "\n".join(lines)
+    if text.endswith("\n") or not text:
+        output += "\n"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    temp.write_text(output, encoding="utf-8")
+    os.replace(temp, target)
+    return target
+
+
+def set_codex_reasoning_effort(effort: str, path: Path | None = None) -> str:
+    """校验并写入 model_reasoning_effort; 返回规范化后的值, 非法值抛 ValueError。"""
+    normalized = str(effort or "").strip().lower()
+    if normalized not in CODEX_EFFORT_LEVELS:
+        raise ValueError(f"不支持的推理强度: {effort!r}")
+    write_codex_config_value("model_reasoning_effort", normalized, path)
+    return normalized
 
 
 def selected_avatar_from_codex_config() -> str | None:
@@ -966,14 +1075,12 @@ def _app_server_request_rate_limits(timeout_seconds: float = 12.0) -> dict | Non
 
 
 def _remaining_and_reset(window: dict | None) -> tuple[int, str] | None:
-    """把官方窗口对象转成 (剩余百分比, 重置时间标签)."""
-    if not isinstance(window, dict) or window.get("usedPercent") is None:
+    """把官方窗口对象转成 (剩余百分比, 重置时间标签); 换算复用 remaining_percent。"""
+    if not isinstance(window, dict):
         return None
-    try:
-        used_percent = float(window.get("usedPercent"))
-    except (TypeError, ValueError):
+    remaining = remaining_percent({"used_percent": window.get("usedPercent")})
+    if remaining is None:
         return None
-    remaining = max(0, min(100, int(round(100 - used_percent))))
     reset = reset_label({
         "resets_at": window.get("resetsAt"),
         "window_minutes": window.get("windowDurationMins"),
@@ -1014,6 +1121,10 @@ def _account_weekly_event_from_result(result: dict) -> dict | None:
     if weekly_parsed is None:
         return None
     short_parsed = _remaining_and_reset(short)
+    try:
+        short_minutes = int((short or {}).get("windowDurationMins") or 0)
+    except (TypeError, ValueError):
+        short_minutes = 0
     return {
         "type": "token_count",
         "total_tokens": 0,
@@ -1021,6 +1132,7 @@ def _account_weekly_event_from_result(result: dict) -> dict | None:
         "secondary_percent": weekly_parsed[0],
         "primary_reset": short_parsed[1] if short_parsed else "--",
         "secondary_reset": weekly_parsed[1],
+        "primary_window_minutes": short_minutes if short_parsed else 0,
         "plan": str(limits.get("planType") or ""),
         "_limit_id": "codex",
         "_limit_name": str(limits.get("limitName") or "Codex Weekly"),
@@ -1112,7 +1224,7 @@ def attach_usage_snapshot(event: dict, usage_event: dict | None = None,
     额度是账号级数据, 用单一全局缓存 (5s TTL) 避免每次都扫 jsonl + 读 sqlite."""
     global _USAGE_CACHE
     out = dict(event)
-    if out.get("type") == "ping":
+    if out.get("type") in ("ping", "session_status"):
         return out
     if event_has_usage_snapshot(out):
         # 事件自带用量, 顺便刷新缓存
@@ -1308,9 +1420,12 @@ class SessionStatusTracker:
         self.model = ""
         self.effort = ""
         self.tps_tenths = -1
+        # config.toml 镜像: Desktop 的倍速开关与选择器默认强度 (None = 未读到)
+        self.fast: bool | None = None
+        self.config_effort = ""
         self._smoothed: float | None = None
         self._baseline: tuple[float, int] | None = None
-        self._sent: tuple[str, str, int] | None = None
+        self._sent: tuple | None = None
 
     def _observe_turn_context(self, raw: dict) -> bool:
         payload = raw.get("payload") or {}
@@ -1332,10 +1447,14 @@ class SessionStatusTracker:
 
     def _observe_token_count(self, raw: dict) -> bool:
         payload = raw.get("payload") or {}
-        info = payload.get("info") or {}
-        total = info.get("total_token_usage") or {}
+        info = payload.get("info")
+        total = info.get("total_token_usage") if isinstance(info, dict) else None
+        # 只更新 rate_limits、info 为 null 的 token_count 没有产出计数,
+        # 不能把基线打到 0, 否则下一条真实样本会算出几百 t/s 的假速度。
+        if not isinstance(total, dict) or total.get("output_tokens") is None:
+            return False
         try:
-            output_tokens = int(total.get("output_tokens") or 0)
+            output_tokens = int(total.get("output_tokens"))
         except (TypeError, ValueError):
             return False
         now = event_sort_time(raw, 0.0)
@@ -1373,25 +1492,54 @@ class SessionStatusTracker:
         kind = raw.get("type")
         if kind == "turn_context":
             changed = self._observe_turn_context(raw)
-        elif kind == "event_msg" and                 (raw.get("payload") or {}).get("type") == "token_count":
+        elif (kind == "event_msg" and
+              (raw.get("payload") or {}).get("type") == "token_count"):
             changed = self._observe_token_count(raw)
         else:
             return None
+        changed = self.refresh_from_config() or changed
         if not changed and not self.model:
             return None
 
-        state = (self.model, self.effort, self.tps_tenths)
+        state = (self.model, self.effort, self.tps_tenths, self.fast,
+                 self.config_effort)
         if state == self._sent:
             return None
-        self._sent = state
-        return with_project({
+        return self.snapshot(project_meta, time_label=event_time_label(raw),
+                             event_id=event_id_label(raw))
+
+    def refresh_from_config(self) -> bool:
+        """同步 config.toml 里的倍速与默认强度 (Desktop 会写它们); 变化返回 True。"""
+        top = read_codex_config_top()
+        tier = top.get("service_tier")
+        fast_on = None if tier is None else tier == CODEX_FAST_SERVICE_TIER
+        config_effort = str(top.get("model_reasoning_effort") or "")
+        changed = False
+        if fast_on != self.fast:
+            self.fast = fast_on
+            changed = True
+        if config_effort != self.config_effort:
+            self.config_effort = config_effort
+            changed = True
+        return changed
+
+    def snapshot(self, project_meta: dict | None = None, *,
+                 time_label: str, event_id: str) -> dict:
+        """当前状态的 session_status 事件; 同时记为已发送, 避免紧接着重复推。"""
+        self._sent = (self.model, self.effort, self.tps_tenths, self.fast,
+                      self.config_effort)
+        event = {
             "type": "session_status",
             "model": self.model or "--",
             "effort": self.effort,
             "tps_tenths": self.tps_tenths,
-            "time": event_time_label(raw),
-            "event_id": event_id_label(raw),
-        }, project_meta)
+            "config_effort": self.config_effort,
+            "time": time_label,
+            "event_id": event_id,
+        }
+        if self.fast is not None:
+            event["fast"] = self.fast
+        return with_project(event, project_meta)
 
 
 SESSION_STATUS = SessionStatusTracker()
@@ -1425,16 +1573,12 @@ def seed_session_status(path: Path | None,
             except json.JSONDecodeError:
                 continue
             SESSION_STATUS.observe(raw, project_meta)
+    SESSION_STATUS.refresh_from_config()
     if not SESSION_STATUS.model:
         return None
-    return with_project({
-        "type": "session_status",
-        "model": SESSION_STATUS.model,
-        "effort": SESSION_STATUS.effort,
-        "tps_tenths": SESSION_STATUS.tps_tenths,
-        "time": event_time_label(None),
-        "event_id": f"session-status-{stable_hash(str(path)):08x}",
-    }, project_meta)
+    return SESSION_STATUS.snapshot(
+        project_meta, time_label=event_time_label(None),
+        event_id=f"session-status-{stable_hash(str(path)):08x}")
 
 
 def parse_event(raw: dict, project_meta: dict | None = None) -> dict | None:
@@ -2102,6 +2246,7 @@ def latest_token_event(*, project_meta: dict | None = None) -> dict:
             "primary_reset": "--",
             "secondary_reset": "--",
             "plan": "",
+            "primary_window_minutes": 0,
         }
     else:
         event = dict(event)

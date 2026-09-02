@@ -31,19 +31,33 @@
  *                      不创建消息卡, 不切宠物状态, 不刷用量.
  *
  *   会话状态 (只更新左下额度卡顶行, 不动状态/不进消息中心):
- *     session_status   { type, model, effort, tps }
- *                       model  = 当前会话模型名, 例如 "gpt-5.6-sol";
- *                       effort = 推理强度 "minimal|low|medium|high|xhigh"，
- *                                空串表示该会话未声明;
- *                       tps    = 最近一次采样的输出 token/秒, 负值 = 未知。
+ *     session_status   { type, model, effort, tps_tenths, fast, config_effort }
+ *                       model         = 当前会话模型名, 例如 "gpt-5.6-sol";
+ *                       effort        = 当前 turn 的推理强度 (turn_context);
+ *                       tps_tenths    = 输出 token/秒 ×10 (保留, 屏幕不再显示);
+ *                       fast          = config.toml service_tier 是否为 priority
+ *                                       (Desktop 的"倍速"开关), 缺失时不动;
+ *                       config_effort = config.toml 里的默认强度, 与 effort
+ *                                       不同时标签显示 "高→中"。
+ *
+ *   推理强度切换应答 (板端点击强度标签后, 上位机写完 config.toml 回复):
+ *     effort_set       { type, ok, effort, error }
+ *                       ok=true 时板端把标签定格为 effort; 失败则回退并提示。
+ *   倍速切换应答:
+ *     fast_set         { type, ok, on, error }
  *
  *   宠物形象 (设备端本地内置):
  *     pet_avatar       { type, avatar }
  *                       avatar = "codex|dewey|fireball|rocky|seedy|stacky|bsod|null-signal"
  *
  * == 板 -> PC ==
- *     hello            { type, v, fw_ver, name }     // DTR/RTS 翻起时主动发
+ *     hello            { type, v, fw_ver, name, boot_id, ... }
+ *                      DTR/RTS 翻起时主动发; boot_id 每次上电随机生成,
+ *                      上位机据此区分"设备真的重启了"和"只是重新打开串口",
+ *                      只有 boot_id 变化才需要补发历史消息。
  *     version_mismatch { type, v, board_v, pc_v }    // 收到的事件 v 与本机不一致
+ *     set_effort       { type, effort }              // 用户点击强度标签, 请求切换
+ *     set_fast         { type, on }                  // 用户点击倍速标签, 请求开关
  *
  * 板端接收行上限 LINE_BUF_SIZE (32768), 超过会丢整行并打 warning.
  */
@@ -63,14 +77,17 @@ typedef struct {
     lv_obj_t *weekly_quota_bar;
     lv_obj_t *weekly_quota_label;
     lv_obj_t *weekly_reset_label;
-    lv_obj_t *five_quota_cell;    /* 5 小时格容器, 无双窗口数据时隐藏 */
+    lv_obj_t *five_quota_cell;    /* 短窗口行容器, 无双窗口数据时隐藏 */
+    lv_obj_t *five_caption_label; /* 短窗口行标题, 按 primary_window_minutes 命名 */
     lv_obj_t *five_quota_bar;
     lv_obj_t *five_quota_label;
     lv_obj_t *five_reset_label;
     lv_obj_t *plan_label;         /* 标题旁订阅徽章, 收到 plan 前隐藏 */
     lv_obj_t *session_model_label;
     lv_obj_t *session_effort_label;
-    lv_obj_t *session_speed_label;
+    lv_obj_t *fast_label;         /* 倍速开关标签 (1.0/1.5 倍速), 可点击 */
+    /* 短窗口行显示/隐藏时切换额度卡紧凑档并让宠物避让, 由 main.c 实现。 */
+    void (*set_dual_quota)(bool dual);
 } codex_link_ui_t;
 
 /* 横竖屏重建 UI 后刷新目标对象, 避免 USB 事件写到旧控件. */
@@ -78,6 +95,13 @@ void codex_link_update_ui(const codex_link_ui_t *ui);
 
 /* 启动 USB CDC + 驱动 U 盘 + RX 任务. 收到事件后会在 LVGL 上下文更新整组 UI. */
 void codex_link_start(const codex_link_ui_t *ui);
+
+/* 触摸强度标签: 按 低→中→高→极高 循环向上位机发 set_effort, 标签先显示
+ * 待定态, 收到 effort_set 应答后定格. 必须在 LVGL 上下文调用. */
+void codex_link_cycle_effort(void);
+
+/* 触摸倍速标签: 向上位机发 set_fast 切换 service_tier, 收到应答后定格. */
+void codex_link_toggle_fast(void);
 
 #ifdef __cplusplus
 }

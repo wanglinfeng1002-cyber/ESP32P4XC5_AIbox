@@ -134,6 +134,7 @@ class CodexRateLimitTest(unittest.TestCase):
         # 新约定: 周额度固定在 secondary, 短窗口(此处 15 分钟)在 primary
         self.assertEqual(event["secondary_percent"], 89)
         self.assertEqual(event["primary_percent"], 97)
+        self.assertEqual(event["primary_window_minutes"], 15)
         self.assertEqual(event["_limit_id"], "codex")
 
     def test_weekly_only_account_hides_short_window(self) -> None:
@@ -156,7 +157,46 @@ class CodexRateLimitTest(unittest.TestCase):
         assert event is not None
         self.assertEqual(event["secondary_percent"], 77)
         self.assertEqual(event["primary_percent"], codex_tail.PERCENT_UNKNOWN)
+        self.assertEqual(event["primary_window_minutes"], 0)
         self.assertEqual(event["plan"], "prolite")
+
+    def test_write_reasoning_effort_replaces_top_level_key_only(self) -> None:
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text(
+                'model = "gpt-5.6-sol"\n'
+                'model_reasoning_effort = "high"\n'
+                'service_tier = "default"\n'
+                '\n'
+                "[projects.'D:\\x']\n"
+                'trust_level = "trusted"\n'
+                '# model_reasoning_effort = "low"  (section 内, 不能被改)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                codex_tail.set_codex_reasoning_effort("Medium", cfg), "medium")
+            text = cfg.read_text(encoding="utf-8")
+            self.assertIn('model_reasoning_effort = "medium"\n', text)
+            self.assertEqual(text.count("model_reasoning_effort"), 2)
+            self.assertIn('trust_level = "trusted"', text)
+            self.assertIn('service_tier = "default"', text)
+            with self.assertRaises(ValueError):
+                codex_tail.set_codex_reasoning_effort("turbo", cfg)
+
+    def test_write_reasoning_effort_inserts_after_model_when_missing(self) -> None:
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text('model = "gpt-5.6-sol"\n[features]\nmemories = true\n',
+                           encoding="utf-8")
+            codex_tail.set_codex_reasoning_effort("xhigh", cfg)
+            lines = cfg.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], 'model = "gpt-5.6-sol"')
+            self.assertEqual(lines[1], 'model_reasoning_effort = "xhigh"')
+            self.assertEqual(lines[2], "[features]")
 
 
 if __name__ == "__main__":

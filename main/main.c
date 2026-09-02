@@ -36,6 +36,7 @@
 #include "codex_link.h"
 #include "codex_bubble.h"
 #include "codex_pet.h"
+#include "codex_quota_bar.h"
 #include "codex_pet_font.h"
 #include "codex_sound.h"
 
@@ -77,15 +78,39 @@ static lv_obj_t *s_token_total = NULL;
 static lv_obj_t *s_weekly_quota_bar = NULL;
 static lv_obj_t *s_weekly_quota_label = NULL;
 static lv_obj_t *s_weekly_reset_label = NULL;
+static lv_obj_t *s_quota_card = NULL;
+static lv_obj_t *s_weekly_quota_row = NULL;
 static lv_obj_t *s_five_quota_cell = NULL;
+static lv_obj_t *s_five_caption_label = NULL;
 static lv_obj_t *s_five_quota_bar = NULL;
 static lv_obj_t *s_five_quota_label = NULL;
 static lv_obj_t *s_five_reset_label = NULL;
 static lv_obj_t *s_plan_label = NULL;
 static lv_obj_t *s_session_model_label = NULL;
 static lv_obj_t *s_session_effort_label = NULL;
-static lv_obj_t *s_session_speed_label = NULL;
+static lv_obj_t *s_fast_label = NULL;
 static codex_link_ui_t s_link_ui = {0};
+
+/* 额度卡两档布局。左栏 420 像素高要装下标题 48 + 宠物 208 + 额度卡:
+ * 单窗口时行距宽松; 双窗口三行时收紧行距并把宠物/气泡上提, 避免重叠。 */
+#define QUOTA_ROW_H_ROOMY 36
+#define QUOTA_ROW_H_COMPACT 32
+
+static void apply_quota_layout(bool dual) {
+  int32_t pad = dual ? 10 : 12;
+  int32_t row_gap = dual ? 8 : 10;
+  int32_t row_h = dual ? QUOTA_ROW_H_COMPACT : QUOTA_ROW_H_ROOMY;
+  if (s_quota_card) {
+    lv_obj_set_style_pad_all(s_quota_card, pad, 0);
+    lv_obj_set_style_pad_row(s_quota_card, row_gap, 0);
+  }
+  if (s_weekly_quota_row) lv_obj_set_height(s_weekly_quota_row, row_h);
+  if (s_five_quota_cell) lv_obj_set_height(s_five_quota_cell, row_h);
+  if (s_is_landscape) {
+    if (s_pet) lv_obj_align(s_pet, LV_ALIGN_CENTER, 0, dual ? -30 : -16);
+    if (s_bubble) lv_obj_align(s_bubble, LV_ALIGN_CENTER, 70, dual ? -140 : -126);
+  }
+}
 
 static void sync_codex_link_ui(void) {
   s_link_ui = (codex_link_ui_t){
@@ -97,13 +122,15 @@ static void sync_codex_link_ui(void) {
       .weekly_quota_label = s_weekly_quota_label,
       .weekly_reset_label = s_weekly_reset_label,
       .five_quota_cell = s_five_quota_cell,
+      .five_caption_label = s_five_caption_label,
       .five_quota_bar = s_five_quota_bar,
       .five_quota_label = s_five_quota_label,
       .five_reset_label = s_five_reset_label,
       .plan_label = s_plan_label,
       .session_model_label = s_session_model_label,
       .session_effort_label = s_session_effort_label,
-      .session_speed_label = s_session_speed_label,
+      .fast_label = s_fast_label,
+      .set_dual_quota = apply_quota_layout,
   };
   codex_link_update_ui(&s_link_ui);
 }
@@ -117,6 +144,16 @@ static void refresh_sound_button(void) {
                                 lv_color_hex(enabled ? 0x93C5FD : 0xCBD5E1), 0);
   lv_image_set_src(s_sound_icon,
                    enabled ? &codex_sound_icon_on_28 : &codex_sound_icon_off_28);
+}
+
+static void effort_label_event_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  codex_link_cycle_effort();
+}
+
+static void fast_label_event_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  codex_link_toggle_fast();
 }
 
 static void sound_button_event_cb(lv_event_t *e) {
@@ -282,7 +319,7 @@ void codex_demo_stop(void) {
 /* 额度卡顶行: 当前会话的模型 / 推理强度 / 输出速度, 由 session_status 事件刷新. */
 static void build_session_status_row(lv_obj_t *card) {
   lv_obj_t *row = lv_obj_create(card);
-  lv_obj_set_size(row, LV_PCT(100), 24);
+  lv_obj_set_size(row, LV_PCT(100), 26);
   lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(row, 0, 0);
   lv_obj_set_style_pad_all(row, 0, 0);
@@ -290,33 +327,50 @@ static void build_session_status_row(lv_obj_t *card) {
 
   s_session_model_label = lv_label_create(row);
   lv_label_set_text(s_session_model_label, "--");
-  lv_obj_set_width(s_session_model_label, 150);
+  lv_obj_set_width(s_session_model_label, 136);
   lv_label_set_long_mode(s_session_model_label, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_color(s_session_model_label, lv_color_hex(0x111827), 0);
   lv_obj_align(s_session_model_label, LV_ALIGN_TOP_LEFT, 0, 0);
 
   s_session_effort_label = lv_label_create(row);
   lv_label_set_text(s_session_effort_label, "强度 --");
-  lv_obj_set_width(s_session_effort_label, 104);
+  lv_obj_set_width(s_session_effort_label, 122);
   lv_label_set_long_mode(s_session_effort_label, LV_LABEL_LONG_CLIP);
   lv_obj_set_style_text_align(s_session_effort_label, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_set_style_text_color(s_session_effort_label, lv_color_hex(0x475569), 0);
-  lv_obj_align(s_session_effort_label, LV_ALIGN_TOP_LEFT, 150, 0);
+  lv_obj_align(s_session_effort_label, LV_ALIGN_TOP_LEFT, 136, 0);
+  /* 强度标签可点击: 低→中→高→极高循环, 浅底色提示可触摸, 按下加深。 */
+  lv_obj_add_flag(s_session_effort_label, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_bg_color(s_session_effort_label, lv_color_hex(0xE0E7FF), 0);
+  lv_obj_set_style_bg_opa(s_session_effort_label, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(s_session_effort_label, lv_color_hex(0xBFD7FA),
+                            LV_STATE_PRESSED);
+  lv_obj_set_style_radius(s_session_effort_label, 11, 0);
+  lv_obj_add_event_cb(s_session_effort_label, effort_label_event_cb,
+                      LV_EVENT_CLICKED, NULL);
 
-  s_session_speed_label = lv_label_create(row);
-  lv_label_set_text(s_session_speed_label, "-- t/s");
-  lv_obj_set_width(s_session_speed_label, 90);
-  lv_label_set_long_mode(s_session_speed_label, LV_LABEL_LONG_CLIP);
-  lv_obj_set_style_text_align(s_session_speed_label, LV_TEXT_ALIGN_RIGHT, 0);
-  lv_obj_set_style_text_color(s_session_speed_label, lv_color_hex(0x1E3A8A), 0);
-  lv_obj_align(s_session_speed_label, LV_ALIGN_TOP_RIGHT, 0, 0);
+  /* 倍速开关: 镜像 Desktop 的 service_tier, 点击切换; 样式由 codex_link 按状态刷新 */
+  s_fast_label = lv_label_create(row);
+  lv_label_set_text(s_fast_label, "1.0 倍速");
+  lv_obj_set_width(s_fast_label, 90);
+  lv_label_set_long_mode(s_fast_label, LV_LABEL_LONG_CLIP);
+  lv_obj_set_style_text_align(s_fast_label, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_color(s_fast_label, lv_color_hex(0x1E3A8A), 0);
+  lv_obj_set_style_bg_color(s_fast_label, lv_color_hex(0xE0E7FF), 0);
+  lv_obj_set_style_bg_opa(s_fast_label, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(s_fast_label, lv_color_hex(0xBFD7FA), LV_STATE_PRESSED);
+  lv_obj_set_style_radius(s_fast_label, 11, 0);
+  lv_obj_add_flag(s_fast_label, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(s_fast_label, fast_label_event_cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_align(s_fast_label, LV_ALIGN_TOP_RIGHT, 0, 0);
 }
 
 /* 左下额度卡片: 替代旧状态卡, 只显示真实 Token 剩余额度. */
 static void build_quota_meter(lv_obj_t *parent) {
   lv_obj_t *card = lv_obj_create(parent);
-  /* 高度自适应: 单窗口三行(会话/1周)更矮, Plus 双窗口显示 5 小时行时向上
-   * 长高; 底部对齐保持整体靠下。 */
+  s_quota_card = card;
+  /* 高度自适应: 单窗口两行(会话/1周)更矮, Plus 双窗口显示短窗口行时向上
+   * 长高; 底部对齐保持整体靠下。行距/内边距由 apply_quota_layout 按档位设置。 */
   lv_obj_set_size(card, LV_PCT(100), LV_SIZE_CONTENT);
   lv_obj_set_style_radius(card, 14, 0);
   lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF), 0);
@@ -326,10 +380,10 @@ static void build_quota_meter(lv_obj_t *parent) {
   lv_obj_set_style_shadow_width(card, 8, 0);
   lv_obj_set_style_shadow_opa(card, LV_OPA_20, 0);
   lv_obj_set_style_shadow_color(card, lv_color_hex(0x93A8B8), 0);
-  lv_obj_set_style_pad_all(card, 10, 0);
-  lv_obj_align(card, LV_ALIGN_BOTTOM_MID, 0, -6);
+  lv_obj_set_style_pad_all(card, 12, 0);
+  lv_obj_align(card, LV_ALIGN_BOTTOM_MID, 0, -2);
   lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_row(card, 6, 0);
+  lv_obj_set_style_pad_row(card, 10, 0);
   lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
   build_session_status_row(card);
@@ -339,26 +393,28 @@ static void build_quota_meter(lv_obj_t *parent) {
   struct {
     const char *label;
     lv_obj_t **row_out;
+    lv_obj_t **caption_out;
     lv_obj_t **bar;
     lv_obj_t **pct_label;
     lv_obj_t **reset_label;
     bool hidden;
   } rows[] = {
-      {"5 小时剩余", &s_five_quota_cell, &s_five_quota_bar,
-       &s_five_quota_label, &s_five_reset_label, true},
-      {"1 周剩余", NULL, &s_weekly_quota_bar, &s_weekly_quota_label,
+      {"5 小时剩余", &s_five_quota_cell, &s_five_caption_label,
+       &s_five_quota_bar, &s_five_quota_label, &s_five_reset_label, true},
+      {"1 周剩余", NULL, NULL, &s_weekly_quota_bar, &s_weekly_quota_label,
        &s_weekly_reset_label, false},
   };
 
   for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
     lv_obj_t *row = lv_obj_create(card);
-    lv_obj_set_size(row, LV_PCT(100), 28);
+    lv_obj_set_size(row, LV_PCT(100), QUOTA_ROW_H_ROOMY);
     lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(row, 0, 0);
     lv_obj_set_style_pad_all(row, 0, 0);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     if (rows[i].hidden) lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
     if (rows[i].row_out) *rows[i].row_out = row;
+    else s_weekly_quota_row = row;
 
     lv_obj_t *lbl = lv_label_create(row);
     lv_label_set_text(lbl, rows[i].label);
@@ -367,17 +423,10 @@ static void build_quota_meter(lv_obj_t *parent) {
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_color(lbl, lv_color_hex(0x4B5563), 0);
     lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 0, 0);
+    if (rows[i].caption_out) *rows[i].caption_out = lbl;
 
-    *rows[i].bar = lv_bar_create(row);
-    lv_obj_set_size(*rows[i].bar, LV_PCT(100), 6);
+    *rows[i].bar = codex_quota_bar_create(row);
     lv_obj_align(*rows[i].bar, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    lv_obj_set_style_bg_color(*rows[i].bar, lv_color_hex(0xE0E7FF), 0);
-    lv_obj_set_style_bg_color(*rows[i].bar, lv_color_hex(0x3B82F6),
-                              LV_PART_INDICATOR);
-    lv_obj_set_style_radius(*rows[i].bar, 5, 0);
-    lv_obj_set_style_radius(*rows[i].bar, 5, LV_PART_INDICATOR);
-    lv_bar_set_range(*rows[i].bar, 0, 100);
-    lv_bar_set_value(*rows[i].bar, 0, LV_ANIM_OFF);
 
     *rows[i].pct_label = lv_label_create(row);
     lv_label_set_text(*rows[i].pct_label, "--");

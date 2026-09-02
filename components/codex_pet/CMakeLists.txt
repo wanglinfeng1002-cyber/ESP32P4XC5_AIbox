@@ -18,6 +18,7 @@ idf_component_register(
         "src/codex_pet_storage.c"
         "src/codex_bubble.c"
         "src/codex_feed.c"
+        "src/codex_quota_bar.c"
         "src/fonts/font_dingtalk_20.c"
         "src/fonts/font_dingtalk_40.c"
         ${GENERATED_SRCS}

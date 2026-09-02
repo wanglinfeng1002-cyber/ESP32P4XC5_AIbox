@@ -50,7 +50,6 @@ if ($Clean) {
     Write-Host "Clean: removing dist/ and .cache/pyinstaller/"
     Remove-Item $DistDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $BuildDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $Root "CodexPetHost.spec") -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "Running PyInstaller..."
@@ -67,7 +66,7 @@ $Args = @(
     "--name", "CodexPetHost",
     "--distpath", $DistDir,
     "--workpath", $BuildDir,
-    "--specpath", $Root,
+    "--specpath", $BuildDir,
     "--collect-submodules", "serial.tools",
     "--hidden-import", "tomllib",
     "--add-data", $PackageData,
