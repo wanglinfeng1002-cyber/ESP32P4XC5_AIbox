@@ -633,6 +633,15 @@ static void apply_ui_event(void *arg) {
     if (!ev) return;
 
     if (ev->stop_demo) codex_demo_stop();
+    /* 语音转文字发出后 Desktop 会产生 user_message/task_started; 即使听写应答
+     * 丢失或判定失败, 这里也把 logo 的听写呼吸收掉, 不会一直闪。 */
+    if (s_dictating && ev->add_card == false && ev->change_state &&
+        (ev->kind == CODEX_FEED_USER || ev->kind == CODEX_FEED_TASK_START)) {
+        s_dictating = false;
+        s_dictation_pending = false;
+        refresh_logo_dictation();
+        ESP_LOGI(TAG, "⚙️ 检测到新消息发出, 听写呼吸结束");
+    }
     update_usage(ev);
     update_session(ev);
     update_effort_reply(ev);

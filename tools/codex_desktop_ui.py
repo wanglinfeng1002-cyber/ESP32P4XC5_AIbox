@@ -371,14 +371,20 @@ class DesktopPicker:
                 return False, state
             if button is None or not self._click_button(button):
                 return False, state
-            # 等输入框那排按钮切换完成
-            want = action == "start"
-            for _ in range(12):
+            if action == "start":
+                for _ in range(12):
+                    time.sleep(0.25)
+                    if self.dictation_state() is True:
+                        return True, True
+                return False, self.dictation_state()
+            # send/cancel: Desktop 转录期间那排按钮仍显示"停止听写", 可能持续数秒;
+            # 以"停止听写"消失为结束标志 (None 也算, 即按钮行正在切换), 最长等 8 秒。
+            for _ in range(32):
                 time.sleep(0.25)
-                now = self.dictation_state()
-                if now == want:
-                    return True, now
-            return False, self.dictation_state()
+                if self.dictation_state() is not True:
+                    return True, False
+            LOG.info("转录/取消后 8 秒内仍显示听写中, 按未结束上报")
+            return True, True
         finally:
             self._restore_front()
 
