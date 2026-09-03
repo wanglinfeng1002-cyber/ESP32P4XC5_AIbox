@@ -16,6 +16,17 @@ import codex_host_ui
 
 
 class CodexHostMacProcessTest(unittest.TestCase):
+    def test_running_codex_desktop_is_detected_on_macos(self) -> None:
+        result = CompletedProcess(
+            ["pgrep"], 0, "123\n", "")
+        with (
+            mock.patch.object(codex_host_ui.sys, "platform", "darwin"),
+            mock.patch.object(codex_host_ui.subprocess, "run",
+                              return_value=result) as run,
+        ):
+            self.assertTrue(codex_host_ui.macos_codex_desktop_running())
+        self.assertEqual(run.call_args.args[0][0], "pgrep")
+
     def test_pid_parent_uses_ps_on_macos(self) -> None:
         result = CompletedProcess(
             ["ps", "-o", "ppid=", "-p", "123"], 0, "456\n", "")

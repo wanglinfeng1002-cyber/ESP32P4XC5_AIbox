@@ -72,7 +72,7 @@ static int64_t s_fast_pending_at_us;
 static bool s_dictating;
 static bool s_dictation_pending;
 static int64_t s_dictation_pending_at_us;
-#define EFFORT_PENDING_TIMEOUT_US (5 * 1000 * 1000)
+#define CONTROL_PENDING_TIMEOUT_US (15 * 1000 * 1000)
 static tinyusb_msc_storage_handle_t s_driver_disk_storage = NULL;
 
 static const tusb_desc_device_t s_usb_device_desc = {
@@ -1391,13 +1391,13 @@ static const char *const EFFORT_CYCLE[] = {"low", "medium", "high", "ultra"};
 static void pending_watchdog_cb(lv_timer_t *timer) {
     (void)timer;
     int64_t now = esp_timer_get_time();
-    if (s_effort_pending && now - s_effort_pending_at_us >= EFFORT_PENDING_TIMEOUT_US) {
+    if (s_effort_pending && now - s_effort_pending_at_us >= CONTROL_PENDING_TIMEOUT_US) {
         s_effort_pending = false;
         ESP_LOGW(TAG, "⚠️ 强度切换应答超时, 回退显示");
         codex_sound_play(CODEX_SOUND_ERROR);
         refresh_effort_label();
     }
-    if (s_fast_pending && now - s_fast_pending_at_us >= EFFORT_PENDING_TIMEOUT_US) {
+    if (s_fast_pending && now - s_fast_pending_at_us >= CONTROL_PENDING_TIMEOUT_US) {
         s_fast_pending = false;
         s_fast = s_fast_before;
         ESP_LOGW(TAG, "⚠️ 倍速切换应答超时, 回退到 %s", s_fast ? "1.5" : "1.0");
@@ -1405,7 +1405,7 @@ static void pending_watchdog_cb(lv_timer_t *timer) {
         apply_energy();
         refresh_fast_label();
     }
-    if (s_dictation_pending && now - s_dictation_pending_at_us >= EFFORT_PENDING_TIMEOUT_US) {
+    if (s_dictation_pending && now - s_dictation_pending_at_us >= CONTROL_PENDING_TIMEOUT_US) {
         s_dictation_pending = false;
         ESP_LOGW(TAG, "⚠️ 听写应答超时");
         codex_sound_play(CODEX_SOUND_ERROR);
@@ -1416,7 +1416,7 @@ static void pending_watchdog_cb(lv_timer_t *timer) {
 void codex_link_cycle_effort(void) {
     int64_t now = esp_timer_get_time();
     if (s_effort_pending &&
-        now - s_effort_pending_at_us < EFFORT_PENDING_TIMEOUT_US) {
+        now - s_effort_pending_at_us < CONTROL_PENDING_TIMEOUT_US) {
         return;  /* 上一次切换还没应答, 忽略连点 */
     }
     const char *base = s_config_effort[0] ? s_config_effort : s_current_effort;
@@ -1449,7 +1449,7 @@ void codex_link_cycle_effort(void) {
 void codex_link_toggle_fast(void) {
     int64_t now = esp_timer_get_time();
     if (s_fast_pending &&
-        now - s_fast_pending_at_us < EFFORT_PENDING_TIMEOUT_US) {
+        now - s_fast_pending_at_us < CONTROL_PENDING_TIMEOUT_US) {
         return;
     }
     bool next = !s_fast;
@@ -1474,7 +1474,7 @@ void codex_link_toggle_fast(void) {
 void codex_link_toggle_dictation(void) {
     int64_t now = esp_timer_get_time();
     if (s_dictation_pending &&
-        now - s_dictation_pending_at_us < EFFORT_PENDING_TIMEOUT_US) {
+        now - s_dictation_pending_at_us < CONTROL_PENDING_TIMEOUT_US) {
         return;
     }
     char line[TX_LINE_MAX_LEN];

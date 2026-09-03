@@ -45,7 +45,7 @@
  *                       ok=true 时板端把标签定格为 effort; 失败则回退并提示。
  *                       ok 以 Desktop 选择器是否真的改变为准 (desktop=true);
  *                       Desktop 没运行时只写 config 也算 ok, 此时 desktop=false。
- *                       板端 5 秒未收到应答会自动回退待定态。
+ *                       板端 15 秒未收到应答会自动回退待定态。
  *   倍速切换应答:
  *     fast_set         { type, ok, on, error }
  *   听写(语音对话)应答: 板端点 logo 后上位机点 Desktop 的"听写"/"转录并发送"

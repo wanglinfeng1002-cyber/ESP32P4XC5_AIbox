@@ -420,7 +420,50 @@ def write_codex_config_value(key: str, value: str,
     temp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     temp.write_text(output, encoding="utf-8")
     os.replace(temp, target)
+    if target == CODEX_CONFIG:
+        global _CONFIG_TOP_CACHE
+        _CONFIG_TOP_CACHE = None
     return target
+
+
+def remove_codex_config_value(key: str, path: Path | None = None) -> Path:
+    """删除 config.toml 顶层的一个键，section 内同名键保持不变。"""
+    target = path or CODEX_CONFIG
+    try:
+        text = target.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return target
+    lines = text.splitlines()
+    top_end = len(lines)
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            top_end = index
+            break
+    key_re = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    output_lines = [
+        line for index, line in enumerate(lines)
+        if index >= top_end or not key_re.match(line)
+    ]
+    if len(output_lines) == len(lines):
+        return target
+    output = "\n".join(output_lines)
+    if text.endswith("\n"):
+        output += "\n"
+    temp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    temp.write_text(output, encoding="utf-8")
+    os.replace(temp, target)
+    if target == CODEX_CONFIG:
+        global _CONFIG_TOP_CACHE
+        _CONFIG_TOP_CACHE = None
+    return target
+
+
+def restore_codex_config_value(key: str, previous: str | None,
+                               path: Path | None = None) -> Path:
+    """恢复切换前的顶层配置；原先不存在时删除刚插入的键。"""
+    if previous is None:
+        return remove_codex_config_value(key, path)
+    return write_codex_config_value(key, previous, path)
 
 
 def set_codex_reasoning_effort(effort: str, path: Path | None = None) -> str:

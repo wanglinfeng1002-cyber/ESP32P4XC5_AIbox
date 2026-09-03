@@ -199,6 +199,22 @@ class CodexRateLimitTest(unittest.TestCase):
             self.assertEqual(lines[1], 'model_reasoning_effort = "ultra"')
             self.assertEqual(lines[2], "[features]")
 
+    def test_restore_missing_top_level_key_removes_only_top_level_value(self) -> None:
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text(
+                'service_tier = "priority"\n'
+                '[project]\n'
+                'service_tier = "project-only"\n',
+                encoding="utf-8",
+            )
+            codex_tail.restore_codex_config_value("service_tier", None, cfg)
+            text = cfg.read_text(encoding="utf-8")
+            self.assertNotIn('service_tier = "priority"', text)
+            self.assertIn('service_tier = "project-only"', text)
+
 
 if __name__ == "__main__":
     unittest.main()
