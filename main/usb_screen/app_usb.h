@@ -6,6 +6,9 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_err.h"
 #include "tusb.h"
 #include "sdkconfig.h"
@@ -15,7 +18,7 @@ extern "C" {
 #endif
 
 /**
- * @brief 初始化 TinyUSB 设备（仅 Vendor 接口）并启动接收/显示任务。
+ * @brief 初始化 TinyUSB 复合设备并启动接收任务。
  */
 esp_err_t app_usb_init(void);
 
@@ -23,6 +26,9 @@ esp_err_t app_usb_init(void);
  * @brief 启动 Vendor 数据接收任务（收 JPEG 帧 -> 显示）。
  */
 esp_err_t app_vendor_init(void);
+void app_vendor_deinit(void);
+void app_vendor_reset(void);
+void app_vendor_poll(void);
 
 #if CFG_TUD_HID
 #include "usb_descriptors.h"
@@ -35,7 +41,10 @@ esp_err_t app_hid_init(void);
 /**
  * @brief 投递一条触摸报文（由触摸任务调用，异步发送）。
  */
-void tinyusb_hid_touch_report(const hid_report_t *report);
+bool tinyusb_hid_touch_report(const hid_report_t *report);
+void app_hid_reset(void);
+void app_hid_poll(void);
+void app_hid_deinit(void);
 #endif
 
 #ifdef __cplusplus

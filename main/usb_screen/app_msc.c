@@ -26,6 +26,9 @@ void tud_msc_inquiry_cb(uint8_t lun, uint8_t vendor_id[8],
     const char pid[] = "Display Driver";
     const char rev[] = "1.0";
 
+    memset(vendor_id, ' ', 8);
+    memset(product_id, ' ', 16);
+    memset(product_rev, ' ', 4);
     memcpy(vendor_id, vid, strlen(vid));
     memcpy(product_id, pid, strlen(pid));
     memcpy(product_rev, rev, strlen(rev));

@@ -26,9 +26,9 @@ extern "C" {
 #define EXAMPLE_LCD_BIT_PER_PIXEL           (PANEL_BITS_PER_PIXEL)
 
 /**
- * @brief 初始化显示层：绑定 DPI 面板，创建 JPEG 解码器和 RGB888 条带缓冲。
+ * @brief 初始化显示层：绑定 DPI 三 framebuffer，预分配两个 JPEG 解码槽位。
  *
- * @param panel 由 axs15260_lcd_init() 创建的 DPI 面板句柄
+ * @param panel 由所选面板初始化函数创建的 DPI 面板句柄
  * @return ESP_OK 成功
  */
 esp_err_t app_lcd_init(esp_lcd_panel_handle_t panel);
@@ -36,7 +36,11 @@ esp_err_t app_lcd_init(esp_lcd_panel_handle_t panel);
 /**
  * @brief 解码一帧 JPEG 并刷到屏上（由 vendor 接收任务调用）。
  */
-void app_lcd_draw(uint8_t *buf, uint32_t len, uint16_t width, uint16_t height);
+void app_lcd_draw(uint8_t *buf, uint32_t len, uint16_t width, uint16_t height,
+                   uint32_t session, int64_t received_us);
+void app_lcd_set_session(uint32_t session);
+// 仅供启动失败回滚：必须先停止 USB 和解码任务。
+void app_lcd_deinit(void);
 
 #ifdef __cplusplus
 }

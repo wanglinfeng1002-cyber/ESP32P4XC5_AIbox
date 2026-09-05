@@ -1,119 +1,132 @@
 /*
  * SPDX-FileCopyrightText: 2024-2026 Espressif Systems (Shanghai) CO LTD
- *
  * SPDX-License-Identifier: Apache-2.0
- *
- * HID 触摸报文发送层：队列 + 发送任务，移植自官方 usb_extend_screen 示例。
  */
-
 #include "app_usb.h"
 #include "esp_log.h"
-#include "esp_check.h"
-#include "freertos/FreeRTOS.h"
+#include "esp_timer.h"
 #include "freertos/queue.h"
-#include "freertos/task.h"
-#include "tusb.h"
-#include "device/usbd.h"
-#include "tusb_config.h"
-#include "usb_descriptors.h"
 
 #if CFG_TUD_HID
-
 static const char *TAG = "usb_screen_hid";
+static QueueHandle_t s_queue;
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static hid_report_t s_desired, s_report;
+static bool s_accept_reports;
+// 以下发送状态只由 TinyUSB 任务及其回调操作。
+static bool s_pending, s_inflight, s_sync_desired;
+static int64_t s_sent_us, s_last_warning_us;
 
-static TaskHandle_t s_hid_task = NULL;
-static QueueHandle_t s_hid_queue = NULL;
-
-void tinyusb_hid_touch_report(const hid_report_t *report)
+bool tinyusb_hid_touch_report(const hid_report_t *report)
 {
-    if (s_hid_queue == NULL) {
-        return;
-    }
-    if (tud_suspended()) {
-        // host 挂起时用远程唤醒代替发送。
-        tud_remote_wakeup();
-        return;
-    }
-    xQueueSend(s_hid_queue, report, 0);
+    if (!s_queue || !report || report->report_id != REPORT_ID_TOUCH) return false;
+    portENTER_CRITICAL(&s_lock);
+    s_desired = *report;
+    // 未连接时只保存实际状态；重连先发送抬起，再发送当前状态。
+    const bool accepted = !s_accept_reports || xQueueSend(s_queue, report, 0) == pdTRUE;
+    portEXIT_CRITICAL(&s_lock);
+    return accepted;
 }
 
-static void hid_send_task(void *arg)
+void app_hid_reset(void)
 {
-    (void)arg;
-    hid_report_t report;
-    while (1) {
-        if (xQueueReceive(s_hid_queue, &report, portMAX_DELAY) != pdTRUE) {
-            continue;
+    if (!s_queue) return;
+    portENTER_CRITICAL(&s_lock);
+    s_accept_reports = false;
+    xQueueReset(s_queue);
+    portEXIT_CRITICAL(&s_lock);
+    s_pending = s_inflight = s_sync_desired = false;
+}
+
+void app_hid_poll(void)
+{
+    if (!s_queue) return;
+    if (!tud_mounted() || tud_suspended()) {
+        app_hid_reset();
+        return;
+    }
+    portENTER_CRITICAL(&s_lock);
+    if (!s_accept_reports) {
+        s_accept_reports = true;
+        s_report = (hid_report_t){.report_id = REPORT_ID_TOUCH};
+        s_pending = true;
+        s_sync_desired = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+
+    const int64_t now = esp_timer_get_time();
+    if (s_inflight) {
+        if (now - s_sent_us < 100000) return;
+        if (now - s_last_warning_us > 1000000) {
+            ESP_LOGW(TAG, "HID 发送完成超时：等待端点可用后重试，保留抬起事件");
+            s_last_warning_us = now;
         }
-        if (tud_suspended()) {
-            tud_remote_wakeup();
-            xQueueReset(s_hid_queue);
-            continue;
-        }
-        if (report.report_id != REPORT_ID_TOUCH) {
-            continue;
-        }
-        tud_hid_n_report(0, REPORT_ID_TOUCH, &report.touch_report,
-                         sizeof(report.touch_report));
-        // 等发送完成回调再取下一条，避免覆盖未发出的报文。
-        if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100))) {
-            ESP_LOGW(TAG, "HID 触摸报文发送超时");
-        }
+        if (!tud_hid_n_ready(0)) return;
+        s_inflight = false;
+    }
+    if (!s_pending && s_sync_desired) {
+        portENTER_CRITICAL(&s_lock);
+        s_report = s_desired;
+        // 这里建立新的状态基线，清理基线之前的事件，后续边沿仍按队列顺序发送。
+        xQueueReset(s_queue);
+        portEXIT_CRITICAL(&s_lock);
+        s_pending = true;
+        s_sync_desired = false;
+    }
+    if (!s_pending) s_pending = xQueueReceive(s_queue, &s_report, 0) == pdTRUE;
+    if (s_pending && tud_hid_n_ready(0) &&
+        tud_hid_n_report(0, REPORT_ID_TOUCH, &s_report.touch_report, sizeof(s_report.touch_report))) {
+        s_inflight = true;
+        s_sent_us = now;
     }
 }
 
 esp_err_t app_hid_init(void)
 {
-    if (s_hid_queue != NULL) {
-        return ESP_OK;
-    }
-    s_hid_queue = xQueueCreate(10, sizeof(hid_report_t));
-    ESP_RETURN_ON_FALSE(s_hid_queue != NULL, ESP_ERR_NO_MEM, TAG,
-                        "创建 HID 报文队列失败");
-    ESP_RETURN_ON_FALSE(
-        xTaskCreatePinnedToCore(hid_send_task, "usb_hid", 4096, NULL,
-                                CONFIG_USB_TASK_PRIORITY, &s_hid_task, 1) == pdPASS,
-        ESP_ERR_NO_MEM, TAG, "创建 HID 发送任务失败");
-    xTaskNotifyGive(s_hid_task);
-    ESP_LOGI(TAG, "HID 触摸报文层已就绪");
+    if (s_queue) return ESP_ERR_INVALID_STATE;
+    s_queue = xQueueCreate(10, sizeof(hid_report_t));
+    if (!s_queue) return ESP_ERR_NO_MEM;
+    s_desired = (hid_report_t){.report_id = REPORT_ID_TOUCH};
+    app_hid_reset();
+    ESP_LOGI(TAG, "HID 触摸已就绪：USB任务串行发送，失败重试，重连同步");
     return ESP_OK;
 }
 
-/************************** TinyUSB HID 回调 **************************/
+void app_hid_deinit(void)
+{
+    if (s_queue) vQueueDelete(s_queue);
+    s_queue = NULL;
+}
 
 void tud_hid_report_complete_cb(uint8_t itf, uint8_t const *report, uint16_t len)
 {
-    (void)itf;
-    (void)report;
-    (void)len;
-    if (s_hid_task) {
-        xTaskNotifyGive(s_hid_task);
+    if (itf == 0 && s_inflight && len && report[0] == REPORT_ID_TOUCH) {
+        s_inflight = false;
+        s_pending = false;
     }
 }
 
-uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id,
-                               hid_report_type_t report_type,
+void tud_hid_report_failed_cb(uint8_t itf, hid_report_type_t type,
+                              uint8_t const *report, uint16_t len)
+{
+    (void)report; (void)len;
+    if (itf == 0 && type == HID_REPORT_TYPE_INPUT) s_inflight = false;
+}
+
+uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t type,
                                uint8_t *buffer, uint16_t reqlen)
 {
     (void)itf;
-    (void)report_type;
-    (void)reqlen;
-    if (report_id == REPORT_ID_MAX_COUNT) {
+    if (type == HID_REPORT_TYPE_FEATURE && report_id == REPORT_ID_MAX_COUNT && reqlen >= 1) {
         buffer[0] = HID_TOUCH_MAX_POINTS;
         return 1;
     }
     return 0;
 }
 
-void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id,
-                           hid_report_type_t report_type,
+void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t type,
                            uint8_t const *buffer, uint16_t bufsize)
 {
-    (void)itf;
-    (void)report_id;
-    (void)report_type;
-    (void)buffer;
-    (void)bufsize;
+    (void)itf; (void)report_id; (void)type; (void)buffer; (void)bufsize;
 }
-
-#endif // CFG_TUD_HID
+#endif

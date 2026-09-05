@@ -1,6 +1,12 @@
-# ESP32-P4 AXS15260D 6.2 寸 USB 副屏
+# ESP32-P4 USB 副屏（AXS15260D / JD9365TX）
 
 本分支用于把 Sila P4+C5 AIbox 的 AXS15260D 6.2 寸 MIPI-DSI 屏作为 Windows USB 扩展显示器（含触摸回传与驱动 U 盘：设备以 MSC 曝露内置的 Windows 驱动安装包，插上即装）。默认启动 USB 副屏模式；关闭该模式后，可运行 OV2710 MIPI-CSI 摄像头直显。
+
+当前 `sdkconfig` 选择 JD9365TX 5.08 寸 720×720；也支持 AXS15260D 6.2 寸 452×1280（Windows 横屏 1280×452）。下文竖屏参数用于 AXS15260D，切换面板时须同步 Windows 宽高。
+
+副屏已补齐流式组帧、断线/超时恢复、JPEG 尺寸与跨度校验、HID 可靠发送及 MSC 扇区写优化。显示采用三 framebuffer 按刷新事件安全复用，输入 JPEG 池默认四个；两级解码/PPA 流水线继续并行。实现依据、内存变化及验收边界见 [可靠性修复说明](main/usb_screen/可靠性修复说明.md)，回归方法见 [测试说明](tests/README.md)。
+
+AXS15260D 已完成烧录、USB 枚举、Windows 画面、触摸和驱动盘文件读回验证；用户随后反馈开机时屏幕四周闪烁，该问题仍待定位，不能视为已修复。JD9365TX 本轮只完成构建验证。
 
 ## 操作系统支持
 
@@ -18,7 +24,7 @@ Windows IDD 虚拟显示器 1280x452
     -> JPEG 压缩
     -> USB HS Vendor Bulk（最新帧优先，积压即丢）
     -> ESP32-P4 硬件 JPEG 解码为 RGB888（流水线级1）
-    -> PPA 硬件旋转 90 度直写 DPI 双 framebuffer（流水线级2，零拷贝切换）
+    -> PPA 硬件旋转 90 度直写 DPI 三 framebuffer（流水线级2，按刷新边界安全复用）
     -> AXS15260D 452x1280 面板扫描输出
 
 触摸：AXS15260 INT(GPIO27) -> 防抖滤波 -> 旋转映射 -> HID 触摸屏 -> Windows
@@ -31,7 +37,7 @@ AXS15260D 的面板原生坐标是 452×1280，Windows 侧使用横屏 1280×452
 | 文件 | 作用 |
 | :--- | :--- |
 | `main/main.c` | 初始化 AXP2101、AXS15260D，并按配置启动 USB 副屏或 OV2710 预览 |
-| `main/axs15260_lcd.c/.h` | AXS15260D MIPI DSI、RGB888 双 framebuffer、背光初始化 |
+| `main/axs15260_lcd.c/.h` | AXS15260D MIPI DSI、RGB888 framebuffer、背光初始化 |
 | `components/esp_lcd_axs15260` | AXS15260D 面板初始化命令、DPI 包装层和触摸底层驱动 |
 | `main/usb_screen/` | TinyUSB Vendor+HID、帧缓冲、JPEG 解码、PPA 旋转与触摸回传 |
 | `main/app_video.c/.h` | 非 USB 模式下的 OV2710 V4L2 取帧路径 |
@@ -47,7 +53,7 @@ AXS15260D 的面板原生坐标是 452×1280，Windows 侧使用横屏 1280×452
 - MIPI DSI：2 Lane，Lane 速率 1000Mbps。
 - DPI 像素时钟：48MHz。
 - 像素格式：RGB888，24bpp。
-- framebuffer：2 个。
+- framebuffer：USB 副屏模式 3 个，摄像头模式 2 个。
 - 面板初始化与 DPI 时序来源：`components/esp_lcd_axs15260/include/esp_lcd_axs15260.h` 及组件内厂家初始化序列。
 - 移植基线：本机已知可用工程 `E:\ESP32P4\esp32p4_6.2in_axs15260d`。
 
@@ -80,11 +86,12 @@ AXP2101 上电配置：
 主要默认配置位于 `sdkconfig.defaults`：
 
 - `CONFIG_APP_USB_SCREEN_MODE=y`：默认启用 USB 副屏。
-- `CONFIG_APP_USB_TOUCH_ENABLE=y`：触摸回传（复合设备，PID 0x2986；关闭则纯显示，PID 0x2987）。
+- `CONFIG_APP_USB_TOUCH_ENABLE=y`：触摸回传；关闭后仍有 MSC，复合设备继续使用 PID 0x2986。
 - `CONFIG_USB_EXTEND_SCREEN_WIDTH=1280`。
 - `CONFIG_USB_EXTEND_SCREEN_HEIGHT=452`。
 - `CONFIG_USB_EXTEND_SCREEN_MAX_FPS=40`。
 - `CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B=2000000`。
+- `CONFIG_USB_EXTEND_SCREEN_BUFFER_COUNT=4`：JPEG 输入池大小，可调 3～6。
 - ESP32-P4 v1.x、16MB Flash、HEX 200MHz PSRAM。
 - `CONFIG_IDF_EXPERIMENTAL_FEATURES=y`：**必需**。200MHz PSRAM + XIP 缺此项时 MSPI 时序偏差
   会静默损坏 DSI framebuffer（整屏不显示/花屏且无任何报错），本板已两次实测踩坑。

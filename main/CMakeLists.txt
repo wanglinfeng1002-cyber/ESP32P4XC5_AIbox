@@ -29,6 +29,8 @@ if(CONFIG_APP_USB_SCREEN_MODE)
         "usb_screen/app_assets.c"
         "usb_screen/app_msc.c"
         "usb_screen/usb_frame.c"
+        "usb_screen/frame_stream.c"
+        "usb_screen/jpeg_frame.c"
     )
     list(APPEND include_dirs "usb_screen" "usb_screen/tusb")
 endif()

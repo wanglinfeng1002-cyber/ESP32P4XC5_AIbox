@@ -35,9 +35,13 @@ esp_err_t usb_screen_start(esp_lcd_panel_handle_t panel,
                  esp_err_to_name(assets_ret));
     }
 #endif
-    ESP_RETURN_ON_ERROR(app_usb_init(), TAG, "USB 设备初始化失败");
+    esp_err_t usb_ret = app_usb_init();
+    if (usb_ret != ESP_OK) {
+        app_lcd_deinit();
+        ESP_LOGE(TAG, "USB 设备初始化失败：原因=%s", esp_err_to_name(usb_ret));
+        return usb_ret;
+    }
 #if CFG_TUD_HID
-    ESP_RETURN_ON_ERROR(app_hid_init(), TAG, "HID 报文层初始化失败");
     if (i2c_bus != NULL) {
         // 触摸失败不致命：屏幕仍可作纯显示扩展屏使用。
         esp_err_t touch_ret = app_touch_init(i2c_bus);

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -17,6 +18,8 @@ typedef struct {
     uint16_t height;
     uint32_t received;
     uint32_t total;
+    uint32_t session;
+    int64_t received_us;
 } frame_info_t;
 
 typedef struct {
@@ -27,6 +30,10 @@ typedef struct {
 } frame_t;
 
 esp_err_t frame_allocate(int nb_of_fb, size_t fb_size);
+// 仅在消费者任务已停止且 USB 未运行时释放。
+void frame_free_all(void);
+void frame_discard_filled(void);
+uint32_t frame_take_dropped_count(void);
 
 void frame_reset(frame_t *frame);
 

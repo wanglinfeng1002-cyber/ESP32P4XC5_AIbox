@@ -15,9 +15,7 @@
 extern "C" {
 #endif
 
-#define APP_ASSETS_MOUNT_POINT "/assets"
-
-/** 挂载 assets FAT 分区（wear levelling）。失败不致命，MSC 会报无介质。 */
+/** 挂载 assets 的 WL 块设备，由 PC 独占 FAT。失败不致命，MSC 会报无介质。 */
 esp_err_t app_assets_init(void);
 
 bool app_assets_msc_ready(void);

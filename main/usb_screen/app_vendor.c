@@ -1,210 +1,161 @@
 /*
  * SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
- *
  * SPDX-License-Identifier: Apache-2.0
  */
-
+#include <inttypes.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "app_usb.h"
 #include "app_lcd.h"
-#include "esp_timer.h"
 #include "usb_frame.h"
+#include "frame_stream.h"
 
 static const char *TAG = "app_vendor";
-static frame_t *current_frame = NULL;
+static frame_stream_t s_stream;
+static frame_t *s_current;
+static TaskHandle_t s_transfer_task;
+static uint32_t s_session;
+static int64_t s_last_rx_us, s_stats_us;
+static uint32_t s_frames, s_bytes, s_peak_bytes, s_dropped, s_timeouts;
 
-//--------------------------------------------------------------------+
-// Vendor 接收回调
-//--------------------------------------------------------------------+
-
-#define CONFIG_USB_VENDOR_RX_BUFSIZE  VENDOR_BUF_SIZE
-
-// 显示帧类型
-#define UDISP_TYPE_RGB565  0
-#define UDISP_TYPE_RGB888  1
-#define UDISP_TYPE_YUV420  2
-#define UDISP_TYPE_JPG     3
-#define UDISP_TYPE_END     0xff
-
-typedef struct {
-    uint16_t crc16;
-    uint8_t  type;
-    uint8_t cmd;
-    uint16_t x;
-    uint16_t y;
-    uint16_t width;
-    uint16_t height;
-    uint32_t frame_id: 10;
-    uint32_t payload_total: 22; // 补齐到 32 位对齐
-} __attribute__((packed)) udisp_frame_header_t;
-
-void transfer_task(void *pvParameter)
+static void transfer_task(void *arg)
 {
-    (void)pvParameter;
-    const esp_err_t ret = frame_allocate(6, CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "USB 副屏帧缓冲池创建失败：原因=%s", esp_err_to_name(ret));
-        vTaskDelete(NULL);
+    (void)arg;
+    while (1) {
+        frame_t *frame = frame_get_filled_latest();
+        if (!frame) continue;
+        app_lcd_draw(frame->data, frame->info.total, frame->info.width,
+                     frame->info.height, frame->info.session, frame->info.received_us);
+        frame_return_empty(frame);
+    }
+}
+
+static void begin_frame(void *ctx, const frame_stream_header_t *header)
+{
+    (void)ctx;
+    if (header->type != 3) {
+        s_dropped++;
         return;
     }
-    frame_t *usr_frame = NULL;
-    while (1) {
-        // 最新帧优先：积压的旧帧直接丢弃，保证显示内容始终跟手。
-        usr_frame = frame_get_filled_latest();
-        app_lcd_draw(usr_frame->data,  usr_frame->info.total, usr_frame->info.width, usr_frame->info.height);
-        frame_return_empty(usr_frame);
+    s_current = frame_get_empty();
+    if (!s_current) {
+        s_dropped++;
+        return;
+    }
+    s_current->info = (frame_info_t) {
+        .width = header->width, .height = header->height,
+        .total = header->total, .session = s_session,
+    };
+}
+
+static void receive_data(void *ctx, const uint8_t *data, size_t length)
+{
+    (void)ctx;
+    if (s_current && frame_add_data(s_current, data, length) != ESP_OK) {
+        frame_return_empty(s_current);
+        s_current = NULL;
+        s_dropped++;
     }
 }
 
-static bool buffer_skip(frame_info_t *frame_info, uint32_t len)
+static void end_frame(void *ctx)
 {
-    if (frame_info->received + len >= frame_info->total) {
-        return true;
+    (void)ctx;
+    if (!s_current) return;
+    // SOI 校验防止失步后误把普通负载当作 JPEG；详细尺寸在解码前再次校验。
+    if (s_current->data_len != s_current->info.total || s_current->data_len < 4 ||
+        s_current->data[0] != 0xff || s_current->data[1] != 0xd8) {
+        frame_return_empty(s_current);
+        s_dropped++;
+    } else {
+        s_current->info.received_us = esp_timer_get_time();
+        s_frames++;
+        s_bytes += s_current->info.total;
+        if (s_current->info.total > s_peak_bytes) s_peak_bytes = s_current->info.total;
+        if (frame_send_filled(s_current) != ESP_OK) s_dropped++;
     }
-    frame_info->received += len;
-    return false;
+    s_current = NULL;
 }
 
-static bool start_skip_frame(frame_info_t *frame_info, uint32_t total, uint32_t received)
+// 只由 TinyUSB 设备任务调用，和接收回调串行，无需跨任务修改解析器。
+void app_vendor_reset(void)
 {
-    memset(frame_info, 0, sizeof(*frame_info));
-    frame_info->total = total;
-    return !buffer_skip(frame_info, received);
+    if (s_current) frame_return_empty(s_current);
+    s_current = NULL;
+    frame_stream_reset(&s_stream);
+    app_lcd_set_session(++s_session);
+    frame_discard_filled();
+    s_last_rx_us = 0;
 }
 
-static bool buffer_fill(frame_t *frame, uint8_t *buf, uint32_t len)
+void app_vendor_poll(void)
 {
-    if (0 == len) {
-        return false;
+    const int64_t now = esp_timer_get_time();
+    if (frame_stream_pending(&s_stream) && s_last_rx_us && now - s_last_rx_us > 500000) {
+        s_timeouts++;
+        app_vendor_reset();
     }
-
-    if (frame_add_data(frame, buf, len) != ESP_OK) {
-        ESP_LOGW(TAG, "丢弃副屏帧：负载溢出，总长度=%"PRIu32"，已接收=%"PRIu32"，本段=%"PRIu32,
-                 frame->info.total, frame->info.received, len);
-        frame_return_empty(frame);
-        return true;
-    }
-    frame->info.received += len;
-
-    if (frame->info.received >= frame->info.total) {
-        frame_send_filled(frame);
-        return true;
-    }
-    return false;
-}
-
-void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize)
-{
-    static uint8_t rx_buf[CONFIG_USB_VENDOR_RX_BUFSIZE];
-    static bool skip_frame = false;
-    static frame_info_t skip_frame_info = {0};
-
-    while (tud_vendor_n_available(itf)) {
-        if (!current_frame && !skip_frame && tud_vendor_n_available(itf) < sizeof(udisp_frame_header_t)) {
-            break;
+    if (now - s_stats_us >= 5000000) {
+        const uint32_t old_dropped = frame_take_dropped_count();
+        if (s_frames || s_dropped || old_dropped || s_timeouts || s_stream.rejected_headers) {
+            ESP_LOGI(TAG, "USB接收统计：完整帧=%.1f帧/秒，流量=%.2fMB/秒，最大JPEG=%" PRIu32
+                     "字节，丢弃=%" PRIu32 "，回收旧帧=%" PRIu32 "，超时=%" PRIu32 "，失步字节=%" PRIu32,
+                     s_frames * 1000000.0 / (now - s_stats_us),
+                     (double)s_bytes / (now - s_stats_us), s_peak_bytes,
+                     s_dropped, old_dropped, s_timeouts, s_stream.rejected_headers);
         }
-
-        int read_res = tud_vendor_n_read(itf, rx_buf, CONFIG_USB_VENDOR_RX_BUFSIZE);
-        if (read_res > 0) {
-            if (!current_frame && !skip_frame) {
-                if (read_res < sizeof(udisp_frame_header_t)) {
-                    ESP_LOGW(TAG, "丢弃副屏帧：帧头过短，长度=%d", read_res);
-                    continue;
-                }
-
-                udisp_frame_header_t *pblt = (udisp_frame_header_t *)rx_buf;
-                uint32_t first_payload_len = read_res - sizeof(udisp_frame_header_t);
-
-                switch (pblt->type) {
-                case UDISP_TYPE_RGB565:
-                case UDISP_TYPE_RGB888:
-                case UDISP_TYPE_YUV420:
-                    ESP_LOGW(TAG, "丢弃副屏帧：不支持的帧类型=%u", pblt->type);
-                    skip_frame = start_skip_frame(&skip_frame_info, pblt->payload_total, first_payload_len);
-                    break;
-                case UDISP_TYPE_JPG: {
-                    if (pblt->x != 0 || pblt->y != 0 || pblt->width == 0 || pblt->height == 0 ||
-                        pblt->width > CONFIG_USB_EXTEND_SCREEN_WIDTH ||
-                        pblt->height > CONFIG_USB_EXTEND_SCREEN_HEIGHT) {
-                        ESP_LOGW(TAG, "丢弃副屏帧：区域无效，x=%u y=%u 宽=%u 高=%u 上限=%dx%d",
-                                 pblt->x, pblt->y, pblt->width, pblt->height,
-                                 CONFIG_USB_EXTEND_SCREEN_WIDTH, CONFIG_USB_EXTEND_SCREEN_HEIGHT);
-                        skip_frame = start_skip_frame(&skip_frame_info, pblt->payload_total, first_payload_len);
-                        break;
-                    }
-                    if (pblt->payload_total == 0 || pblt->payload_total > CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B) {
-                        ESP_LOGW(TAG, "丢弃副屏帧：负载长度=%"PRIu32"，上限=%u",
-                                 (uint32_t)pblt->payload_total, CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B);
-                        skip_frame = start_skip_frame(&skip_frame_info, pblt->payload_total, first_payload_len);
-                        break;
-                    }
-
-                    static int fps_count = 0;
-                    static int64_t start_time = 0;
-                    if (start_time == 0) {
-                        start_time = esp_timer_get_time();
-                    }
-                    fps_count++;
-                    if (fps_count == 50) {
-                        int64_t end_time = esp_timer_get_time();
-                        ESP_LOGI(TAG, "USB 副屏输入帧率：%f FPS", 1000000.0 / ((end_time - start_time) / 50.0));
-                        start_time = end_time;
-                        fps_count = 0;
-                    }
-
-                    current_frame = frame_get_empty();
-                    if (current_frame) {
-                        current_frame->info.width = pblt->width;
-                        current_frame->info.height = pblt->height;
-                        current_frame->info.total = pblt->payload_total;
-                        current_frame->info.received = 0;
-                        ESP_LOGD(TAG, "接收副屏帧：读取=%d x=%d y=%d 宽=%d 高=%d 总长度=%"PRIu32" 解码字节=%d",
-                                 read_res, pblt->x, pblt->y, pblt->width, pblt->height,
-                                 current_frame->info.total,
-                                 (pblt->width) * (pblt->height) * 2);
-                        if (buffer_fill(current_frame, &rx_buf[sizeof(udisp_frame_header_t)], first_payload_len)) {
-                            current_frame = NULL;
-                        }
-                    } else {
-                        skip_frame = start_skip_frame(&skip_frame_info, pblt->payload_total, first_payload_len);
-                        // 背压丢帧属正常流控（输入快于显示时必然发生），限频统计而非逐帧报错。
-                        static int64_t drop_log_start_us = 0;
-                        static uint32_t drop_count = 0;
-                        drop_count++;
-                        const int64_t now_us = esp_timer_get_time();
-                        if (now_us - drop_log_start_us >= 1000000) {
-                            ESP_LOGW(TAG, "副屏输入超出处理能力，最新帧优先丢弃：近1秒丢弃=%" PRIu32 " 帧",
-                                     drop_count);
-                            drop_count = 0;
-                            drop_log_start_us = now_us;
-                        }
-                        // 让出调度，避免接收任务持续占用 CPU。
-                        vTaskDelay(1 / portTICK_PERIOD_MS);
-                    }
-                    break;
-                }
-                case UDISP_TYPE_END:
-                    break;
-                default:
-                    ESP_LOGE(TAG, "副屏帧命令无效：类型=%u", pblt->type);
-                    break;
-                }
-            } else if (skip_frame) {
-                if (buffer_skip(&skip_frame_info, read_res)) {
-                    current_frame = NULL;
-                    skip_frame = false;
-                }
-            } else {
-                if (buffer_fill(current_frame, rx_buf, read_res)) {
-                    current_frame = NULL;
-                }
-            }
-        }
+        s_stats_us = now;
+        s_frames = s_bytes = s_peak_bytes = s_dropped = s_timeouts = 0;
+        s_stream.rejected_headers = 0;
     }
+}
+
+void tud_vendor_rx_cb(uint8_t itf, uint8_t const *buffer, uint16_t bufsize)
+{
+    (void)buffer;
+    (void)bufsize;
+    uint8_t rx_buf[VENDOR_BUF_SIZE];
+    // 有界消费，避免持续流量占住 TinyUSB 任务，使 HID/MSC/超时检查饥饿。
+    uint32_t budget = tud_vendor_n_available(itf);
+    while (budget) {
+        uint32_t count = budget < sizeof(rx_buf) ? budget : sizeof(rx_buf);
+        count = tud_vendor_n_read(itf, rx_buf, count);
+        if (!count) break;
+        s_last_rx_us = esp_timer_get_time();
+        frame_stream_feed(&s_stream, rx_buf, count);
+        budget -= count;
+    }
+}
+
+void app_vendor_deinit(void)
+{
+    if (s_transfer_task) vTaskDelete(s_transfer_task);
+    s_transfer_task = NULL;
+    s_current = NULL;
+    frame_free_all();
 }
 
 esp_err_t app_vendor_init(void)
 {
-    xTaskCreatePinnedToCore(transfer_task, "transfer_task", 4096, NULL, CONFIG_VENDOR_TASK_PRIORITY, NULL, 1);
+    if (s_transfer_task) return ESP_ERR_INVALID_STATE;
+    // 枚举之前同步完成帧池分配，避免 USB 回调访问尚未创建的队列。
+    esp_err_t ret = frame_allocate(CONFIG_USB_EXTEND_SCREEN_BUFFER_COUNT,
+                                   CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B);
+    if (ret != ESP_OK) return ret;
+    const frame_stream_callbacks_t callbacks = {
+        .begin = begin_frame, .data = receive_data, .end = end_frame,
+    };
+    frame_stream_init(&s_stream, CONFIG_USB_EXTEND_SCREEN_WIDTH,
+                      CONFIG_USB_EXTEND_SCREEN_HEIGHT,
+                      CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B, callbacks, NULL);
+    s_stats_us = esp_timer_get_time();
+    app_vendor_reset();
+    if (xTaskCreatePinnedToCore(transfer_task, "usb_decode", 4096, NULL,
+                               CONFIG_VENDOR_TASK_PRIORITY, &s_transfer_task, 1) != pdPASS) {
+        app_vendor_deinit();
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "副屏接收已就绪：帧池=%d个，单帧上限=%d字节",
+             CONFIG_USB_EXTEND_SCREEN_BUFFER_COUNT, CONFIG_USB_EXTEND_SCREEN_FRAME_LIMIT_B);
     return ESP_OK;
 }

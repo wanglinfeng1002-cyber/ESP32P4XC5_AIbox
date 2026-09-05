@@ -4,7 +4,7 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * 显示-only USB 副屏的 TinyUSB 配置：仅保留 Vendor Bulk 接口，去掉 HID/UAC。
+ * USB 副屏的 TinyUSB 配置：Vendor Bulk、可选 HID、MSC，不启用 UAC。
  * 由 esp-iot-solution usb_extend_screen 示例裁剪而来。
  */
 
@@ -96,7 +96,8 @@ extern "C" {
 #endif
 /*!< MSC U 盘：曝露 assets FAT 分区（内含 Windows 驱动安装包） */
 #define CFG_TUD_MSC                  1
-#define CFG_TUD_MSC_EP_BUFSIZE       (CONFIG_USB_HS ? 512 : 64)
+// MSC 传输缓冲可大于端点最大包长；以 4 KiB 聚合写入，降低 Flash 擦写次数。
+#define CFG_TUD_MSC_EP_BUFSIZE       4096
 
 /*!< 不启用 UAC */
 #define CFG_TUD_AUDIO                0

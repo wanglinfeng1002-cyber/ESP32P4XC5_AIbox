@@ -4,7 +4,7 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * 显示-only USB 副屏描述符实现：仅 Vendor 接口，PID 默认 0x2987。
+ * USB 副屏复合描述符：Vendor、可选 HID 和 MSC，PID 默认 0x2986。
  * Vendor 字符串描述符里携带分辨率/JPEG质量/帧率/帧上限，供 Windows IDD 驱动解析。
  */
 
@@ -79,28 +79,59 @@ uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
                              TUD_HID_DESC_LEN * CFG_TUD_HID + \
                              TUD_MSC_DESC_LEN * CFG_TUD_MSC)
 
-uint8_t const desc_fs_configuration[] = {
-    // Config number, interface count, string index, total length, attribute, power in mA
-    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, 0, 100),
-    // Interface number, string index, EP Out & IN address, EP size
-    // CFG_TUD_VENDOR_EPSIZE 在 HS 下即为 512，P4 恒以 HS 枚举，无需单独 HS 描述符。
-    TUD_VENDOR_DESCRIPTOR(ITF_NUM_VENDOR, STR_INDEX_VENDOR, EPNUM_VENDOR, 0x80 | EPNUM_VENDOR, CFG_TUD_VENDOR_EPSIZE),
 #if CFG_TUD_HID
-    // Interface number, string index, protocol, report descriptor len, EP In address, size & polling interval
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID, STR_INDEX_HID, HID_ITF_PROTOCOL_NONE, sizeof(desc_hid_report), (0x80 | EPNUM_HID_DATA), CFG_TUD_HID_EP_BUFSIZE, 10),
+#define USB_HID_DESC(interval) \
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID, STR_INDEX_HID, HID_ITF_PROTOCOL_NONE, sizeof(desc_hid_report), \
+                       (0x80 | EPNUM_HID_DATA), CFG_TUD_HID_EP_BUFSIZE, interval),
+#else
+#define USB_HID_DESC(interval)
 #endif
 #if CFG_TUD_MSC
-    // Interface number, string index, EP Out & In address, EP size
-    TUD_MSC_DESCRIPTOR(ITF_NUM_MSC, STR_INDEX_MSC, EPNUM_MSC, 0x80 | EPNUM_MSC, CFG_TUD_MSC_EP_BUFSIZE),
+#define USB_MSC_DESC(packet) \
+    TUD_MSC_DESCRIPTOR(ITF_NUM_MSC, STR_INDEX_MSC, EPNUM_MSC, 0x80 | EPNUM_MSC, packet),
+#else
+#define USB_MSC_DESC(packet)
 #endif
-};
+
+// USB 2.0：HS Bulk 最大包长 512，FS 为 64；MSC 的 4 KiB 软件缓冲不能写入 wMaxPacketSize。
+// HS 中断间隔以 2^(bInterval-1) 个微帧计，6 对应 4ms；FS 的 4 直接表示 4ms。
+#define USB_CONFIG_BODY(packet, interval) \
+    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, 0, 100), \
+    TUD_VENDOR_DESCRIPTOR(ITF_NUM_VENDOR, STR_INDEX_VENDOR, EPNUM_VENDOR, 0x80 | EPNUM_VENDOR, packet), \
+    USB_HID_DESC(interval) \
+    USB_MSC_DESC(packet)
+
+static const uint8_t desc_fs_configuration[] = {USB_CONFIG_BODY(64, 4)};
+static const uint8_t desc_hs_configuration[] = {USB_CONFIG_BODY(512, 6)};
 
 // Invoked when received GET CONFIGURATION DESCRIPTOR
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index)
 {
     (void) index;
-    return desc_fs_configuration;
+    return tud_speed_get() == TUSB_SPEED_HIGH ? desc_hs_configuration : desc_fs_configuration;
 }
+
+#if CONFIG_USB_HS
+uint8_t const *tud_descriptor_other_speed_configuration_cb(uint8_t index)
+{
+    (void)index;
+    static uint8_t descriptor[CONFIG_TOTAL_LEN];
+    memcpy(descriptor, tud_speed_get() == TUSB_SPEED_HIGH ? desc_fs_configuration : desc_hs_configuration,
+           sizeof(descriptor));
+    descriptor[1] = TUSB_DESC_OTHER_SPEED_CONFIG;
+    return descriptor;
+}
+
+uint8_t const *tud_descriptor_device_qualifier_cb(void)
+{
+    static const tusb_desc_device_qualifier_t qualifier = {
+        .bLength = sizeof(tusb_desc_device_qualifier_t),
+        .bDescriptorType = TUSB_DESC_DEVICE_QUALIFIER, .bcdUSB = 0x0200,
+        .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE, .bNumConfigurations = 1,
+    };
+    return (const uint8_t *)&qualifier;
+}
+#endif
 
 //--------------------------------------------------------------------+
 // String Descriptors

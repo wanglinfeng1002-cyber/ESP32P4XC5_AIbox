@@ -1,7 +1,7 @@
 menu "应用模式"
 
     config APP_USB_SCREEN_MODE
-        bool "作为 USB 扩展副屏运行（仅显示）"
+        bool "作为 USB 扩展副屏运行"
         default y
         help
             使能后开机把本机作为 Windows USB 扩展显示器（副屏），
@@ -37,15 +37,14 @@ menu "USB 扩展副屏配置"
         bool "启用触摸回传（HID 触摸屏接口）"
         default y
         help
-            开启后设备为复合形态（Vendor+HID），PID 需用 0x2986（IDD 驱动绑 MI_00）；
-            纯显示单接口形态用 PID 0x2987。
+            开启后增加 HID 触摸接口。MSC 始终存在，开关均需用复合设备
+            PID 0x2986（IDD 驱动绑 MI_00）。
 
     config TUSB_PID
-        hex "USB 设备 PID（复合 0x2986 / 仅显示 0x2987）"
-        default 0x2986 if APP_USB_TOUCH_ENABLE
-        default 0x2987
+        hex "USB 设备 PID（含 MSC 的复合设备使用 0x2986）"
+        default 0x2986
         help
-            显示-only 设备用 0x2987；驱动 INF 里 DeviceName 需与之匹配。
+            MSC 始终启用，关闭 HID 后仍为复合设备，驱动绑定 MI_00。
     config TUSB_MANUFACTURER
         string "USB 设备制造商"
         default "Espressif"
@@ -81,6 +80,15 @@ menu "USB 扩展副屏配置"
     config USB_EXTEND_SCREEN_FRAME_LIMIT_B
         int "单帧 JPEG 最大字节数"
         default 2000000
+        range 1024 4194303
+
+    config USB_EXTEND_SCREEN_BUFFER_COUNT
+        int "JPEG 输入缓冲数量"
+        default 4
+        range 3 6
+        help
+            接收和解码各占一个缓冲，剩余缓冲保存待处理帧。
+            缓冲耗尽时回收未解码旧帧，保留最新帧；单帧上限独立配置。
 
     config USB_TASK_PRIORITY
         int "TinyUSB 任务优先级"

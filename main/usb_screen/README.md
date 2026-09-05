@@ -17,20 +17,20 @@ Windows IDD 生成 1280x452 虚拟显示器并压缩 JPEG
     -> USB HS 480Mbps Vendor Bulk
     -> tud_vendor_rx_cb 收帧组帧（最新帧优先，积压即丢）
     -> 级1：JPEG 硬件解码为 RGB888（双解码槽位）
-    -> 级2：PPA 硬件旋转 90 度，直写 DPI 双 framebuffer（零拷贝切换）
+    -> 级2：PPA 硬件旋转 90 度，直写 DPI 三 framebuffer（按刷新边界复用）
     -> AXS15260D 452x1280 面板扫描输出
 
 AXS15260 触摸 INT(GPIO27) -> 触摸任务读 I2C -> 防抖滤波
     -> 旋转映射到 Windows 横屏坐标 -> HID 触摸报文 -> Windows
 ```
 
-解码与旋转是两级流水线（独立硬件引擎并行），单帧设备端约 10-15ms。三级"最新帧优先"丢帧策略（接收队列、解码槽位）保证输入超过吞吐时延迟不累积。
+解码与旋转是两级流水线，接收队列与解码槽位按最新帧优先回收。当前配置为 JD9365TX 720×720，同向输出；上述旋转链路适用于 AXS15260D。实际耗时以新增分阶段日志和板上验证为准，不能把历史 10～15ms 当作完整端到端延迟。修复与测试细节见 [可靠性修复说明](可靠性修复说明.md)。
 
 ## USB 形态与分辨率协商（重要）
 
 - VID：`0x303A`。
 - PID：**`0x2986`**（复合设备 Vendor+HID+MSC，Windows IDD 驱动绑 `MI_00`）。
-  仅显示的单接口形态用 `0x2987`（`menuconfig` 关闭 `APP_USB_TOUCH_ENABLE`）。
+  MSC 始终开启，关闭 `APP_USB_TOUCH_ENABLE` 后仍为复合设备，继续使用 `0x2986`；本工程不提供单接口 `0x2987` 形态。
   签名驱动 INF 只含这两个匹配项，PID 与接口形态不匹配会导致驱动绑错。
 - 分辨率通过 **Product 字符串描述符**告知驱动，格式 `R<宽>x<高>`（如 `R1280x452`）。
   驱动源码 `sscanf("R%dx%d")` 只读 iProduct；官方示例把参数放接口字符串且写成 高x宽，
@@ -55,10 +55,10 @@ AXS15260 触摸 INT(GPIO27) -> 触摸任务读 I2C -> 防抖滤波
 | `usb_screen.c/.h` | 对外入口 `usb_screen_start(panel, i2c_bus)` |
 | `app_usb.c/.h` | TinyUSB 设备与 USB HS PHY 初始化 |
 | `app_vendor.c` | Vendor 帧头解析、组帧、最新帧优先消费与背压丢帧 |
-| `app_lcd.c/.h` | JPEG 硬解码 + PPA 旋转两级流水线，直写 DPI 双 framebuffer |
-| `app_hid.c` | HID 触摸报文队列与发送任务 |
+| `app_lcd.c/.h` | JPEG 硬解码 + PPA 旋转两级流水线，三 framebuffer 安全复用 |
+| `app_hid.c` | HID 报文队列、TinyUSB 任务串行发送与失败重试 |
 | `app_touch.c/.h` | 触摸 INT 事件读取、防抖滤波、坐标映射 |
-| `app_assets.c/.h` | assets FAT 分区挂载（wear levelling）与 MSC 扇区读写 |
+| `app_assets.c/.h` | assets WL 块设备与 MSC 扇区读写，FAT 由 PC 独占 |
 | `app_msc.c` | MSC U 盘 SCSI 回调 |
 | `usb_frame.c/.h` | 帧缓冲池、empty/filled 队列与最新帧优先取帧 |
 | `tusb/tusb_config.h` | TinyUSB Vendor/HID 配置 |
@@ -70,11 +70,12 @@ AXS15260 触摸 INT(GPIO27) -> 触摸任务读 I2C -> 防抖滤波
 
 `menuconfig -> USB 扩展副屏配置`：
 
-- `APP_USB_TOUCH_ENABLE`：触摸回传开关（默认开；开=PID 0x2986，关=0x2987）。
+- `APP_USB_TOUCH_ENABLE`：触摸回传开关，开关均使用复合设备 PID 0x2986。
 - `USB_EXTEND_SCREEN_WIDTH` / `HEIGHT`：Windows 横屏分辨率，1280×452。
 - `USB_EXTEND_SCREEN_JPEG_QUALITY`：JPEG 质量 1-10，当前 6。
 - `USB_EXTEND_SCREEN_MAX_FPS`：最大帧率，当前 40。
 - `USB_EXTEND_SCREEN_FRAME_LIMIT_B`：单帧 JPEG 上限，2000000 字节。
+- `USB_EXTEND_SCREEN_BUFFER_COUNT`：输入 JPEG 帧池，默认 4 个，可选 3～6。
 
 改分辨率时必须同步确认：Product 字符串（自动跟随 Kconfig）、`app_vendor.c` 帧尺寸校验、`app_lcd.c` PPA 输出尺寸、HID 报告描述符逻辑范围。
 
@@ -100,5 +101,5 @@ AXS15260 触摸 INT(GPIO27) -> 触摸任务读 I2C -> 防抖滤波
 ## 硬件前提
 
 - P4 USB HS 口连接 PC。
-- `axs15260_lcd_init()` 已完成 2 Lane MIPI DSI、RGB888 双 framebuffer 和背光初始化。
+- 所选面板初始化函数已完成 2 Lane MIPI DSI、三个 framebuffer 和背光初始化。
 - `main.c` 已创建 I2C1 总线（AXP2101 与触摸共享）并传入 `usb_screen_start()`。

@@ -3,6 +3,8 @@
 // 面板时序来自 components/esp_lcd_axs15260，板级 GPIO 来自 Sila P4+C5 原理图。
 
 #include "axs15260_lcd.h"
+#include "sdkconfig.h"
+#include "display_buffers.h"
 
 #include "driver/gpio.h"
 #include "esp_check.h"
@@ -82,7 +84,7 @@ esp_err_t axs15260_lcd_init(esp_lcd_panel_handle_t *out_panel,
 
     esp_lcd_dpi_panel_config_t dpi_cfg =
         AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB888);
-    dpi_cfg.num_fbs = 2;
+    dpi_cfg.num_fbs = PANEL_FRAMEBUFFERS;
     dpi_cfg.in_color_format = LCD_COLOR_FMT_RGB888;
     dpi_cfg.out_color_format = LCD_COLOR_FMT_RGB888;
     // 已知可用的 6.2 寸工程禁用 DMA2D 拷贝，避免 PSRAM 条带地址触发 cache_msync 异常。

@@ -24,6 +24,7 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_lcd_touch_axs15260.h"
 #include "panel_select.h"   // PANEL_NAME / 面板分辨率
 #include "freertos/FreeRTOS.h"
@@ -314,12 +315,17 @@ static void send_touch_report(bool pressed, const touch_sample_t *sample)
         report.touch_report.data[0].width = sample->size;
         report.touch_report.data[0].height = sample->size;
     }
-    tinyusb_hid_touch_report(&report);
+    // 队列满时保留当前边沿并重试，不把未入队的抬起记录为已发送。
+    // USB 断开/挂起时发送层会接受状态快照，因此不会无限堵在离线队列。
+    while (!tinyusb_hid_touch_report(&report)) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
 }
 
 static void touch_task(void *arg)
 {
     (void)arg;
+    int64_t read_error_since = 0;
 
     while (1) {
         // 会话期（已按下或按下候选确认中）以固定周期跟踪；
@@ -339,10 +345,8 @@ static void touch_task(void *arg)
 #if CONFIG_APP_PANEL_JD9365TX_5_08IN
         uint16_t px = 0, py = 0;
         bool pressed_now = false;
-        if (jd9365tx_touch_read(&px, &py, &pressed_now) != ESP_OK) {
-            continue;
-        }
-        if (pressed_now && px < TOUCH_PANEL_H_RES && py < TOUCH_PANEL_V_RES) {
+        esp_err_t read_ret = jd9365tx_touch_read(&px, &py, &pressed_now);
+        if (read_ret == ESP_OK && pressed_now && px < TOUCH_PANEL_H_RES && py < TOUCH_PANEL_V_RES) {
             raw.x = px;
             raw.y = py;
             raw.size = TOUCH_DEFAULT_SIZE;   // In-Cell 不上报接触面积
@@ -352,10 +356,8 @@ static void touch_task(void *arg)
         }
 #else
         axs15260_touch_data_t data = {0};
-        if (axs15260_touch_read(s_tp, &data) != ESP_OK) {
-            continue;
-        }
-        if (data.point_num > 0) {
+        esp_err_t read_ret = axs15260_touch_read(s_tp, &data);
+        if (read_ret == ESP_OK && data.point_num > 0) {
             const axs15260_touch_point_t *pt = &data.points[0];
             if (pt->x < TOUCH_PANEL_H_RES && pt->y < TOUCH_PANEL_V_RES) {
                 raw.x = pt->x;
@@ -367,6 +369,19 @@ static void touch_task(void *arg)
             }
         }
 #endif
+
+        if (read_ret != ESP_OK) {
+            const int64_t now = esp_timer_get_time();
+            if (!read_error_since) read_error_since = now;
+            if (session_active && now - read_error_since >= 200000) {
+                send_touch_report(false, NULL);
+                memset(&s_filter, 0, sizeof(s_filter));
+                ESP_LOGW(TAG, "触摸读取持续失败：已解除按下状态，等待新中断恢复，原因=%s",
+                         esp_err_to_name(read_ret));
+            }
+            continue;
+        }
+        read_error_since = 0;
 
         touch_sample_t filtered = {0};
         bool pressed = false;
@@ -433,4 +448,3 @@ esp_err_t app_touch_init(i2c_master_bus_handle_t i2c_bus)
 }
 
 #endif // CFG_TUD_HID
-

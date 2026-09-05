@@ -15,6 +15,8 @@
 // SSD_MODE(0,1) 要求非突发 + 同步脉冲视频模式。
 
 #include "jd9365tx_lcd.h"
+#include "sdkconfig.h"
+#include "display_buffers.h"
 
 #include <string.h>
 
@@ -246,7 +248,7 @@ esp_err_t jd9365tx_lcd_init(esp_lcd_panel_handle_t *out_panel,
         .in_color_format = LCD_DPI_COLOR_FMT,
         .out_color_format = LCD_DPI_COLOR_FMT,
         // 双缓冲：副屏靠 draw_bitmap 传 fb 自身指针零拷贝切帧
-        .num_fbs = 2,
+        .num_fbs = PANEL_FRAMEBUFFERS,
         .video_timing = {
             .h_size = JD9365TX_LCD_H_RES,
             .v_size = JD9365TX_LCD_V_RES,
