@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,21 @@ import codex_host_ui
 
 
 class CodexHostMacProcessTest(unittest.TestCase):
+    @unittest.skipIf(sys.platform.startswith("win"), "此用例验证 macOS / Unix 的 venv 符号链接")
+    def test_background_python_preserves_virtual_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            venv = Path(temp_dir) / "独立环境"
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)],
+                           check=True, capture_output=True)
+            python = venv / "bin" / "python"
+            with mock.patch.object(codex_host_ui.sys, "executable", str(python)):
+                exe, _ = codex_host_ui.host_executable()
+            result = subprocess.run(
+                [str(exe), "-c", "import sys; print(sys.prefix != sys.base_prefix)"],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout.strip(), "True")
+
     def test_running_codex_desktop_is_detected_on_macos(self) -> None:
         result = CompletedProcess(
             ["pgrep"], 0, "123\n", "")

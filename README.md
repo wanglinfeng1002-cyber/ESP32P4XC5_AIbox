@@ -96,17 +96,17 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 
 ## logo 一键语音对话
 
-点左上角 ChatGPT logo：板端发 `set_dictation {action:"toggle"}`，上位机用 UI Automation 点 Desktop 输入框旁的**"听写"**按钮开始语音输入；再点一次 logo 则点**"转录并发送"**，说过的话转成文字直接发出成为新一轮对话。听写中 Desktop 那排按钮变为"取消听写 / 停止听写 / 转录并发送"，上位机按此判定状态并回 `dictation_set {ok, on}`；板端听写中把 logo 染红呼吸、开始/结束各有提示音。此功能只有 Windows 的 UI 自动化路径，没有 config 兜底。
+点左上角 ChatGPT logo：板端发 `set_dictation {action:"toggle"}`，上位机用 UI Automation 点 Desktop 输入框旁的**"听写"**按钮开始语音输入；再点一次 logo 则点**"转录并发送"**，说过的话转成文字直接发出成为新一轮对话。听写中 Desktop 那排按钮变为"取消听写 / 停止听写 / 转录并发送"，上位机按此判定状态并回 `dictation_set {ok, on}`；板端听写中把 logo 染红呼吸、开始/结束各有提示音。此功能只有 UI 自动化路径（Windows UIA / macOS AX），没有 config 兜底。
 
 **应答语义**：`effort_set` / `fast_set` 的 `ok` 以 Desktop 选择器是否真的改变为准——Desktop 在运行但自动化失败（被遮挡、控件没找到）回 `ok=false`，同时把刚写入的 config 恢复为旧值，板端回退并播错误音；Desktop 没运行时只写 config 也算 `ok=true`，并附 `desktop=false`。macOS 若检测到 Desktop 正在运行但没有实时自动化能力，则明确失败并回滚，避免屏幕与电脑显示不一致。板端所有待定态都有 1 秒看门狗，15 秒没应答自动回退。USB 发送不完整时重试 3 次，仍不完整则把剩余字节放回队首下次继续，不会丢半条命令。
 
-**macOS**：`tools/codex_desktop_mac.py` 用 Accessibility API 实现与 Windows 对等的接口（`available / DesktopPicker / apply_dictation / diagnose`），上位机按平台由 `desktop_backend()` 选择后端。原理：给 Codex 应用元素设 `AXManualAccessibility=true` 让 Chromium 建 AX 树（对应 Windows 的 IAccessible2 查询），按 AXRole/标题找"选择强度"按钮、菜单里的 AXCheckBox/AXMenuItem 与"听写/转录并发送"按钮，用 `AXPress` 代替鼠标点击，方向键通过 `CGEventPostToPid` 只发给 Codex 进程（不抢前台、不动鼠标）。前置条件是给运行上位机的 python 授予"辅助功能"权限，首次调用会弹系统提示；未授权时退回只写 config。**该模块按 Chromium/Electron 的 AX 行为编写，尚未在 Mac 上实测**：请先执行 `python3 codex_desktop_mac.py dump` 导出实际控件树核对名字，`python3 codex_desktop_mac.py read` 输出分步诊断。依赖 `pyobjc-framework-Cocoa/ApplicationServices/Quartz`（requirements-host.txt 的 darwin 条件），U 盘 `Mac/install.command` 会一并复制并安装。
+**macOS**：`tools/codex_desktop_mac.py` 用 Accessibility API 实现与 Windows 对等的接口（`available / DesktopPicker / apply_dictation / diagnose / access_hint`），上位机按平台由 `desktop_backend()` 选择后端。已在 Codex Desktop 152.x（`ChatGPT.app`，bundle `com.openai.codex`）上核对控件树：Chromium 默认只暴露两个 `AXMenuBar`，给应用元素设 `AXManualAccessibility` / `AXEnhancedUserInterface` 后才出现 `AXWindow → AXWebArea`，判定就绪必须看到窗口和网页区域而不能数节点总数（菜单栏本身就有两百多项）；主窗口在其它桌面空间或被最小化时 `AXWindows` 为空，后端明确报"窗口不可访问"。选择器是输入框右下的 `AXPopUpButton`，标题为 `<模型名> <档位>`（如 `GPT-6 Astra 高`，模型名不限定格式，空态为 `选择强度`）；听写按钮 `AXButton "听写" / "停止听写" / "转录并发送"` 与 Windows 同名。菜单实测为 `AXGroup "Select effort"`（英文 aria-label）内的 `AXMenuItem "强度"`、带 `AXValue` 的 `AXMenuItem "启用快速模式/启用标准模式"` 倍速开关和 `AXStaticText "<模型> <档位>，第 N 项，共 5 项。"`，名字全在 `AXDescription` 上，所以按名字而非角色匹配，搜索范围限定在窗口内以跳过菜单栏。五档顺序按真机实测为 `EFFORT_SLOTS = (low, medium, high, xhigh, ultra)`，文案 轻度/标准/深度/极高/Ultra，config 为 high 时选择器停在第 3 项、按钮短标签为"高"；到达目标项后再用文案复核。这与 Windows 后端按 minimal 起算的 `EFFORT_ORDER` 差一档，Windows 侧尚未用同样方法实测。Desktop 改选择器不回写 config.toml，所以上位机写 config 与驱动选择器两步都要做。在 gpt-6-astra 上实测：切 中/Ultra/高 各 2~3 秒，倍速开关和听写开始/取消均成功。用 `AXPress` 代替鼠标点击，方向键/ESC 通过 `CGEventPostToPid` 只发给 Codex 进程（不抢前台、不动鼠标）。前置条件是授予"辅助功能"权限：TCC 按解释器真实路径记账，`venv/bin/python` 是符号链接，要放行的是 `accessibility_target_path()` 解析出的 Homebrew/python.org 可执行文件；`python3 codex_desktop_mac.py grant` 会打开设置页并在 Finder 里选中该文件，`trust` 查看状态，系统提示框每个进程只弹一次。未授权时后端返回失败并通过 `access_hint()` 让上位机日志写明原因（每分钟最多一次）。诊断命令：`read` 分步自检、`dump` 导出窗口控件树、`menu` 打开选择器菜单并导出新增节点。依赖 `pyobjc-framework-Cocoa/ApplicationServices/Quartz`（requirements-host.txt 的 darwin 条件），U 盘 `Mac/install.command` 会一并复制、安装、清理旧模块并在结尾检查授权状态。
 
 **后台日志**：上位机自行维护 `~/.codex_pet_host/logs/host.log`，单文件上限 8 MiB、最多保留 3 个历史文件；PM2 的标准输出改送系统空设备，避免双重持有同一日志文件和长期运行后无限增长。
 
 ## 设备重启与消息补发
 
-固件每次上电随机生成 `boot_id` 随 `hello` 上报。上位机只在 `boot_id` 变化时补发最近 3 条回复（消息中心不持久化，重启后为空）；单纯重启上位机或 USB 抖动重连不会重放，避免重复卡片。
+固件每次上电随机生成 `boot_id` 随 `hello` 上报。上位机只在 `boot_id` 变化时补发最近 3 条回复（消息中心不持久化，重启后为空）；单纯重启上位机或 USB 抖动重连不会重放，避免重复卡片。注意 `open_codex_serial()` 在打开串口时就把第一条 `hello` 读走了，它挂在 `ser.codex_hello` 上，`HostWorker` 连接后立刻交给 `handle_hello()` 处理（记录固件版本、推会话快照、按 boot_id 补发）；此前这条 hello 被吞掉，导致设备重启后既不补发也不推 `session_status`。上位机日志会在会话状态的模型/强度/倍速变化时记一条"发送会话状态"，便于确认设备到底收到了什么。构建注意：macOS 上 `export.sh` 会按 PATH 里的 `python3` 选虚拟环境，Homebrew 的 3.14 与已安装的 `idf5.5_py3.9_env` 不匹配时需 `PATH=/usr/bin:$PATH` 先选系统 3.9；组件仓库 `components-file.espressif.com` 经本地代理会 TLS 失败，构建时去掉 `HTTP_PROXY/HTTPS_PROXY`。
 
 ## 会话状态显示
 
@@ -154,7 +154,9 @@ python tools\codex_tail.py
 
 上位机默认查找 `VID:PID=303A:4001` 的 USB CDC 设备。macOS 使用系统自带的 CDC/MSC 驱动，不需要安装任何 INF；`Windows/` 目录里的 xfz1986 是副屏 IDD 驱动，macOS 上没有对应实现。
 
-app-server 候选路径按平台区分：Windows 走 AppX 仓库 → 运行中进程 → VS Code `win32-x64` 扩展；macOS 走 `/Applications` 与 `~/Applications` 下的 `Codex.app` / `ChatGPT.app`，再退到 VS Code 的 `darwin-arm64` / `darwin-x64` 扩展。两个 mac 安装脚本都会挑一个自带 tkinter 的 Python（Darwin 上优先 `/usr/bin/python3`），已有虚拟环境缺 tkinter 时自动重建。macOS 进程检查使用系统 `ps`，终止旧后台前还会核对命令行确属 Codex Pet，陈旧锁文件不会误伤复用同一 PID 的其它程序。
+app-server 候选路径按平台区分：Windows 走 AppX 仓库 → 运行中进程 → VS Code `win32-x64` 扩展；macOS 走 `/Applications` 与 `~/Applications` 下的 `Codex.app` / `ChatGPT.app`，再退到 VS Code 的 `darwin-arm64` / `darwin-x64` 扩展。两个 mac 安装脚本要求 Python 3.10+、Tk 8.6+，并实际创建隐藏窗口验证图形运行时；同时搜索 PATH、python.org 和 Homebrew 的版本目录，跳过 Xcode 附带的旧 Python。已有环境不兼容时先保留带时间戳的备份，再创建虚拟环境。后台启动保留虚拟环境解释器路径，避免符号链接解析导致依赖丢失。macOS 进程检查使用系统 `ps`，终止旧后台前还会核对命令行确属 Codex Pet，陈旧锁文件不会误伤复用同一 PID 的其它程序。
+
+Homebrew Python 3.14 缺少 tkinter 时执行 `brew install python-tk@3.14`；其他版本安装对应的 `python-tk@版本`。U 盘安装日志保存在 `~/.codex_pet_host/logs/install.log`，失败时终端会保留报错；`bash usb_driver_disk/Mac/install.command --check` 可以执行安装和依赖检查而不打开部署窗口。U 盘 `Mac/` 目录里的上位机源码必须与 `tools/` 逐字节一致，改完 `tools/` 后执行 `tools/sync_mac_driver_disk.sh` 同步，`tools/test_driver_disk_mirror.py` 会校验；修改 `usb_driver_disk/` 后需要重新生成并烧录 assets 分区（0x810000，4 MiB），设备 U 盘内容才会更新。macOS 源码安装没有 `.cpet` 素材包（4.8 MiB 放不进 4 MiB 的 U 盘），内置形象按 `pet_asset_key()` 记键，只同步一次，不再每个轮询周期重发。
 
 生成的 `dist/CodexPetHost.exe` 和 `dist/CodexPetHost` 不纳入源码分支，可分别通过 `tools/build_exe.ps1 -Clean` 和 `tools/build_exe.sh --clean` 重建。Mac 本地测试包默认以 `universal2` 架构构建，并使用 PyInstaller ad-hoc 签名；如果构建 Python 不含 universal2 运行库，PyInstaller 会直接报架构不兼容，需改用 python.org 的 universal2 Python，或仅为内部测试显式设置 `MACOS_TARGET_ARCH=arm64|x86_64`。
 
@@ -186,6 +188,15 @@ export MACOS_NOTARY_PROFILE="codex-pet-notary"
 ```powershell
 python tools\build_pet_assets.py --format package --pets codex seedy
 ```
+
+社区形象（`npx petscodex install <id>`，装在 `~/.codex/pets/<id>/`，spritesheet 同为 8×9 格 1536×1872）用 `--user` 模式直接打成上位机优先查找的用户包：
+
+```bash
+npx petscodex install pikachu
+python3 tools/build_pet_assets.py --user --pets pikachu trump ikun
+```
+
+输出到 `~/.codex/avatar_assets/<id>.cpet`，无需改仓库；上位机下一次轮询即可上传并切换。Node 走本地代理需设 `NODE_USE_ENV_PROXY=1`，否则 `raw.githubusercontent.com` 会 `fetch failed`。2026-09-06 已在 Mac 上安装 ikun / trump / pikachu 并真实上传切换验证。
 
 动态分区表第一次启用时必须执行完整 `idf.py flash`，只烧应用程序无法创建新的驱动盘和宠物素材分区。
 

@@ -308,6 +308,14 @@ def pet_package_info(avatar_id: str | None) -> dict | None:
     }
 
 
+def pet_asset_key(avatar_id: str | None, package: dict | None) -> tuple:
+    """同步后记录的素材键。没有本地 .cpet 包时按固件内置形象记键,
+    上位机据此判断"已同步过", 避免每个轮询周期都重发 pet_avatar。"""
+    if package:
+        return tuple(package["asset_key"])
+    return ("builtin", normalize_avatar_id(avatar_id))
+
+
 def available_avatar_or_codex(avatar_id: str | None) -> str:
     avatar_id = normalize_avatar_id(avatar_id)
     if avatar_id in available_pet_avatars():
@@ -2023,8 +2031,7 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
     package = pet_package_info(avatar)
     if package is None or package["source"] == "builtin":
         write_control_event(ser, pet_avatar_event(avatar, source="builtin"))
-        asset_key = package["asset_key"] if package else ("builtin", avatar)
-        return avatar, asset_key, False
+        return avatar, pet_asset_key(avatar, package), False
 
     write_control_event(ser, {"type": "avatar_status"})
     status = require_device_event(ser, "avatar_status", 3.0)
@@ -2186,6 +2193,7 @@ def read_device_event(ser: serial.Serial, wanted_type: str | None = None,
 
 def open_codex_serial(port: str, baud: int, *, require_hello: bool = True,
                       verbose: bool = True) -> serial.Serial:
+    """打开串口并等 hello; 首条 hello 存到 ser.codex_hello, 供上位机补发/推快照。"""
     if serial is None:
         raise RuntimeError("缺少 pyserial，请先安装依赖")
     ser = serial.Serial(port, baud, timeout=1, write_timeout=2)
@@ -2197,6 +2205,8 @@ def open_codex_serial(port: str, baud: int, *, require_hello: bool = True,
     ser.dtr = True
     ser.rts = True
     hello = read_hello(ser) if require_hello else None
+    # 打开串口时已经把 hello 读走, 调用方再 drain 是看不到的; 挂在对象上传出去
+    ser.codex_hello = hello
     if verbose:
         if hello:
             LOG.info("串口已打开: %s DTR=%d RTS=%d hello=%s",
