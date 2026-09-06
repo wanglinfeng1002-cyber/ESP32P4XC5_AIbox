@@ -170,6 +170,26 @@ export MACOS_NOTARY_PROFILE="codex-pet-notary"
 ./tools/build_exe.sh --release
 ```
 
+### 上位机回归测试
+
+测试位于 `tools/test_*.py`，用带 tkinter 的解释器逐个运行（macOS 用 `.host_venv/bin/python` 或 `~/.codex_pet_host/venv/bin/python`，Windows 用 `.host_venv\Scripts\python`）：
+
+```bash
+for t in tools/test_*.py; do ~/.codex_pet_host/venv/bin/python "$t"; done
+```
+
+| 文件 | 覆盖内容 |
+| :--- | :--- |
+| `test_codex_rate_limits.py` | 账号额度换算、`token_count` 归一化 |
+| `test_avatar_sync.py` | 形象来源优先级、内置形象只同步一次 |
+| `test_codex_controls.py` | 强度/倍速切换失败回滚、Desktop 四态判定、日志轮转 |
+| `test_codex_host_macos.py` | macOS 进程识别与安全终止、venv 解释器保留 |
+| `test_codex_desktop_mac.py` | Mac 后端五档映射、按钮名匹配、档位文案解析 |
+| `test_host_bugfixes.py` | 配置键保留、素材包缓存、Windows 进程查询、后端失败原因透出 |
+| `test_driver_disk_mirror.py` | U 盘 `Mac/` 与 `tools/` 逐字节一致 |
+
+依赖 pywinauto 的用例在非 Windows 上自动跳过；`test_driver_disk_mirror.py` 失败时执行 `tools/sync_mac_driver_disk.sh` 同步后重跑。
+
 ## 动态宠物素材
 
 - 内置的 8 个 `.cpet` 包位于 `assets/codex_pets/packages/`，上位机成品会将其一并打包。
