@@ -215,7 +215,7 @@ static void pmu_axp2101_monitor_task(void* arg)
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(PMU_MONITOR_INTERVAL_MS));
         if (pmu_axp2101_is_ready()) {
-            pmu_log_power_snapshot("AXP2101 30秒电源状态", ESP_LOG_INFO);
+            pmu_log_power_snapshot("AXP2101 周期电源状态", ESP_LOG_DEBUG);
         }
     }
 }

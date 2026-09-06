@@ -36,6 +36,8 @@ typedef struct {
 } external_pet_t;
 
 static external_pet_t s_external;
+_Static_assert(CODEX_PET_STATE_COUNT == CODEX_PET_PACKAGE_STATE_COUNT,
+               "动画状态与素材协议数量必须一致");
 
 static const pet_avatar_def_t PET_AVATARS[] = {
     {CODEX_PET_AVATAR_CODEX, "codex", "Codex", pet_codex_anims},
@@ -69,6 +71,7 @@ static bool load_external_asset(void) {
         stored_header->state_count != CODEX_PET_STATE_COUNT ||
         stored_header->frame_count > CODEX_PET_PACKAGE_MAX_FRAMES ||
         stored_header->anim_entry_count > CODEX_PET_PACKAGE_MAX_ANIM_ENTRIES) {
+        codex_pet_storage_release_mapping();
         return false;
     }
     /* 包头由存储模块保存，像素映射稍后会立即解除。这里取值副本，禁止在

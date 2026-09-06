@@ -12,6 +12,41 @@
 - ES8389 提示音输出，单声道 Opus 解码后复制到左右两个输出通道。
 - Windows 和 macOS 上位机源码、安装脚本及自检工具位于 `tools/`。
 
+## 可靠性修复（2026-09-05）
+
+默认 INFO 日志仅记录 CDC 实际连接变化、用量 UI 摘要、控制结果和关键启动状态；重复线路设置不打印，事件接收详情、会话同步和周期电源快照降为 DEBUG。运行统计每 60 秒输出一次，初始化电源快照与警告、错误日志保留。
+
+会话列表会排除 `session_meta.source.subagent.other = guardian` 的内部审批会话，避免审批事件占用最近任务名额、覆盖用户任务的模型及消息状态；正常用户任务和协作子任务仍保留。USB 未识别时上位机会等待重新连接，电脑端额度查询成功不代表屏幕已收到数据。
+
+底部控制已改为“桌面当前任务下一次发送的设置”：屏幕仅发送下一档/切换快速模式动作，上位机从实际菜单读取档位范围，不按固定档数推断 `high/ultra`。控制不再预写或回滚全局 `config.toml`，回读成功后才确认；全局默认与历史会话日志不会覆盖底部控制状态。
+
+`control_status` 提供短期上下文令牌，`control_request` 携带 `request_id/context/action`，`control_result` 回显编号及原令牌。上位机核对窗口、项目、任务标题、Git 分支和模型，拒绝过期或变化的上下文；重复请求只执行一次，固件忽略迟到应答。UI Automation 的上下文依据可见标题，并非服务端任务 UUID；同窗口内项目、标题、Git 分支及模型完全相同的任务无法严格区分。Windows 当前支持该控制；Mac 未实现新的确认接口时显示未就绪，不退回修改全局默认。
+
+后台每 3 秒仅做无弹窗读取；快速模式只有菜单可见或刚执行后回读才确定，确认结果保留最多 10 秒，随后图标降低亮度表示未知。点按始终先读取实际开关再切换，不能把闪电称为固定 1.5 倍速。强度保持原文字并加省略号表示等待，快速模式等待时显示黄色；两项共享单次在途限制，15 秒无应答转为待确认。若用户正在操作 Desktop 菜单，控制会拒绝抢占。
+
+若 Desktop 要求确认 Ultra 与完整访问权限的组合，上位机只取消本次待确认操作并提示在电脑端处理，不自动批准权限。该档位须完成 Desktop 自身确认后才能正常切入。
+
+- CDC 线路关闭、USB 卸载和重新连接按会话清理半行、素材流、丢弃计数及旧发送消息；素材传输连续 30 秒没有进展时中止。上传未完成时的取消使用关闭 DTR/RTS，不向二进制流中塞入 JSON。
+- A/B 目标槽擦除前立即标为无效，复用前重新读取并校验；布局、CRC、状态表、帧索引及帧时长全部通过才提交。CRC 使用 ESP-IDF 5.5.4 ROM 接口并保持原包格式。
+- 提交/激活成功应答在 LVGL 真正热加载完成后发送；失败保留旧 PSRAM 形象并允许重试。新固件的 `avatar_status.apply_ack` 允许上位机对相同素材的再次应用也等待确认。
+- CDC 发送任务独立保存半包及偏移，队列满不再丢弃已发送消息的尾部。上位机使用有界增量行解析及事件邮箱，等待素材应答时保留触摸控制消息，并处理串口短写。
+- UI 事件队列上限为 32；额度、会话和气泡状态合并，正式消息保持顺序。相同额度快照不重复刷新，相同进度条值不重建动画。高强度模式仍保留常驻特效。
+- 触摸明确读错误持续 200ms 时恢复松开；无新事件和全 FF 空闲帧不直接伪造释放。音频队列空闲 500ms 或静音后关闭输出，物理电流及爆音需实机确认。
+- 上位机账号额度查询转为后台单任务，打字机帧间处理设备事件。Mac 工具盘源码与 `tools/` 同步；显示/PPA 参数沿用原稳定配置。
+- Windows 打开串口前预设 DTR/RTS 为关闭，清理缓冲后再拉高；板端按 TinyUSB 的 DTR 连接语义划分会话，避免 RTS 保持开启时漏发重连握手。音频适配 `esp_codec_dev 1.5.11` 重新配置前关闭 I2S 的行为，在重新开启输出前恢复通道，避免重复关闭错误；升级组件时需复核此顺序。
+- Windows Desktop 选择器识别兼容 `GPT-6 Astra 高` 按钮和中英混用的 `Select effort` 菜单，避免把选择器名称变化误判为窗口不可访问。
+
+回归命令：
+
+```powershell
+.host_venv/Scripts/python.exe -m unittest discover -s tools -p 'test_*.py'
+.host_venv/Scripts/python.exe tools/firmware_host/run_tests.py
+```
+
+第二条命令直接编译生产存储代码和接收逻辑，在 Windows 使用 NDK Clang 与 Espressif LLD；只对 Flash、串口及 RTOS 外部依赖使用桩。测试说明见 [设备端回归](tools/firmware_host/README.md)。历史实机结果见文末；不能把历史固件验收当作本次固件已经烧录。
+
+2026-09-05 本轮修复已在 COM94 烧录至 ESP32-P4 v1.3，运行 CDC 为 COM13。36 项 Python 测试及 7 项 C 回归通过；实机验证上传中断恢复、30 秒超时、非法素材拒绝、有效素材上传与槽切换、连续重连 10 次及连续 1000 条气泡事件后应答正常。最终固件连续采集 240 秒未见崩溃或看门狗，RX 栈最小余量 1540 字节，PSRAM 空闲约 19.8 MiB；重启后能恢复 Azukisan 素材。触摸操作期间仍有间歇性 I2C 读取 `ESP_ERR_INVALID_STATE`，画面闪烁、漏点和实际听感需现场确认，不能视作已全面消除。最终固件、上位机哈希及分轮日志见本机 `build/pet_firmware_tests/验证记录.md`。
+
 ## 移植边界
 
 参考工程和 AIbox 的板级差异如下：
@@ -88,19 +123,21 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 
 **文本显示不全**：气泡随文本拉伸到上限宽度（210px，受左栏宽度约束）；超过后标签在可视区内以 45 px/s 左右往返平移，两端各停 700 ms，放得下则居中不动。不用 LVGL 自带的 `SCROLL_CIRCULAR`——它会先按固定宽度换行（中文逐字可断），结果是上下滚。
 
-## 倍速开关与 Desktop 镜像
+## 思考等级与快速模式
 
-会话状态行布局：左侧模型名按 `gpt-5.6-sol → 5.6-Sol` 规则显示（去 `gpt-` 前缀、各段首字母大写、保留连字符）；中间只显示强度档位本身（最低/低/中/高/Ultra，优先取 Desktop 选择器/config 的默认值，切换待定时加省略号；标签放在撑满模型名与闪电之间的透明容器里居中，闪电固定贴右）；右侧是与 Desktop 相同的 Lucide 闪电图标作**倍速开关**（灰=关、琥珀=开，`tools/build_zap_icon.py` 生成 24×24 ARGB 资源，固件 recolor 上色）。Desktop 开关加速时会把 `service_tier = "priority"` 写进 config.toml，上位机每次心跳（5 秒）按 mtime 检查顶层键并随 `session_status.fast` 镜像到屏幕；同理 Desktop 改选择器的默认强度会写 `model_reasoning_effort`，随 `config_effort` 镜像，"高→中"箭头逻辑对两个方向都成立。屏幕点击倍速标签发 `set_fast {on}`，上位机写 `service_tier`（priority/default）后回 `fast_set`。进度条加宽到 12 像素。常驻动效由**能量档位**驱动：档位 = 展示强度在 minimal..xhigh 中的序号，minimal 静态，低/中/高/Ultra 的高光扫过与光点漂移速度按 1.6× / 1.0× / 0.65× / 0.38× 基准时长逐级加快；倍速开启再快 25%；Ultra 档无视剩余量改用红→品红的狂暴配色。
+底部左侧直接显示模型名称，中间原样显示 Desktop 选择器的思考等级，右侧闪电控制快速模式。设置作用于当前可见任务的下一次发送，不改变正在运行的轮次。等级只按实际菜单的当前位置和总项数循环，回到第一项时也必须回读确认；不同模型不共用固定的档位表。
 
-**Desktop 同步（Windows，`tools/codex_desktop_ui.py`）**：Codex Desktop 启动时只读一次 config.toml，之后不监视文件，所以光写 config 改不了它正在开的窗口。开机/设备重启/新线程还没有 turn_context 时，模型、档位、倍速直接取 config.toml 里 Desktop 写的 `model` / `model_reasoning_effort` / `service_tier` 兜底，设备 hello 后立即推一次，不再等第一轮对话。上位机在写完 config 后再用 UI Automation 驱动 Desktop 自己的选择器：找到标题 "ChatGPT" 的 Electron 窗口；Chromium 默认不开无障碍树（只暴露 7 个 Pane），对根 IAccessible 做一次 IServiceProvider/IAccessible2 查询后才升到完整模式，之后整个进程生命周期保持；点开输入框右下的"选择强度"按钮，菜单里 `MenuItem "强度"` 用左右方向键在 5 档（minimal/low/medium/high/ultra，文案 轻度/标准/深度/极高/Ultra；新版 Codex 第 5 档的运行时 id 是 `ultra`，`xhigh`/`max` 作为别名一律归入最高档）间移动，`CheckBox "启用快速模式"/"启用标准模式"`（名字随状态翻转）点击切换倍速，最后 ESC 关菜单并把鼠标放回原位。点击按屏幕坐标发出，若按钮所在点被其它窗口（截图工具、终端）遮挡，会先把 Codex 窗口拉到前台（最小化则还原）并校验该点属于 Codex 进程，操作完把原前台窗口还回去。实测每次 1.2~1.7 秒，Desktop 选择器随之改变，下一条消息即用新值；倍速切换 Desktop 会自己回写 config.toml。窗口不存在或非 Windows 时静默退回"只写 config"。屏幕显示始终以实际生效值为准。
+Windows 上位机通过 UI Automation 操作选择器，按窗口、项目、任务标题、Git 分支及模型核对上下文。后台刷新不打开菜单；点按时才打开菜单、执行一次动作并重新打开回读结果。遇到任务切换、菜单占用或权限确认则失败提示，不修改全局配置兜底。请求编号、令牌、重复请求处理和超时行为见“可靠性修复”。
+
+闪电灰色表示已确认关闭，琥珀色表示已确认开启，黄色表示等待；状态无法确认或确认超过 10 秒时降低亮度。快速模式没有固定 1.5 倍速承诺。额度条动效使用独立的文案映射，未知等级保持静态，快速状态未知时不叠加加速动效。
 
 ## logo 一键语音对话
 
 点左上角 ChatGPT logo：板端发 `set_dictation {action:"toggle"}`，上位机用 UI Automation 点 Desktop 输入框旁的**"听写"**按钮开始语音输入；再点一次 logo 则点**"转录并发送"**，说过的话转成文字直接发出成为新一轮对话。听写中 Desktop 那排按钮变为"取消听写 / 停止听写 / 转录并发送"，上位机按此判定状态并回 `dictation_set {ok, on}`；板端听写中把 logo 染红呼吸、开始/结束各有提示音。此功能只有 Windows 的 UI 自动化路径，没有 config 兜底。
 
-**应答语义**：`effort_set` / `fast_set` 的 `ok` 以 Desktop 选择器是否真的改变为准——Desktop 在运行但自动化失败（被遮挡、控件没找到）回 `ok=false`，同时把刚写入的 config 恢复为旧值，板端回退并播错误音；Desktop 没运行时只写 config 也算 `ok=true`，并附 `desktop=false`。macOS 若检测到 Desktop 正在运行但没有实时自动化能力，则明确失败并回滚，避免屏幕与电脑显示不一致。板端所有待定态都有 1 秒看门狗，15 秒没应答自动回退。USB 发送不完整时重试 3 次，仍不完整则把剩余字节放回队首下次继续，不会丢半条命令。
+**应答语义**：底部只接受与在途请求编号及原上下文匹配的 `control_result`，旧版 `effort_set` / `fast_set` 不再改变底部状态。上位机拒绝旧版设置命令并提示更新固件，避免不带上下文的操作修改错误任务。
 
-**macOS**：`tools/codex_desktop_mac.py` 用 Accessibility API 实现与 Windows 对等的接口（`available / DesktopPicker / apply_dictation / diagnose`），上位机按平台由 `desktop_backend()` 选择后端。原理：给 Codex 应用元素设 `AXManualAccessibility=true` 让 Chromium 建 AX 树（对应 Windows 的 IAccessible2 查询），按 AXRole/标题找"选择强度"按钮、菜单里的 AXCheckBox/AXMenuItem 与"听写/转录并发送"按钮，用 `AXPress` 代替鼠标点击，方向键通过 `CGEventPostToPid` 只发给 Codex 进程（不抢前台、不动鼠标）。前置条件是给运行上位机的 python 授予"辅助功能"权限，首次调用会弹系统提示；未授权时退回只写 config。**该模块按 Chromium/Electron 的 AX 行为编写，尚未在 Mac 上实测**：请先执行 `python3 codex_desktop_mac.py dump` 导出实际控件树核对名字，`python3 codex_desktop_mac.py read` 输出分步诊断。依赖 `pyobjc-framework-Cocoa/ApplicationServices/Quartz`（requirements-host.txt 的 darwin 条件），U 盘 `Mac/install.command` 会一并复制并安装。
+**macOS**：`tools/codex_desktop_mac.py` 保留 Accessibility API 的听写与诊断接口，尚未实现新的 `control_snapshot/control_action` 确认协议。底部等级和快速模式显示未就绪，不退回修改全局默认。该模块尚未在 Mac 上实测；依赖 `pyobjc-framework-Cocoa/ApplicationServices/Quartz`，U 盘安装脚本会同步安装，使用相关功能需自行授予系统辅助功能权限。
 
 **后台日志**：上位机自行维护 `~/.codex_pet_host/logs/host.log`，单文件上限 8 MiB、最多保留 3 个历史文件；PM2 的标准输出改送系统空设备，避免双重持有同一日志文件和长期运行后无限增长。
 

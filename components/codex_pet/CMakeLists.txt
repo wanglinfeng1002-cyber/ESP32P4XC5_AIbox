@@ -24,5 +24,5 @@ idf_component_register(
         "src/fonts/font_dingtalk_40.c"
         ${GENERATED_SRCS}
     INCLUDE_DIRS "include"
-    REQUIRES lvgl__lvgl esp_timer esp_partition
+    REQUIRES lvgl__lvgl esp_timer esp_partition esp_rom
 )

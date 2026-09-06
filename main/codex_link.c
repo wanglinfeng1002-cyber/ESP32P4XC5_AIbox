@@ -3,6 +3,7 @@
 #include "codex_link.h"
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_lvgl_port.h"
 #include "esp_partition.h"
 #include "esp_random.h"
@@ -41,7 +43,7 @@ static const char *TAG = "codex_link";
 #define CODEX_AVATAR_PROTOCOL_VERSION 2
 #define CODEX_USB_TOTAL_LEN \
     (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_MSC_DESC_LEN)
-#define TX_LINE_MAX_LEN 512  // 不超过 TinyUSB CDC 单次 TX 队列容量
+#define TX_LINE_MAX_LEN 1024  // 允许跨 CDC FIFO 分段发送完整状态 JSON
 #define TX_QUEUE_DEPTH 8
 
 /* 反向 TX 队列项: 一行 JSON 字符串 (含末尾 '\n'). 不超过 TX_LINE_MAX_LEN. */
@@ -52,22 +54,35 @@ typedef struct {
 
 static codex_link_ui_t s_ui = {0};
 static TaskHandle_t s_rx_task_handle = NULL;
-static volatile bool s_hello_requested = false;
+static atomic_bool s_hello_requested;
 static QueueHandle_t s_tx_queue = NULL;
+static tx_item_t s_pending_tx;
+static size_t s_pending_tx_offset;
+static atomic_uint s_session_epoch;
+static atomic_bool s_host_online;
+static unsigned s_rx_epoch;
+static int64_t s_last_rx_us;
+#define AVATAR_RX_TIMEOUT_US (30LL * 1000 * 1000)
 static wl_handle_t s_driver_disk_wl = WL_INVALID_HANDLE;
 /* 每次上电随机, 随 hello 发给上位机: 区分真重启与仅重新打开串口。 */
 static uint32_t s_boot_id;
 /* 当前会话推理强度 id (来自 session_status / effort_set), 供循环切换定位。 */
 static char s_current_effort[16];
 /* 上位机已确认写入 config.toml 的强度; 与当前 turn 不同时标签显示 "高→中"。 */
-static char s_config_effort[16];
 static bool s_effort_pending;
 static int64_t s_effort_pending_at_us;
 /* 倍速(service_tier=priority)状态与切换待定。 */
 static bool s_fast;
-static bool s_fast_before;   /* 待定期间的旧值, 失败/超时回退用 */
 static bool s_fast_pending;
 static int64_t s_fast_pending_at_us;
+/* 底部控制只采用 Desktop 回读；上下文令牌和编号用于拒绝迟到应答。 */
+static char s_control_context[33];
+static char s_request_context[33];
+static char s_control_effort[32];
+static bool s_control_ready;
+static bool s_fast_known;
+static uint32_t s_control_request_id;
+static unsigned s_control_epoch;
 /* 听写状态: logo 点击后待定, 上位机应答定格; 听写中 logo 红色呼吸。 */
 static bool s_dictating;
 static bool s_dictation_pending;
@@ -154,6 +169,13 @@ typedef struct {
     bool effort_ok;
     char *config_effort;      /* config.toml 默认强度, NULL = 事件未携带 */
     int fast_state;           /* -1 未携带, 0 关, 1 开 */
+    bool control_update;
+    bool control_result;
+    bool control_ok;
+    bool control_available;
+    uint32_t control_request_id;
+    char control_context[33];
+    char request_context[33];
     bool fast_reply;          /* fast_set 应答 */
     bool fast_ok;
     bool dictation_reply;     /* dictation_set 应答 */
@@ -170,12 +192,14 @@ typedef struct {
     bool update_avatar;
     bool builtin_avatar;
     bool reload_avatar_asset;
+    unsigned epoch;
 } ui_event_t;
 
 /* ui_event_t 用 lv_malloc_zeroed 分配, fast_state 需显式标记为"未携带"。 */
 static ui_event_t *new_ui_event(void) {
     ui_event_t *ev = lv_malloc_zeroed(sizeof(*ev));
     if (ev) {
+        ev->epoch = atomic_load(&s_session_epoch);
         ev->fast_state = -1;
         ev->dictation_state = -1;
     }
@@ -208,33 +232,27 @@ static bool enqueue_tx_line(const char *line, size_t len) {
 #define TX_WRITE_RETRIES 3
 
 static void drain_tx_queue(void) {
-    if (!s_tx_queue) return;
-    tx_item_t item;
-    while (xQueueReceive(s_tx_queue, &item, 0) == pdTRUE) {
-        size_t sent = 0;
-        for (int attempt = 0; attempt < TX_WRITE_RETRIES && sent < item.len; ++attempt) {
+    if (!s_tx_queue || !atomic_load(&s_host_online)) return;
+    for (unsigned budget = 0; budget < TX_QUEUE_DEPTH; ++budget) {
+        if (s_rx_epoch != atomic_load(&s_session_epoch)) return;
+        if (s_pending_tx.len == 0) {
+            if (xQueueReceive(s_tx_queue, &s_pending_tx, 0) != pdTRUE) return;
+            s_pending_tx_offset = 0;
+        }
+        for (int attempt = 0; attempt < TX_WRITE_RETRIES && s_pending_tx_offset < s_pending_tx.len; ++attempt) {
+            if (s_rx_epoch != atomic_load(&s_session_epoch) || !atomic_load(&s_host_online)) return;
             size_t queued = tinyusb_cdcacm_write_queue(
-                TINYUSB_CDC_ACM_0, (const uint8_t *)item.line + sent, item.len - sent);
-            sent += queued;
+                TINYUSB_CDC_ACM_0, (const uint8_t *)s_pending_tx.line + s_pending_tx_offset,
+                s_pending_tx.len - s_pending_tx_offset);
+            s_pending_tx_offset += queued;
             // 非阻塞 flush, 让 TinyUSB 尽快把 FIFO 交给主机
             tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0);
-            if (sent < item.len) vTaskDelay(pdMS_TO_TICKS(5));
+            if (s_pending_tx_offset < s_pending_tx.len) vTaskDelay(pdMS_TO_TICKS(5));
         }
-        if (sent < item.len) {
-            /* 主机没在读或 FIFO 满: 剩余字节放回队首, 下次唤醒继续, 绝不丢半条命令 */
-            tx_item_t rest;
-            rest.len = item.len - sent;
-            memcpy(rest.line, item.line + sent, rest.len);
-            rest.line[rest.len] = '\0';
-            if (xQueueSendToFront(s_tx_queue, &rest, 0) != pdTRUE) {
-                ESP_LOGW(TAG, "⚠️ TX 剩余 %u 字节回队失败, 命令丢失: %.40s",
-                         (unsigned)rest.len, item.line);
-            } else {
-                ESP_LOGW(TAG, "⚠️ TX 写入不完整 %u/%u, 剩余已回队",
-                         (unsigned)sent, (unsigned)item.len);
-            }
-            return;  /* 等下一次 notify/200ms 轮询再试, 避免忙等 */
-        }
+        // 半条消息由发送任务持有，不再依赖可能已经填满的生产者队列。
+        if (s_pending_tx_offset < s_pending_tx.len) return;
+        s_pending_tx.len = 0;
+        s_pending_tx_offset = 0;
     }
 }
 
@@ -318,6 +336,29 @@ static const char *plan_display_name(const char *plan) {
 
 static void update_usage(const ui_event_t *ev) {
     if (!ev->update_usage) return;
+    typedef struct {
+        int64_t total;
+        int primary, secondary, minutes;
+        unsigned epoch;
+        bool plan_known;
+        char primary_reset[128], secondary_reset[128], plan[64];
+    } usage_snapshot_t;
+    static usage_snapshot_t last;
+    static bool valid;
+    usage_snapshot_t current;
+    memset(&current, 0, sizeof(current));
+    current.total = ev->total_tokens;
+    current.primary = ev->primary_percent;
+    current.secondary = ev->secondary_percent;
+    current.minutes = ev->primary_window_minutes;
+    current.epoch = ev->epoch;
+    current.plan_known = ev->plan_known;
+    bool cacheable = strlcpy(current.primary_reset, ev->primary_reset ? ev->primary_reset : "", sizeof(current.primary_reset)) < sizeof(current.primary_reset);
+    cacheable &= strlcpy(current.secondary_reset, ev->secondary_reset ? ev->secondary_reset : "", sizeof(current.secondary_reset)) < sizeof(current.secondary_reset);
+    cacheable &= strlcpy(current.plan, ev->plan ? ev->plan : "", sizeof(current.plan)) < sizeof(current.plan);
+    if (cacheable && valid && memcmp(&last, &current, sizeof(last)) == 0) return;
+    last = current;
+    valid = cacheable;
 
     char tokens[24];
     format_tokens(ev->total_tokens, tokens, sizeof(tokens));
@@ -410,44 +451,20 @@ static const char *effort_label(const char *effort) {
     return effort;
 }
 
-/* 屏幕上展示的强度: 优先 Desktop 选择器/config 里的默认值 (点击后立即生效),
- * 没有时退回当前 turn 的值。 */
+/* 底部仅展示桌面当前任务经确认的选择器状态。 */
 static const char *preferred_effort(void) {
-    return s_config_effort[0] ? s_config_effort : s_current_effort;
+    return s_control_ready ? s_control_effort : "--";
 }
 
-/* "gpt-5.6-sol" -> "5.6-Sol": 去掉 gpt- 前缀, 其余段首字母大写, 保留连字符。 */
-static void format_model_name(const char *model, char *out, size_t out_size) {
-    if (!out || out_size == 0) return;
-    out[0] = '\0';
-    if (!model || !model[0] || strcmp(model, "--") == 0) {
-        strlcpy(out, "--", out_size);
-        return;
-    }
-    const char *p = model;
-    if (strncmp(p, "gpt-", 4) == 0) p += 4;
-    size_t n = 0;
-    bool word_start = true;
-    for (; *p && n + 1 < out_size; ++p) {
-        char c = *p;
-        if (c == '-' || c == '_') {
-            out[n++] = '-';
-            word_start = true;
-            continue;
-        }
-        if (word_start && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-        out[n++] = c;
-        word_start = false;
-    }
-    out[n] = '\0';
-}
-
-/* 能量档位 = 展示强度在 minimal..xhigh 里的序号 (0..4), 驱动额度条动效。 */
+/* 动效映射只影响视觉，不用于推断或发送 Desktop 的控制档位。 */
 static int energy_level(void) {
-    /* 新版 Codex 把第 5 档报成 ultra (还有 max), 旧版是 xhigh, 都算最高档 */
     static const char *const ORDER[] = {"minimal", "low", "medium", "high", "xhigh"};
     const char *effort = preferred_effort();
-    if (strcmp(effort, "ultra") == 0 || strcmp(effort, "max") == 0) return 4;
+    if (strcmp(effort, "Ultra") == 0 || strcmp(effort, "ultra") == 0 ||
+        strcmp(effort, "max") == 0 || strcmp(effort, "极高") == 0) return 4;
+    if (strcmp(effort, "高") == 0 || strcmp(effort, "深度") == 0) return 3;
+    if (strcmp(effort, "中") == 0 || strcmp(effort, "标准") == 0) return 2;
+    if (strcmp(effort, "低") == 0) return 1;
     for (int i = 0; i < 5; ++i) {
         if (strcmp(effort, ORDER[i]) == 0) return i;
     }
@@ -457,8 +474,9 @@ static int energy_level(void) {
 /* 额度条动效 = 能量档位 (强度) + 倍速: 强度越高越快, Ultra 狂暴配色。 */
 static void apply_energy(void) {
     int level = energy_level();
-    if (s_ui.weekly_quota_bar) codex_quota_bar_set_energy(s_ui.weekly_quota_bar, level, s_fast);
-    if (s_ui.five_quota_bar) codex_quota_bar_set_energy(s_ui.five_quota_bar, level, s_fast);
+    bool fast = s_control_ready && s_fast_known && s_fast;
+    if (s_ui.weekly_quota_bar) codex_quota_bar_set_energy(s_ui.weekly_quota_bar, level, fast);
+    if (s_ui.five_quota_bar) codex_quota_bar_set_energy(s_ui.five_quota_bar, level, fast);
 }
 
 /* 闪电图标: 开启琥珀, 关闭灰, 待定淡黄。 */
@@ -467,6 +485,8 @@ static void refresh_fast_label(void) {
     uint32_t color = s_fast_pending ? 0xFBBF24 : (s_fast ? 0xF59E0B : 0x94A3B8);
     lv_obj_set_style_image_recolor(s_ui.fast_icon, lv_color_hex(color), 0);
     lv_obj_set_style_image_recolor_opa(s_ui.fast_icon, LV_OPA_COVER, 0);
+    lv_obj_set_style_opa(s_ui.fast_icon,
+                         s_control_ready && (s_fast_known || s_fast_pending) ? LV_OPA_COVER : LV_OPA_40, 0);
 }
 
 /* 强度标签只显示档位本身 (最低/低/中/高/Ultra), 待定时加省略号。 */
@@ -479,56 +499,59 @@ static void refresh_effort_label(void) {
 
 static void update_session(const ui_event_t *ev) {
     if (!ev->update_session) return;
-
-    if (s_ui.session_model_label && ev->session_model) {
-        char shown[40];
-        format_model_name(ev->session_model, shown, sizeof(shown));
-        lv_label_set_text(s_ui.session_model_label, shown);
-    }
+    /* 会话日志只记录当前轮次，不覆盖底部“桌面下一次发送”的控制状态。 */
     if (ev->session_effort) {
         strlcpy(s_current_effort, ev->session_effort, sizeof(s_current_effort));
     } else {
         s_current_effort[0] = '\0';
     }
-    if (ev->config_effort) {
-        /* Desktop 改选择器时会写 config.toml, 上位机镜像过来, 箭头逻辑同样适用 */
-        strlcpy(s_config_effort, ev->config_effort, sizeof(s_config_effort));
-    }
-    if (!s_effort_pending) refresh_effort_label();
-    if (ev->fast_state >= 0 && !s_fast_pending) {
-        s_fast = ev->fast_state == 1;
-        refresh_fast_label();
-    }
-    apply_energy();
     if (ev->session_tps_tenths >= 0) {
-        ESP_LOGI(TAG, "📝 会话状态已刷新 model=%s effort=%s tps=%d.%d",
+        ESP_LOGD(TAG, "📝 会话状态已刷新 model=%s effort=%s tps=%d.%d",
                  ev->session_model ? ev->session_model : "--",
                  effort_label(ev->session_effort),
                  ev->session_tps_tenths / 10, ev->session_tps_tenths % 10);
     } else {
-        ESP_LOGI(TAG, "📝 会话状态已刷新 model=%s effort=%s tps=未知",
+        ESP_LOGD(TAG, "📝 会话状态已刷新 model=%s effort=%s tps=未知",
                  ev->session_model ? ev->session_model : "--",
                  effort_label(ev->session_effort));
     }
 }
 
-static void update_effort_reply(const ui_event_t *ev) {
-    if (!ev->effort_reply) return;
-    s_effort_pending = false;
-    if (ev->effort_ok && ev->session_effort && ev->session_effort[0]) {
-        strlcpy(s_config_effort, ev->session_effort, sizeof(s_config_effort));
-        codex_sound_play(CODEX_SOUND_SUCCESS);
-        ESP_LOGI(TAG, "⚙️ 推理强度已切换: %s (Desktop %s, 当前 turn=%s)",
-                 s_config_effort, ev->desktop_synced ? "已同步" : "未运行/未同步",
-                 s_current_effort[0] ? s_current_effort : "--");
-    } else {
-        codex_sound_play(CODEX_SOUND_ERROR);
-        ESP_LOGW(TAG, "⚠️ 推理强度切换失败, 回退到 %s",
-                 s_current_effort[0] ? s_current_effort : "--");
+static void update_control(const ui_event_t *ev) {
+    if (!ev->control_update) return;
+    bool pending = s_effort_pending || s_fast_pending;
+    if (ev->control_result) {
+        if (!pending || ev->control_request_id != s_control_request_id ||
+            strcmp(ev->request_context, s_request_context) != 0) {
+            ESP_LOGW(TAG, "忽略过期控制应答：编号=%u", (unsigned)ev->control_request_id);
+            return;
+        }
+        s_effort_pending = s_fast_pending = false;
+        codex_sound_play(ev->control_ok ? CODEX_SOUND_SUCCESS : CODEX_SOUND_ERROR);
+        if (!ev->control_ok && ev->body && s_ui.bubble) {
+            codex_bubble_show(s_ui.bubble, "system", ev->body);
+        }
+        ESP_LOGI(TAG, "底部控制已确认：编号=%u，成功=%d，强度=%s，快速模式=%d",
+                 (unsigned)ev->control_request_id, ev->control_ok,
+                 ev->session_effort ? ev->session_effort : "--", ev->fast_state);
+    } else if (pending) {
+        return;
+    }
+    s_control_epoch = atomic_load(&s_session_epoch);
+    s_control_ready = ev->control_available && strlen(ev->control_context) == 32;
+    strlcpy(s_control_context, ev->control_context, sizeof(s_control_context));
+    strlcpy(s_control_effort, ev->session_effort ? ev->session_effort : "--", sizeof(s_control_effort));
+    s_fast_known = s_control_ready && ev->fast_state >= 0;
+    if (s_fast_known) s_fast = ev->fast_state == 1;
+    if (s_ui.session_model_label) {
+        lv_label_set_text(s_ui.session_model_label,
+                             s_control_ready && ev->session_model ? ev->session_model : "未就绪");
     }
     refresh_effort_label();
+    refresh_fast_label();
     apply_energy();
 }
+
 
 static void logo_pulse_cb(void *var, int32_t v) {
     lv_obj_set_style_image_recolor_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
@@ -573,21 +596,6 @@ static void update_dictation_reply(const ui_event_t *ev) {
     refresh_logo_dictation();
 }
 
-static void update_fast_reply(const ui_event_t *ev) {
-    if (!ev->fast_reply) return;
-    s_fast_pending = false;
-    if (ev->fast_ok && ev->fast_state >= 0) {
-        s_fast = ev->fast_state == 1;
-        codex_sound_play(CODEX_SOUND_SUCCESS);
-        ESP_LOGI(TAG, "⚙️ 倍速已切换: %s", s_fast ? "1.5" : "1.0");
-    } else {
-        s_fast = s_fast_before;
-        codex_sound_play(CODEX_SOUND_ERROR);
-        ESP_LOGW(TAG, "⚠️ 倍速切换失败, 回退到 %s", s_fast ? "1.5" : "1.0");
-    }
-    apply_energy();
-    refresh_fast_label();
-}
 
 static void update_avatar(const ui_event_t *ev) {
     if (ev->reload_avatar_asset && s_ui.pet) {
@@ -631,6 +639,10 @@ static void free_ui_event(ui_event_t *ev) {
 static void apply_ui_event(void *arg) {
     ui_event_t *ev = arg;
     if (!ev) return;
+    if (ev->epoch != atomic_load(&s_session_epoch)) {
+        free_ui_event(ev);
+        return;
+    }
 
     if (ev->stop_demo) codex_demo_stop();
     /* 语音转文字发出后 Desktop 会产生 user_message/task_started; 即使听写应答
@@ -644,8 +656,7 @@ static void apply_ui_event(void *arg) {
     }
     update_usage(ev);
     update_session(ev);
-    update_effort_reply(ev);
-    update_fast_reply(ev);
+    update_control(ev);
     update_dictation_reply(ev);
     update_avatar(ev);
 
@@ -668,14 +679,59 @@ static void apply_ui_event(void *arg) {
 
 /* 从 codex_rx 任务投递到 LVGL 任务. lv_async_call 会向 LVGL 全局 timer
  * 链表插入节点, 与 LVGL 任务的 lv_timer_handler 并发, 必须持 LVGL 锁. */
+#define UI_QUEUE_LIMIT 32
+static ui_event_t *s_ui_events[UI_QUEUE_LIMIT];
+static unsigned s_ui_event_count;
+
+static int coalescible_kind(const ui_event_t *ev) {
+    if (ev->update_usage) return 1;
+    if (ev->update_session) return 2;
+    if (ev->show_bubble && !ev->change_state && !ev->add_card) return 3;
+    return 0;
+}
+
+static void consume_ui_event(void) {
+    ui_event_t *ev = s_ui_events[0];
+    --s_ui_event_count;
+    memmove(s_ui_events, s_ui_events + 1, s_ui_event_count * sizeof(s_ui_events[0]));
+    apply_ui_event(ev);
+}
+
+static void ui_event_timer(lv_timer_t *timer) {
+    (void)timer;
+    for (unsigned i = 0; i < 8 && s_ui_event_count; ++i) consume_ui_event();
+}
+
 static void post_event_async(ui_event_t *ev, const char *what) {
+    (void)what;
     lvgl_port_lock(0);
-    lv_result_t res = lv_async_call(apply_ui_event, ev);
-    lvgl_port_unlock();
-    if (res != LV_RESULT_OK) {
-        ESP_LOGW(TAG, "⚠️ %s 异步事件投递失败", what);
-        free_ui_event(ev);
+    int kind = coalescible_kind(ev);
+    if (kind) {
+        for (unsigned i = 0; i < s_ui_event_count; ++i) {
+            if (s_ui_events[i]->epoch == ev->epoch && coalescible_kind(s_ui_events[i]) == kind) {
+                ui_event_t *old = s_ui_events[i];
+                if (kind == 1 && !ev->plan_known && old->plan_known) {
+                    ev->plan_known = true;
+                    lv_free(ev->plan);
+                    ev->plan = old->plan;
+                    old->plan = NULL;
+                }
+                if (kind == 2 && !ev->config_effort && old->config_effort) {
+                    ev->config_effort = old->config_effort;
+                    old->config_effort = NULL;
+                }
+                if (kind == 2 && ev->fast_state < 0) ev->fast_state = old->fast_state;
+                free_ui_event(s_ui_events[i]);
+                s_ui_events[i] = ev;
+                lvgl_port_unlock();
+                return;
+            }
+        }
     }
+    // 极端突发时，在同一 LVGL 锁内先消费最旧事件，正式消息不静默丢弃。
+    if (s_ui_event_count == UI_QUEUE_LIMIT) consume_ui_event();
+    s_ui_events[s_ui_event_count++] = ev;
+    lvgl_port_unlock();
 }
 
 /* 状态卡 UI 已下线, post_ui_event 现在只负责: 宠物状态 / 消息卡 / 气泡 / 项目色. */
@@ -748,15 +804,15 @@ static void post_avatar_event(const char *avatar_id, bool builtin) {
     post_event_async(ev, "宠物形象");
 }
 
-static void post_avatar_reload_event(void) {
-    ui_event_t *ev = new_ui_event();
-    if (!ev) {
-        ESP_LOGE(TAG, "❌ 宠物素材热加载事件内存分配失败");
-        return;
-    }
-    ev->reload_avatar_asset = true;
-    ev->stop_demo = true;
-    post_event_async(ev, "宠物素材热加载");
+static esp_err_t apply_stored_avatar(void) {
+    esp_err_t err = codex_pet_storage_map_active();
+    if (err != ESP_OK) return err;
+    lvgl_port_lock(0);
+    bool applied = s_ui.pet && codex_pet_reload_external(s_ui.pet);
+    lvgl_port_unlock();
+    codex_pet_storage_release_mapping();
+    if (!applied) ESP_LOGE(TAG, "素材应用失败：保留旧形象，允许重试");
+    return applied ? ESP_OK : ESP_FAIL;
 }
 
 static void send_avatar_reply(const char *type, bool ok, esp_err_t err) {
@@ -773,33 +829,40 @@ static void send_avatar_reply(const char *type, bool ok, esp_err_t err) {
 static void send_avatar_status(void) {
     codex_pet_storage_status_t status;
     codex_pet_storage_get_status(&status);
-    char slots[2][192];
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "type", "avatar_status");
+    cJSON_AddBoolToObject(root, "apply_ack", true);
+    cJSON_AddNumberToObject(root, "proto", CODEX_AVATAR_PROTOCOL_VERSION);
+    cJSON_AddNumberToObject(root, "active", status.active_slot);
+    cJSON_AddBoolToObject(root, "receiving", status.receiving);
+    cJSON_AddNumberToObject(root, "received", status.received_size);
+    cJSON_AddNumberToObject(root, "expected", status.expected_size);
+    cJSON *slots = cJSON_AddArrayToObject(root, "slots");
+    if (!slots) { cJSON_Delete(root); return; }
     for (int slot = 0; slot < 2; ++slot) {
         if (!status.slots[slot].available) {
-            snprintf(slots[slot], sizeof(slots[slot]), "null");
+            cJSON_AddItemToArray(slots, cJSON_CreateNull());
             continue;
         }
-        snprintf(slots[slot], sizeof(slots[slot]),
-                 "{\"s\":%d,\"a\":\"%s\",\"h\":\"%s\","
-                 "\"z\":%u,\"g\":%u}",
-                 slot, status.slots[slot].avatar_id,
-                 status.slots[slot].sha256,
-                 (unsigned)status.slots[slot].size,
-                 (unsigned)status.slots[slot].generation);
+        cJSON *item = cJSON_CreateObject();
+        if (!item) { cJSON_Delete(root); return; }
+        cJSON_AddNumberToObject(item, "s", slot);
+        cJSON_AddStringToObject(item, "a", status.slots[slot].avatar_id);
+        cJSON_AddStringToObject(item, "h", status.slots[slot].sha256);
+        cJSON_AddNumberToObject(item, "z", status.slots[slot].size);
+        cJSON_AddNumberToObject(item, "g", status.slots[slot].generation);
+        cJSON_AddItemToArray(slots, item);
     }
     char line[TX_LINE_MAX_LEN];
-    int n = snprintf(
-        line, sizeof(line),
-        "{\"type\":\"avatar_status\",\"proto\":%d,\"active\":%d,"
-        "\"receiving\":%s,\"received\":%u,\"expected\":%u,"
-        "\"slots\":[%s,%s]}\n",
-        CODEX_AVATAR_PROTOCOL_VERSION, status.active_slot,
-        status.receiving ? "true" : "false",
-        (unsigned)status.received_size, (unsigned)status.expected_size,
-        slots[0], slots[1]);
-    if (n > 0 && (size_t)n < sizeof(line)) {
-        enqueue_tx_line(line, (size_t)n);
+    if (cJSON_PrintPreallocated(root, line, sizeof(line) - 2, false)) {
+        size_t n = strlen(line);
+        line[n++] = '\n';
+        enqueue_tx_line(line, n);
+    } else {
+        ESP_LOGE(TAG, "素材状态序列化失败：应答超长或内存不足");
     }
+    cJSON_Delete(root);
 }
 
 static void post_usage_event(int64_t total_tokens, int primary_percent,
@@ -824,7 +887,7 @@ static void post_usage_event(int64_t total_tokens, int primary_percent,
     ev->plan_known = plan_known;
     ev->primary_window_minutes = primary_window_minutes;
     ev->update_usage = true;
-    ESP_LOGI(TAG, "📊 用量同步 total=%" PRId64 " primary=%d%%/%s secondary=%d%%/%s",
+    ESP_LOGD(TAG, "📊 用量同步 total=%" PRId64 " primary=%d%%/%s secondary=%d%%/%s",
              total_tokens, primary_percent, primary_reset ? primary_reset : "--",
              secondary_percent, secondary_reset ? secondary_reset : "--");
 
@@ -847,25 +910,12 @@ static void post_session_event(const char *model, const char *effort,
     ev->config_effort = dup_lv_text(config_effort);
     ev->fast_state = fast_state;
     ev->update_session = true;
-    ESP_LOGI(TAG, "📝 会话状态同步 model=%s effort=%s tps_tenths=%d",
+    ESP_LOGD(TAG, "📝 会话状态同步 model=%s effort=%s tps_tenths=%d",
              model ? model : "--", effort ? effort : "--", tps_tenths);
 
     post_event_async(ev, "会话状态");
 }
 
-static void post_effort_reply_event(const char *effort, bool ok, bool desktop_synced) {
-    ui_event_t *ev = new_ui_event();
-    if (!ev) {
-        ESP_LOGE(TAG, "❌ 强度应答事件内存分配失败");
-        return;
-    }
-    ev->kind = CODEX_FEED_TASK_DONE;
-    ev->session_effort = dup_lv_text(effort);
-    ev->effort_reply = true;
-    ev->effort_ok = ok;
-    ev->desktop_synced = desktop_synced;
-    post_event_async(ev, "强度应答");
-}
 
 static void post_dictation_reply_event(bool ok, int state) {
     ui_event_t *ev = new_ui_event();
@@ -877,18 +927,6 @@ static void post_dictation_reply_event(bool ok, int state) {
     post_event_async(ev, "听写应答");
 }
 
-static void post_fast_reply_event(bool ok, int fast_state) {
-    ui_event_t *ev = new_ui_event();
-    if (!ev) {
-        ESP_LOGE(TAG, "❌ 倍速应答事件内存分配失败");
-        return;
-    }
-    ev->kind = CODEX_FEED_TASK_DONE;
-    ev->fast_reply = true;
-    ev->fast_ok = ok;
-    ev->fast_state = fast_state;
-    post_event_async(ev, "倍速应答");
-}
 
 /* JSON 布尔: true/false -> 1/0, 缺失或非布尔 -> fallback。 */
 static int json_bool_or(const cJSON *root, const char *name, int fallback) {
@@ -974,7 +1012,8 @@ static void handle_line(const char *line) {
             enqueue_tx_line(line, (size_t)n);
         }
     }
-    ESP_LOGI(TAG, "📡 收到事件 type=%s text=%.40s", t, msg ? msg : "(空)");
+    if (strcmp(t, "bubble") != 0 && strcmp(t, "ping") != 0)
+        ESP_LOGD(TAG, "📡 收到事件 type=%s text=%.40s", t, msg ? msg : "(空)");
     /* 用量快照统一在这里处理: 既覆盖随事件附带的快照, 也覆盖纯 token_count */
     if (has_usage_snapshot || strcmp(t, "token_count") == 0) {
         int primary_percent =
@@ -1052,14 +1091,24 @@ static void handle_line(const char *line) {
     } else if (strcmp(t, "dictation_set") == 0) {
         post_dictation_reply_event(json_bool_or(root, "ok", 0) == 1,
                                    json_bool_or(root, "on", -1));
-    } else if (strcmp(t, "fast_set") == 0) {
-        post_fast_reply_event(json_bool_or(root, "ok", 0) == 1,
-                              json_bool_or(root, "on", -1));
-    } else if (strcmp(t, "effort_set") == 0) {
-        const cJSON *ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
-        post_effort_reply_event(json_string_or(root, "effort", ""),
-                                cJSON_IsTrue(ok),
-                                json_bool_or(root, "desktop", 0) == 1);
+    } else if (strcmp(t, "control_status") == 0 || strcmp(t, "control_result") == 0) {
+        ui_event_t *ev = new_ui_event();
+        if (ev) {
+            ev->control_update = true;
+            ev->control_result = strcmp(t, "control_result") == 0;
+            ev->control_ok = json_bool_or(root, "ok", 0) == 1;
+            ev->control_available = json_bool_or(root, "available", 0) == 1;
+            ev->control_request_id = (uint32_t)json_i64_or(root, "request_id", 0);
+            strlcpy(ev->control_context, json_string_or(root, "context", ""), sizeof(ev->control_context));
+            strlcpy(ev->request_context, json_string_or(root, "request_context", ""), sizeof(ev->request_context));
+            ev->session_model = dup_lv_text(json_string_or(root, "model", "--"));
+            ev->session_effort = dup_lv_text(json_string_or(root, "effort_label", "--"));
+            ev->body = dup_lv_text(json_string_or(root, "error", ""));
+            ev->fast_state = json_bool_or(root, "fast", -1);
+            post_event_async(ev, "桌面控制状态");
+        }
+    } else if (strcmp(t, "fast_set") == 0 || strcmp(t, "effort_set") == 0) {
+        ESP_LOGW(TAG, "忽略没有请求编号的旧控制应答");
     } else if (strcmp(t, "session_status") == 0) {
         /* tps 用一位小数传输, 板端不做浮点格式化。 */
         post_session_event(json_string_or(root, "model", NULL),
@@ -1068,10 +1117,25 @@ static void handle_line(const char *line) {
                            json_string_or(root, "config_effort", NULL),
                            json_bool_or(root, "fast", -1));
     } else if (strcmp(t, "pet_avatar") == 0) {
+        const char *avatar = json_string_or(root, "avatar", "codex");
+        bool builtin = strcmp(json_string_or(root, "source", "dynamic"), "builtin") == 0;
+        if (json_bool_or(root, "ack", 0) == 1) {
+            const codex_pet_package_header_t *stored = codex_pet_storage_active_header();
+            esp_err_t err = ESP_ERR_NOT_FOUND;
+            if (!builtin && stored && strcmp(stored->avatar_id, avatar) == 0) {
+                err = apply_stored_avatar();
+            } else {
+                lvgl_port_lock(0);
+                codex_pet_avatar_t id;
+                bool ok = s_ui.pet && codex_pet_avatar_from_id(avatar, &id) && codex_pet_set_avatar(s_ui.pet, id);
+                lvgl_port_unlock();
+                err = ok ? ESP_OK : ESP_ERR_NOT_FOUND;
+            }
+            send_avatar_reply("avatar_selected", err == ESP_OK, err);
+        } else {
+            post_avatar_event(avatar, builtin);
+        }
         codex_sound_play(CODEX_SOUND_AVATAR);
-        post_avatar_event(
-            json_string_or(root, "avatar", "codex"),
-            strcmp(json_string_or(root, "source", "dynamic"), "builtin") == 0);
     } else if (strcmp(t, "avatar_status") == 0) {
         send_avatar_status();
     } else if (strcmp(t, "avatar_begin") == 0) {
@@ -1079,7 +1143,7 @@ static void handle_line(const char *line) {
             codex_pet_storage_abort();
         }
         int64_t size = json_i64_or(root, "size", 0);
-        esp_err_t err = size > 0
+        esp_err_t err = size > 0 && (uint64_t)size <= SIZE_MAX
                             ? codex_pet_storage_begin(
                                   (size_t)size,
                                   json_string_or(root, "avatar", ""),
@@ -1087,23 +1151,33 @@ static void handle_line(const char *line) {
                             : ESP_ERR_INVALID_ARG;
         send_avatar_reply("avatar_ready", err == ESP_OK, err);
     } else if (strcmp(t, "avatar_commit") == 0) {
+        codex_pet_storage_status_t previous;
+        codex_pet_storage_get_status(&previous);
         esp_err_t err = codex_pet_storage_commit();
+        if (err == ESP_OK) {
+            err = apply_stored_avatar();
+            if (err != ESP_OK) codex_pet_storage_restore_active(previous.active_slot);
+        }
         send_avatar_reply("avatar_committed", err == ESP_OK, err);
         if (err == ESP_OK) {
             codex_sound_play(CODEX_SOUND_AVATAR);
-            post_avatar_reload_event();
         } else {
             codex_pet_storage_abort();
         }
     } else if (strcmp(t, "avatar_activate") == 0) {
+        codex_pet_storage_status_t previous;
+        codex_pet_storage_get_status(&previous);
         int64_t slot = json_i64_or(root, "slot", -1);
-        esp_err_t err = codex_pet_storage_activate(
+        esp_err_t err = (slot < 0 || slot > 1) ? ESP_ERR_INVALID_ARG : codex_pet_storage_activate(
             (int)slot, json_string_or(root, "avatar", ""),
             json_string_or(root, "sha256", ""));
+        if (err == ESP_OK) {
+            err = apply_stored_avatar();
+            if (err != ESP_OK) codex_pet_storage_restore_active(previous.active_slot);
+        }
         send_avatar_reply("avatar_activated", err == ESP_OK, err);
         if (err == ESP_OK) {
             codex_sound_play(CODEX_SOUND_AVATAR);
-            post_avatar_reload_event();
         }
     } else if (strcmp(t, "avatar_abort") == 0) {
         codex_pet_storage_abort();
@@ -1132,6 +1206,7 @@ static void process_rx_bytes(rx_line_state_t *st, const uint8_t *buf, size_t n) 
     if (!st || !buf || n == 0) return;
 
     for (size_t i = 0; i < n;) {
+        if (s_rx_epoch != atomic_load(&s_session_epoch)) return;
         if (s_binary_discard_remaining > 0) {
             size_t chunk = n - i;
             if (chunk > s_binary_discard_remaining) chunk = s_binary_discard_remaining;
@@ -1180,6 +1255,7 @@ static void drain_cdc_rx(rx_line_state_t *st) {
     uint8_t buf[256];
 
     for (;;) {
+        if (s_rx_epoch != atomic_load(&s_session_epoch)) return;
         size_t rx = 0;
         esp_err_t err = tinyusb_cdcacm_read(TINYUSB_CDC_ACM_0, buf, sizeof(buf), &rx);
         if (err != ESP_OK) {
@@ -1187,10 +1263,10 @@ static void drain_cdc_rx(rx_line_state_t *st) {
             return;
         }
         if (rx == 0) return;
-        if (!codex_pet_storage_is_receiving()) {
-            ESP_LOGI(TAG, "📡 CDC RX %u 字节", (unsigned)rx);
-        }
+        s_last_rx_us = esp_timer_get_time();
         process_rx_bytes(st, buf, rx);
+        // 大块 Flash 擦除/写入后重新计时，避免把处理时间算作主机停顿。
+        s_last_rx_us = esp_timer_get_time();
     }
 }
 
@@ -1206,22 +1282,26 @@ static void send_hello(void) {
     codex_pet_storage_status_t status;
     codex_pet_storage_get_status(&status);
     char line[TX_LINE_MAX_LEN];
-    int n = snprintf(line, sizeof(line),
-                     "{\"type\":\"hello\",\"v\":%d,\"fw_ver\":\"%s\","
-                     "\"boot_id\":%u,"
-                     "\"name\":\"Codex Pet CDC\",\"avatar_proto\":%d,"
-                     "\"avatar\":\"%s\",\"avatar_sha256\":\"%s\","
-                     "\"avatar_size\":%u}\n",
-                     CODEX_LINK_PROTOCOL_VERSION,
-                     desc ? desc->version : "unknown",
-                     (unsigned)s_boot_id,
-                     CODEX_AVATAR_PROTOCOL_VERSION, status.avatar_id,
-                     status.sha256, (unsigned)status.active_size);
-    if (n <= 0 || (size_t)n >= sizeof(line)) {
-        ESP_LOGW(TAG, "⚠️ hello 事件生成失败 n=%d", n);
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "type", "hello");
+    cJSON_AddNumberToObject(root, "v", CODEX_LINK_PROTOCOL_VERSION);
+    cJSON_AddStringToObject(root, "fw_ver", desc ? desc->version : "unknown");
+    cJSON_AddNumberToObject(root, "boot_id", s_boot_id);
+    cJSON_AddStringToObject(root, "name", "Codex Pet CDC");
+    cJSON_AddNumberToObject(root, "avatar_proto", CODEX_AVATAR_PROTOCOL_VERSION);
+    cJSON_AddStringToObject(root, "avatar", status.avatar_id);
+    cJSON_AddStringToObject(root, "avatar_sha256", status.sha256);
+    cJSON_AddNumberToObject(root, "avatar_size", status.active_size);
+    bool printed = cJSON_PrintPreallocated(root, line, sizeof(line) - 2, false);
+    cJSON_Delete(root);
+    if (!printed) {
+        ESP_LOGW(TAG, "hello 事件生成失败：应答超长或内存不足");
         return;
     }
-    if (enqueue_tx_line(line, (size_t)n)) {
+    size_t n = strlen(line);
+    line[n++] = '\n';
+    if (enqueue_tx_line(line, n)) {
         ESP_LOGI(TAG, "✅ hello 已入队");
     }
 }
@@ -1241,8 +1321,16 @@ static void cdc_line_state_cb(int itf, cdcacm_event_t *event) {
 
     bool dtr = event->line_state_changed_data.dtr;
     bool rts = event->line_state_changed_data.rts;
-    ESP_LOGI(TAG, "🔌 CDC 主机线路状态: DTR=%d RTS=%d", dtr ? 1 : 0, rts ? 1 : 0);
-    if (dtr || rts) {
+    // TinyUSB 以 DTR 判断 CDC 连接；Windows 分别更新 DTR/RTS，不能用 RTS 掩盖 DTR 关闭。
+    bool online = dtr;
+    bool previous = atomic_exchange(&s_host_online, online);
+    // 主机会重复设置相同线路状态，只记录真实连接变化，保持会话处理不变。
+    if (previous != online) {
+        atomic_fetch_add(&s_session_epoch, 1);
+        ESP_LOGI(TAG, "🔌 CDC 主机%s：DTR=%d RTS=%d",
+                 online ? "已连接" : "已断开", dtr ? 1 : 0, rts ? 1 : 0);
+    }
+    if (online && !previous) {
         codex_sound_play(CODEX_SOUND_CONNECT);
         request_hello();
     } else if (s_rx_task_handle) {
@@ -1250,14 +1338,60 @@ static void cdc_line_state_cb(int itf, cdcacm_event_t *event) {
     }
 }
 
+static void usb_event_cb(tinyusb_event_t *event, void *arg) {
+    (void)arg;
+    if (event && event->id == TINYUSB_EVENT_DETACHED) {
+        if (atomic_exchange(&s_host_online, false)) {
+            ESP_LOGI(TAG, "🔌 USB 设备已断开");
+        }
+        atomic_fetch_add(&s_session_epoch, 1);
+        if (s_rx_task_handle) xTaskNotifyGive(s_rx_task_handle);
+    }
+}
+
+static void reset_rx_session(const char *reason) {
+    codex_pet_storage_abort();
+    memset(&s_rx_line_state, 0, sizeof(s_rx_line_state));
+    s_binary_discard_remaining = 0;
+    s_pending_tx.len = 0;
+    s_pending_tx_offset = 0;
+    if (s_tx_queue) xQueueReset(s_tx_queue);
+    tud_cdc_n_read_flush(0);
+    tud_cdc_n_write_clear(0);
+    s_last_rx_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "CDC 接收状态已复位：原因=%s，会话=%u", reason, s_rx_epoch);
+}
+
 static void rx_task(void *arg) {
     (void)arg;
+    int64_t last_diag_us = 0;
 
     for (;;) {
         // 每 200ms 唤醒一次足够覆盖 30s 超时; 真有数据/反向消息时 notify 会立即唤醒
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
-        if (s_hello_requested) {
-            s_hello_requested = false;
+        int64_t now_us = esp_timer_get_time();
+        if (now_us - last_diag_us >= 60000000) {
+            last_diag_us = now_us;
+            ESP_LOGI(TAG, "运行统计：内部空闲=%u，PSRAM空闲=%u，RX栈余量=%u，素材接收=%d，待发=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                     codex_pet_storage_is_receiving(),
+                     (unsigned)(s_pending_tx.len - s_pending_tx_offset));
+        }
+        unsigned epoch = atomic_load(&s_session_epoch);
+        if (s_rx_epoch != epoch) {
+            s_rx_epoch = epoch;
+            reset_rx_session("线路变化或设备断开");
+            s_hello_requested = atomic_load(&s_host_online);
+        }
+        if (!atomic_load(&s_host_online)) continue;
+        if ((codex_pet_storage_is_receiving() || s_binary_discard_remaining) &&
+            esp_timer_get_time() - s_last_rx_us >= AVATAR_RX_TIMEOUT_US) {
+            reset_rx_session("素材传输连续 30 秒无进展");
+            send_avatar_reply("avatar_timeout", false, ESP_ERR_TIMEOUT);
+        }
+        if (atomic_exchange(&s_hello_requested, false)) {
             send_hello();
         }
         drain_cdc_rx(&s_rx_line_state);
@@ -1330,6 +1464,7 @@ void codex_link_start(const codex_link_ui_t *ui) {
     s_boot_id = esp_random();
     lvgl_port_lock(0);
     lv_timer_create(pending_watchdog_cb, 1000, NULL);
+    lv_timer_create(ui_event_timer, 20, NULL);
     lvgl_port_unlock();
     set_link_ui(ui, false);
 
@@ -1351,7 +1486,7 @@ void codex_link_start(const codex_link_ui_t *ui) {
             .full_speed_config = s_usb_fs_config_desc,
             .high_speed_config = s_usb_hs_config_desc,
         },
-        .event_cb = NULL,
+        .event_cb = usb_event_cb,
         .event_arg = NULL,
     };
     ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
@@ -1383,24 +1518,30 @@ void codex_link_start(const codex_link_ui_t *ui) {
     ESP_LOGI(TAG, "✅ USB CDC + 驱动 U 盘已启动，等待 PC 推送");
 }
 
-/* 触摸切换顺序; minimal 不进循环, 未知/未声明时从"中"起步。 */
-static const char *const EFFORT_CYCLE[] = {"low", "medium", "high", "ultra"};
-
 /* 应答丢失时不能让待定态永久卡住: 每秒检查一次, 超时即回退并提示。
  * 在 LVGL 定时器上下文运行, 可直接改控件。 */
 static void pending_watchdog_cb(lv_timer_t *timer) {
     (void)timer;
     int64_t now = esp_timer_get_time();
+    if (s_control_epoch != atomic_load(&s_session_epoch)) {
+        s_control_ready = s_fast_known = false;
+        s_effort_pending = s_fast_pending = false;
+        s_control_context[0] = '\0';
+        s_control_epoch = atomic_load(&s_session_epoch);
+        refresh_effort_label();
+        refresh_fast_label();
+    }
     if (s_effort_pending && now - s_effort_pending_at_us >= CONTROL_PENDING_TIMEOUT_US) {
         s_effort_pending = false;
+        s_control_ready = false;
         ESP_LOGW(TAG, "⚠️ 强度切换应答超时, 回退显示");
         codex_sound_play(CODEX_SOUND_ERROR);
         refresh_effort_label();
     }
     if (s_fast_pending && now - s_fast_pending_at_us >= CONTROL_PENDING_TIMEOUT_US) {
         s_fast_pending = false;
-        s_fast = s_fast_before;
-        ESP_LOGW(TAG, "⚠️ 倍速切换应答超时, 回退到 %s", s_fast ? "1.5" : "1.0");
+        s_control_ready = s_fast_known = false;
+        ESP_LOGW(TAG, "快速模式应答超时，状态待重新确认");
         codex_sound_play(CODEX_SOUND_ERROR);
         apply_energy();
         refresh_fast_label();
@@ -1413,62 +1554,41 @@ static void pending_watchdog_cb(lv_timer_t *timer) {
     }
 }
 
-void codex_link_cycle_effort(void) {
-    int64_t now = esp_timer_get_time();
-    if (s_effort_pending &&
-        now - s_effort_pending_at_us < CONTROL_PENDING_TIMEOUT_US) {
-        return;  /* 上一次切换还没应答, 忽略连点 */
+static void request_control(bool fast) {
+    if (s_effort_pending || s_fast_pending) return;
+    if (!s_control_ready || s_control_epoch != atomic_load(&s_session_epoch)) {
+        const char sync[] = "{\"type\":\"control_sync\"}\n";
+        enqueue_tx_line(sync, sizeof(sync) - 1);
+        ESP_LOGW(TAG, "桌面控制状态未确认，已请求刷新，请稍后重试");
+        return;
     }
-    const char *base = s_config_effort[0] ? s_config_effort : s_current_effort;
-    size_t count = sizeof(EFFORT_CYCLE) / sizeof(EFFORT_CYCLE[0]);
-    size_t next_idx = 1;
-    for (size_t i = 0; i < count; ++i) {
-        if (strcmp(base, EFFORT_CYCLE[i]) == 0) {
-            next_idx = (i + 1) % count;
-            break;
-        }
-    }
-    const char *next = EFFORT_CYCLE[next_idx];
-
+    if (++s_control_request_id == 0) ++s_control_request_id;
     char line[TX_LINE_MAX_LEN];
     int n = snprintf(line, sizeof(line),
-                     "{\"type\":\"set_effort\",\"effort\":\"%s\"}\n", next);
+                     "{\"type\":\"control_request\",\"request_id\":%u,\"context\":\"%s\",\"action\":\"%s\"}\n",
+                     (unsigned)s_control_request_id, s_control_context,
+                     fast ? "toggle_fast" : "cycle_effort");
     if (n <= 0 || (size_t)n >= sizeof(line) ||
         !enqueue_tx_line(line, (size_t)n)) {
         codex_sound_play(CODEX_SOUND_ERROR);
         return;
     }
-    s_effort_pending = true;
-    s_effort_pending_at_us = now;
-    if (s_ui.session_effort_label) {
-        lv_label_set_text_fmt(s_ui.session_effort_label, "%s…", effort_label(next));
-    }
-    ESP_LOGI(TAG, "⚙️ 请求切换推理强度: %s -> %s", base[0] ? base : "--", next);
+    strlcpy(s_request_context, s_control_context, sizeof(s_request_context));
+    s_fast_pending = fast;
+    s_effort_pending = !fast;
+    s_effort_pending_at_us = s_fast_pending_at_us = esp_timer_get_time();
+    refresh_effort_label();
+    refresh_fast_label();
+    ESP_LOGI(TAG, "请求桌面控制：编号=%u，动作=%s", (unsigned)s_control_request_id,
+             fast ? "切换快速模式" : "下一强度档位");
+}
+
+void codex_link_cycle_effort(void) {
+    request_control(false);
 }
 
 void codex_link_toggle_fast(void) {
-    int64_t now = esp_timer_get_time();
-    if (s_fast_pending &&
-        now - s_fast_pending_at_us < CONTROL_PENDING_TIMEOUT_US) {
-        return;
-    }
-    bool next = !s_fast;
-    char line[TX_LINE_MAX_LEN];
-    int n = snprintf(line, sizeof(line),
-                     "{\"type\":\"set_fast\",\"on\":%s}\n",
-                     next ? "true" : "false");
-    if (n <= 0 || (size_t)n >= sizeof(line) ||
-        !enqueue_tx_line(line, (size_t)n)) {
-        codex_sound_play(CODEX_SOUND_ERROR);
-        return;
-    }
-    s_fast_pending = true;
-    s_fast_pending_at_us = now;
-    /* 待定期间先按目标状态显示, 应答失败/超时回退到 s_fast_before */
-    s_fast_before = s_fast;
-    s_fast = next;
-    refresh_fast_label();
-    ESP_LOGI(TAG, "⚙️ 请求切换倍速: %s", next ? "1.5" : "1.0");
+    request_control(true);
 }
 
 void codex_link_toggle_dictation(void) {

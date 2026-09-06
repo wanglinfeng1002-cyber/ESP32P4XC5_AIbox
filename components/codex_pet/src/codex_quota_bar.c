@@ -173,11 +173,13 @@ void codex_quota_bar_set_value(lv_obj_t *bar, int value) {
     if (!bar) return;
     if (value < 0) value = 0;
     if (value > 100) value = 100;
+    qbar_ctx_t *ctx = lv_obj_get_user_data(bar);
+    if (!ctx) return;
+    int32_t fill_w = lv_obj_get_width(bar) * value / 100;
+    if (ctx->value == value && ctx->fill_w == fill_w) return;
     apply_level_colors(bar, value);
     lv_bar_set_value(bar, value, LV_ANIM_ON);
 
-    qbar_ctx_t *ctx = lv_obj_get_user_data(bar);
-    if (!ctx) return;
     ctx->value = value;
     lv_obj_update_layout(bar);
     ctx->fill_w = lv_obj_get_width(bar) * value / 100;

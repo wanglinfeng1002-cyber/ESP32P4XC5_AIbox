@@ -60,6 +60,8 @@ const codex_pet_package_header_t *codex_pet_storage_active_header(void);
 
 /* 素材复制到 PSRAM 后释放活动槽 mmap，擦写期间不得保留 Flash 映射。 */
 void codex_pet_storage_release_mapping(void);
+esp_err_t codex_pet_storage_map_active(void);
+void codex_pet_storage_restore_active(int slot);
 
 #ifdef __cplusplus
 }

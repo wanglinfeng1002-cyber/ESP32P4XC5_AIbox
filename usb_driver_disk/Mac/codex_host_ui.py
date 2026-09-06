@@ -27,6 +27,7 @@ from logging.handlers import RotatingFileHandler
 from tkinter import messagebox, scrolledtext, ttk
 
 import codex_tail
+from codex_control import ControlCoordinator
 
 SERIAL_EXCEPTION = getattr(codex_tail.serial, "SerialException", OSError)
 
@@ -438,6 +439,8 @@ class HostWorker(threading.Thread):
         self.last_boot_id: int | None = load_last_boot_id()
         self.last_status_key: tuple[str, str, str] | None = None
         self.last_status_sent_at = 0.0
+        self.controls = ControlCoordinator(desktop_backend)
+        self.last_control_poll = 0.0
 
     def emit(self, kind: str, value: object = None) -> None:
         self.ui_events.put((kind, value))
@@ -539,21 +542,11 @@ class HostWorker(threading.Thread):
         """读取板端主动上报的短事件, 特别是设备重启后的 hello."""
         while not self.stop_event.is_set():
             try:
-                waiting = int(getattr(ser, "in_waiting", 0) or 0)
+                event = codex_tail.read_device_event(ser, timeout_seconds=0)
             except (SERIAL_EXCEPTION, OSError) as exc:
                 raise HostConnectionLost(f"串口读取失败: {exc}") from exc
-            if waiting <= 0:
+            if event is None:
                 return
-            try:
-                raw = ser.readline()
-            except (SERIAL_EXCEPTION, OSError) as exc:
-                raise HostConnectionLost(f"串口读取失败: {exc}") from exc
-            if not raw:
-                return
-            try:
-                event = json.loads(raw.decode("utf-8", "replace").strip())
-            except json.JSONDecodeError:
-                continue
 
             event_type = str(event.get("type") or "")
             if event_type == "hello":
@@ -580,17 +573,31 @@ class HostWorker(threading.Thread):
                 self.handle_set_fast(ser, event)
             elif event_type == "set_dictation":
                 self.handle_set_dictation(ser, event)
+            elif event_type == "control_request":
+                reply = self.controls.execute(event)
+                codex_tail.write_control_event(ser, reply)
+                self.log(f"底部控制结果：{json.dumps(reply, ensure_ascii=False)}")
+            elif event_type == "control_sync":
+                self.sync_controls(ser, force=True)
             elif event_type == "version_mismatch":
                 self.log("收到设备事件 " + json.dumps(event, ensure_ascii=False))
 
     def heartbeat(self, ser) -> None:
         self.drain_device_events(ser)
+        self.sync_controls(ser)
         now = time.time()
         if now - self.last_heartbeat < self.heartbeat_interval():
             return
         self.safe_send(ser, {"type": "ping"}, dedupe=False)
         self.last_heartbeat = now
         self.sync_config_mirror(ser)
+
+    def sync_controls(self, ser, *, force=False):
+        now = time.monotonic()
+        if not force and now - self.last_control_poll < 3:
+            return
+        self.last_control_poll = now
+        codex_tail.write_control_event(ser, self.controls.poll())
 
     def push_session_snapshot(self, ser) -> None:
         """设备刚上电/重新枚举时它的会话状态行是空的; 把跟踪器当前状态(会话或
@@ -620,31 +627,9 @@ class HostWorker(threading.Thread):
         self.dispatch_event(ser, status)
 
     def handle_set_fast(self, ser, event: dict) -> None:
-        """屏幕触摸切换倍速: 写 config.toml service_tier 后回 fast_set 应答。"""
-        on = bool(event.get("on"))
-        previous = codex_tail.read_codex_config_top().get("service_tier")
-        try:
-            codex_tail.set_codex_fast_mode(on)
-        except OSError as exc:
-            self.log(f"倍速切换失败: {exc}")
-            reply = {"type": "fast_set", "ok": False, "on": on, "error": str(exc)}
-        else:
-            desktop = self.drive_desktop("fast", on)
-            self.log(f"倍速已写入 config.toml: {'priority' if on else 'default'}，Desktop: {desktop}")
-            ok = desktop not in {"failed", "unsupported"}
-            if not ok:
-                try:
-                    codex_tail.restore_codex_config_value("service_tier", previous)
-                    self.log("Desktop 未完成倍速切换，已恢复原配置")
-                except OSError as exc:
-                    self.log(f"倍速配置回滚失败: {exc}")
-            reply = {"type": "fast_set", "ok": ok, "on": on,
-                     "desktop": desktop == "synced",
-                     "error": "" if ok else "Desktop 加速开关未能切换"}
-        try:
-            codex_tail.write_control_event(ser, reply)
-        except (SERIAL_EXCEPTION, OSError) as exc:
-            raise HostConnectionLost(f"串口发送失败: {exc}") from exc
+        """旧协议没有上下文和请求编号，拒绝修改，提示更新固件。"""
+        codex_tail.write_control_event(ser, {'type': 'fast_set', 'ok': False,
+            'error': '请更新固件以使用带任务上下文的控制协议'})
 
     def sync_token(self, ser, *, force: bool = False) -> None:
         event = codex_tail.latest_token_event(project_meta=self.current_project_meta)
@@ -750,36 +735,6 @@ class HostWorker(threading.Thread):
         self.recent_agent_keys.clear()
         self.replay_events(ser, count)
 
-    def drive_desktop(self, what: str, value) -> str:
-        """用 UI 自动化把切换真正作用到 Codex Desktop 正在开的窗口 (仅 Windows)。
-
-        Desktop 不监视 config.toml, 只有它自己的选择器变了下一条消息才会用新值。
-        返回四态: "synced" 选择器已改; "failed" Desktop 在运行但没改成;
-        "unsupported" 平台暂不支持实时控制; "absent" Desktop 没运行，此时只写
-        config 是合理结果。"""
-        backend = desktop_backend()
-        if backend is None:
-            self.log("当前平台没有可用的 Desktop 自动化后端, 只写 config")
-            return "absent"
-        started = time.time()
-        try:
-            picker = backend.DesktopPicker()
-            if not picker.connect():
-                if backend.desktop_process_running():
-                    self.log("Desktop 正在运行但窗口不可访问")
-                    return "failed"
-                self.log("Desktop 未运行, 只写 config")
-                return "absent"
-            if what == "effort":
-                ok = picker.set_effort(str(value))
-            else:
-                ok = picker.set_fast(bool(value))
-        except Exception as exc:  # pywinauto/COM 的异常种类很杂, 一律兜住
-            self.log(f"Desktop 自动化异常 ({what}): {type(exc).__name__}: {str(exc)[:120]}")
-            return "failed"
-        self.log(f"Desktop 自动化 {what}={value}: {'成功' if ok else '失败'} ({time.time() - started:.1f}s)")
-        return "synced" if ok else "failed"
-
     def handle_set_dictation(self, ser, event: dict) -> None:
         """屏幕点 logo: 让 Desktop 开始听写 / 转录并发送 (仅 UI 自动化, 无 config 兜底)。"""
         action = str(event.get("action") or "toggle")
@@ -803,35 +758,8 @@ class HostWorker(threading.Thread):
             raise HostConnectionLost(f"串口发送失败: {exc}") from exc
 
     def handle_set_effort(self, ser, event: dict) -> None:
-        """屏幕触摸切换推理强度: 写 config.toml 后回 effort_set 应答。
-
-        只改默认值, 对之后新开的会话/新一轮生效; 当前正在跑的 turn 不受影响。"""
-        requested = str(event.get("effort") or "")
-        previous = codex_tail.read_codex_config_top().get("model_reasoning_effort")
-        try:
-            effort = codex_tail.set_codex_reasoning_effort(requested)
-        except (ValueError, OSError) as exc:
-            self.log(f"推理强度切换失败 ({requested}): {exc}")
-            reply = {"type": "effort_set", "ok": False,
-                     "effort": requested, "error": str(exc)}
-        else:
-            desktop = self.drive_desktop("effort", effort)
-            self.log(f"推理强度已写入 config.toml: {effort}，Desktop: {desktop}")
-            ok = desktop not in {"failed", "unsupported"}
-            if not ok:
-                try:
-                    codex_tail.restore_codex_config_value(
-                        "model_reasoning_effort", previous)
-                    self.log("Desktop 未完成强度切换，已恢复原配置")
-                except OSError as exc:
-                    self.log(f"强度配置回滚失败: {exc}")
-            reply = {"type": "effort_set", "ok": ok, "effort": effort,
-                     "desktop": desktop == "synced",
-                     "error": "" if ok else "Desktop 选择器未能切换"}
-        try:
-            codex_tail.write_control_event(ser, reply)
-        except (SERIAL_EXCEPTION, OSError) as exc:
-            raise HostConnectionLost(f"串口发送失败: {exc}") from exc
+        codex_tail.write_control_event(ser, {'type': 'effort_set', 'ok': False,
+            'error': '请更新固件以使用带任务上下文的控制协议'})
 
     def replay_events(self, ser, count: int) -> None:
         events = collect_latest_agent_messages(count)
@@ -1011,7 +939,8 @@ class HostWorker(threading.Thread):
             if not self.safe_send(ser, sub, dedupe=False):
                 return False
             if sub.get("type") == "bubble":
-                time.sleep(delay)
+                self.drain_device_events(ser)
+                self.stop_event.wait(delay)
         self.remember_agent_message(event)
         return True
 
@@ -1032,6 +961,7 @@ class HostWorker(threading.Thread):
         return False
 
     def run(self) -> None:
+        codex_tail._RATE_LIMIT_BACKGROUND = True
         if codex_tail.serial is None:
             self.emit("fatal", "缺少 pyserial，请先运行安装脚本")
             self.emit("disconnected", None)
@@ -1064,6 +994,8 @@ class HostWorker(threading.Thread):
             try:
                 self.log(f"打开串口 {port} @ {baud}")
                 ser = codex_tail.open_codex_serial(port, baud, verbose=False)
+                self.controls.reset()
+                self.last_control_poll = 0.0
                 self.emit("connected", port)
                 self.connected_at = time.time()
                 latest = codex_tail.latest_session_file()

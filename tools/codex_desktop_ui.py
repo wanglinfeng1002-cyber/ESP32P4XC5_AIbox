@@ -10,8 +10,8 @@ Desktop 启动后只读一次 config.toml, 不监视外部改动; 屏幕上的�
 - 输入框右下角按钮 "选择强度" (可访问名也可能是 "5.6 Sol 极高" 这类), 点开后
   是 Menu "选择强度": CheckBox "启用快速模式" (闪电)、MenuItem "选择模型"、
   MenuItem "强度" (用左右方向键调, 旁边 Text "5.6 Sol 极高，第 4 项，共 5 项")。
-- 5 档顺序 = minimal/low/medium/high/xhigh, 文案 轻度/标准/深度/极高/(第 5 档
-  当前不可达)。方向键改动立即作用于 Desktop 选择器, 不一定回写 config.toml。
+- 档位数量和当前位置从实际菜单读取，显示文案从关闭后的选择器按钮回读，
+  不按下标推断运行时强度名称；控制前后核对当前任务及模型。
 
 不做鼠标点击以外的任何全局操作; click_input 会短暂移动鼠标并让 Desktop 获得
 焦点, 用完把鼠标放回原位。所有函数在非 Windows 或找不到窗口时返回 False/None。
@@ -19,6 +19,7 @@ Desktop 启动后只读一次 config.toml, 不监视外部改动; 屏幕上的�
 from __future__ import annotations
 
 import logging
+import hashlib
 import re
 import subprocess
 import sys
@@ -26,14 +27,12 @@ import time
 
 LOG = logging.getLogger("codex_desktop_ui")
 
-# Desktop 菜单 5 档 (轻度/标准/深度/极高/Ultra); 第 5 档运行时 id 是 ultra, xhigh 为旧名
-EFFORT_ORDER = ("minimal", "low", "medium", "high", "ultra")
-EFFORT_ALIASES = {"xhigh": "ultra", "max": "ultra"}
 # 按钮可访问名要么是 "选择强度"，要么以版本号开头、档位文案结尾；模型名
 # 可能由多个单词组成（例如 "5.3 Codex Spark 极高"），不能按固定三段解析。
-PICKER_NAME_RE = re.compile(r"^(?:选择强度|\d+(?:\.\d+)?(?:\s+\S+)+\s+(?:轻度|标准|深度|极高|Ultra|最低|低|中|高))$")
+PICKER_NAME_RE = re.compile(r"^(?:选择强度|Select effort|(?:GPT-)?\d+(?:\.\d+)?(?:\s+\S+)+\s+(?:轻度|标准|深度|极高|Ultra|最低|低|中|高))$")
 POSITION_RE = re.compile(r"(.+?)，第 (\d+) 项，共 (\d+) 项")
-MENU_NAME = "选择强度"
+# 当前 Desktop 会混用英文菜单名与中文条目，兼容两种无障碍名称。
+MENU_NAMES = ("选择强度", "Select effort")
 STRENGTH_ITEM = "强度"
 # 闪电勾选框的名字随状态翻转: 关闭时 "启用快速模式"(toggle=0), 开启时 "启用标准模式"(toggle=1)
 FAST_CHECKBOX_RE = re.compile(r"^启用(快速|标准)模式$")
@@ -77,7 +76,7 @@ class DesktopPicker:
         self.handle = None
 
     # ---- 窗口与无障碍 ----
-    def connect(self) -> bool:
+    def connect(self, *, allow_restore: bool = True) -> bool:
         if not available():
             return False
         import ctypes
@@ -95,6 +94,8 @@ class DesktopPicker:
         for handle in handles:
             shown_by_us = False
             if not user32.IsWindowVisible(handle):
+                if not allow_restore:
+                    continue
                 user32.ShowWindow(handle, 9)  # SW_RESTORE: 从托盘/最小化还原
                 user32.ShowWindow(handle, 5)  # SW_SHOW
                 shown_by_us = True
@@ -158,6 +159,128 @@ class DesktopPicker:
             time.sleep(0.5)
 
     # ---- 控件定位 ----
+    def control_snapshot(self) -> dict:
+        """只读取可见窗口；菜单未打开时快速模式为未知，不弹菜单轮询。"""
+        buttons = self.window.descendants(control_type="Button")
+        names = [b.element_info.name or '' for b in buttons]
+        if '聊天操作' not in names:
+            raise RuntimeError('无法确认当前任务标题')
+        index = names.index('聊天操作')
+        if index < 1:
+            raise RuntimeError('当前任务标题缺失')
+        title = names[index - 1]
+        project = next((n for n in reversed(names[:index]) if n.startswith('项目：')), '')
+        button = self._picker_button()
+        label = button.element_info.name if button is not None else ''
+        if label in MENU_NAMES:
+            pos = self._read_position()
+            label = pos[0] if pos else ''
+        model, separator, effort = label.rpartition(' ')
+        if not title or not separator or not model or not effort:
+            raise RuntimeError('无法读取当前模型和强度文字')
+        branch_index = names.index('提交或推送') if '提交或推送' in names else 0
+        branch = names[branch_index - 1] if branch_index > 0 else ''
+        identity = hashlib.sha256(f'{self.handle}|{project}|{title}|{branch}|{model}'.encode()).hexdigest()
+        return {'identity': identity, 'title': f'{project} / {title}',
+                'model': model, 'effort_label': effort,
+                'menu_open': self._menu() is not None,
+                'fast': self._fast_state(self._fast_checkbox()) if self._menu() else None}
+
+    def _cancel_ultra_confirmation(self) -> bool:
+        """权限确认必须由用户在电脑端决定；这里只取消本次待确认切换。"""
+        for dialog in self.window.descendants(control_type='Window'):
+            if dialog.element_info.name == '是否启用 Ultra 搭配完整访问权限？':
+                for button in dialog.descendants(control_type='Button'):
+                    if button.element_info.name == '关闭对话框':
+                        self._click_button(button)
+                        time.sleep(0.2)
+                        return True
+        return False
+
+    def control_action(self, action: str, identity: str) -> dict:
+        """按实际菜单档位移动；保持上下文一致，并在菜单关闭后回读文字。"""
+        def guard():
+            if self.control_snapshot()['identity'] != identity:
+                raise RuntimeError('当前任务或模型已切换，停止控制')
+
+        guard()
+        if self._menu():
+            raise RuntimeError('Desktop 菜单正在使用，请关闭后重试')
+        if not self.open_menu():
+            raise RuntimeError('无法打开 Desktop 选择器')
+        actual_fast = None
+        target_position = None
+        try:
+            guard()
+            if action == 'cycle_effort':
+                pos = self._read_position()
+                if not pos or not 1 <= pos[1] <= pos[2] <= 10:
+                    raise RuntimeError('Desktop 未提供有效的档位范围')
+                target_position = pos[1] + 1 if pos[1] < pos[2] else 1
+                item = self._find('MenuItem', STRENGTH_ITEM)
+                if item is None:
+                    raise RuntimeError('当前模型没有可操作的强度项')
+                item.set_focus()
+                time.sleep(0.2)
+                for _ in range(10):
+                    guard()
+                    pos = self._read_position()
+                    if not pos:
+                        # Electron 重建菜单后可能短暂收起；回读后决定是否还需要按键。
+                        if not self.open_menu():
+                            raise RuntimeError('强度菜单状态已变化')
+                        guard()
+                        pos = self._read_position()
+                        if not pos:
+                            raise RuntimeError('强度菜单未提供位置')
+                    if pos[1] == target_position:
+                        break
+                    item = self._find('MenuItem', STRENGTH_ITEM)
+                    if item is None:
+                        raise RuntimeError('强度项已不可访问')
+                    item.set_focus()
+                    time.sleep(0.1)
+                    self._send_key('{RIGHT}' if pos[1] < target_position else '{LEFT}')
+                    time.sleep(0.25)
+                else:
+                    raise RuntimeError('强度切换未达到目标档位')
+            elif action == 'toggle_fast':
+                box = self._fast_checkbox()
+                current = self._fast_state(box)
+                if current is None:
+                    raise RuntimeError('当前模型不支持或未暴露快速模式')
+                expected_fast = not current
+                guard()
+                if not self._click_button(box):
+                    raise RuntimeError('快速模式按钮被遮挡')
+                time.sleep(0.25)
+            else:
+                raise ValueError('未知控制动作')
+            # 点击可能关闭/重建菜单，重新打开后再核对，不能仅凭 click 成功返回成功。
+            self.close_menu()
+            guard()
+            if not self.open_menu():
+                raise RuntimeError('操作后无法回读菜单')
+            guard()
+            actual_fast = self._fast_state(self._fast_checkbox())
+            if target_position is not None:
+                pos = self._read_position()
+                if not pos or pos[1] != target_position:
+                    raise RuntimeError('强度回读与目标不一致')
+            elif actual_fast != expected_fast:
+                raise RuntimeError('快速模式回读与目标不一致')
+        except Exception:
+            if self._cancel_ultra_confirmation():
+                raise RuntimeError('Ultra 需要在电脑端确认权限，本次未启用') from None
+            raise
+        finally:
+            self.close_menu()
+        result = self.control_snapshot()
+        if result['identity'] != identity:
+            raise RuntimeError('操作后当前任务已变化')
+        result['fast'] = actual_fast
+        return result
+
     def _picker_button(self):
         buttons = [c for c in self.window.descendants(control_type="Button")
                    if PICKER_NAME_RE.match(c.element_info.name or "")]
@@ -165,12 +288,13 @@ class DesktopPicker:
 
     def _menu(self):
         for c in self.window.descendants(control_type="Menu"):
-            if c.element_info.name == MENU_NAME:
+            if c.element_info.name in MENU_NAMES:
                 return c
         return None
 
     def _read_position(self) -> tuple[str, int, int] | None:
-        for c in self.window.descendants(control_type="Text"):
+        menu = self._menu()
+        for c in menu.descendants(control_type="Text") if menu is not None else []:
             m = POSITION_RE.search(c.element_info.name or "")
             if m:
                 return m.group(1), int(m.group(2)), int(m.group(3))
@@ -183,7 +307,8 @@ class DesktopPicker:
         return None
 
     def _fast_checkbox(self):
-        for c in self.window.descendants(control_type="CheckBox"):
+        menu = self._menu()
+        for c in menu.descendants(control_type="CheckBox") if menu is not None else []:
             if FAST_CHECKBOX_RE.match(c.element_info.name or ""):
                 return c
         return None
@@ -193,9 +318,11 @@ class DesktopPicker:
         if box is None:
             return None
         try:
-            return box.get_toggle_state() == 1
+            state = box.get_toggle_state()
+            return state == 1 if state in (0, 1) else None
         except Exception:
-            return (box.element_info.name or "") == FAST_ON_NAME
+            name = box.element_info.name or ""
+            return name == FAST_ON_NAME if FAST_CHECKBOX_RE.match(name) else None
 
     # ---- 前台与点击安全 ----
     def _bring_to_front(self) -> None:
@@ -334,60 +461,22 @@ class DesktopPicker:
 
     # ---- 读取 ----
     def read_state(self) -> dict | None:
-        """返回 {"effort": str|None, "fast": bool|None, "label": str}; 会短暂打开菜单。"""
+        """诊断时读取位置及关闭菜单后的真实文字，不把菜单下标翻译成模型参数。"""
         if not self.open_menu():
             return None
         try:
             pos = self._read_position()
-            effort = None
-            label = ""
-            if pos:
-                label, index, total = pos
-                if 1 <= index <= len(EFFORT_ORDER):
-                    effort = EFFORT_ORDER[index - 1]
             fast = self._fast_state(self._fast_checkbox())
-            return {"effort": effort, "fast": fast, "label": label}
         finally:
             self.close_menu()
+        state = self.control_snapshot()
+        state.update(fast=fast, menu_position=pos)
+        return state
 
     # ---- 写入 ----
     def set_effort(self, effort: str) -> bool:
-        effort = (effort or "").strip().lower()
-        effort = EFFORT_ALIASES.get(effort, effort)
-        if effort not in EFFORT_ORDER:
-            return False
-        target = EFFORT_ORDER.index(effort) + 1
-        if not self.open_menu():
-            return False
-        try:
-            item = self._find("MenuItem", STRENGTH_ITEM)
-            if item is None:
-                return False
-            try:
-                item.set_focus()
-            except Exception:
-                pass
-            time.sleep(0.2)
-            for _ in range(8):
-                pos = self._read_position()
-                if not pos:
-                    return False
-                _, index, _ = pos
-                if index == target:
-                    return True
-                self._send_key("{RIGHT}" if target > index else "{LEFT}")
-                time.sleep(0.3)
-                after = self._read_position()
-                if after is None:
-                    # 最右档不可达时 RIGHT 会把焦点带进"选择模型"子菜单
-                    LOG.info("强度档位 %d 不可达 (焦点离开强度项), 已回退", target)
-                    return False
-                if after[1] == index:
-                    LOG.info("强度档位 %d 不可达 (停在 %d)", target, index)
-                    return False
-            return False
-        finally:
-            self.close_menu()
+        LOG.warning("不再按固定下标设置强度，请使用带上下文的下一档控制")
+        return False
 
     def set_fast(self, on: bool) -> bool:
         if not self.open_menu():

@@ -4,6 +4,7 @@
 
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_rom_crc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
@@ -46,13 +47,8 @@ static esp_partition_mmap_handle_t s_active_map;
 static transfer_t s_transfer;
 
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t size) {
-    while (size-- > 0) {
-        crc ^= *data++;
-        for (int bit = 0; bit < 8; ++bit) {
-            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
-        }
-    }
-    return crc;
+    // IDF 5.5.4 ROM API 自带首尾取反，保持既有流式 CRC 的内部状态约定。
+    return ~esp_rom_crc32_le(~crc, data, size);
 }
 
 static uint32_t crc32_bytes(const uint8_t *data, size_t size) {
@@ -63,7 +59,15 @@ static bool parse_sha256(const char *hex, uint8_t out[32]) {
     if (!hex || strlen(hex) != 64) return false;
     for (size_t i = 0; i < 32; ++i) {
         unsigned value = 0;
-        if (sscanf(hex + i * 2, "%2x", &value) != 1) return false;
+        for (size_t j = 0; j < 2; ++j) {
+            char c = hex[i * 2 + j];
+            unsigned digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else return false;
+            value = value * 16 + digit;
+        }
         out[i] = (uint8_t)value;
     }
     return true;
@@ -100,7 +104,7 @@ static bool header_layout_valid(const codex_pet_package_header_t *header) {
         header->frame_count > CODEX_PET_PACKAGE_MAX_FRAMES ||
         header->anim_entry_count == 0 ||
         header->anim_entry_count > CODEX_PET_PACKAGE_MAX_ANIM_ENTRIES ||
-        header->state_count == 0 ||
+        header->state_count != CODEX_PET_PACKAGE_STATE_COUNT ||
         header->pixel_format != CODEX_PET_PACKAGE_PIXEL_I8 ||
         header->avatar_id[0] == '\0' ||
         header->avatar_id[sizeof(header->avatar_id) - 1] != '\0') {
@@ -145,6 +149,23 @@ static bool verify_payload_crc(int slot,
     return (crc ^ 0xFFFFFFFFu) == header->payload_crc32;
 }
 
+static bool animation_valid(int slot, const codex_pet_package_header_t *header) {
+    codex_pet_package_state_t states[CODEX_PET_PACKAGE_STATE_COUNT];
+    codex_pet_package_frame_t entries[CODEX_PET_PACKAGE_MAX_ANIM_ENTRIES];
+    if (esp_partition_read(s_partition, slot_offset(slot) + header->state_table_offset,
+                           states, sizeof(states)) != ESP_OK ||
+        esp_partition_read(s_partition, slot_offset(slot) + header->frame_table_offset,
+                           entries, header->anim_entry_count * sizeof(entries[0])) != ESP_OK) return false;
+    for (unsigned i = 0; i < header->anim_entry_count; ++i) {
+        if (entries[i].frame_index >= header->frame_count || entries[i].duration_ms == 0) return false;
+    }
+    for (unsigned i = 0; i < CODEX_PET_PACKAGE_STATE_COUNT; ++i) {
+        if (states[i].entry_count == 0 ||
+            (uint32_t)states[i].first_entry + states[i].entry_count > header->anim_entry_count) return false;
+    }
+    return true;
+}
+
 static bool scan_slot(int slot, slot_info_t *info) {
     memset(info, 0, sizeof(*info));
     if (esp_partition_read(s_partition, slot_offset(slot), &info->header,
@@ -154,7 +175,7 @@ static bool scan_slot(int slot, slot_info_t *info) {
     if (!header_layout_valid(&info->header) || !header_crc_valid(&info->header)) {
         return false;
     }
-    if (!verify_payload_crc(slot, &info->header)) {
+    if (!verify_payload_crc(slot, &info->header) || !animation_valid(slot, &info->header)) {
         ESP_LOGW(TAG, "⚠️ 宠物素材槽 %c 载荷 CRC 校验失败", 'A' + slot);
         return false;
     }
@@ -237,6 +258,8 @@ esp_err_t codex_pet_storage_begin(size_t total_size, const char *avatar_id,
     }
 
     size_t erase_size = (total_size + PET_FLASH_BLOCK - 1) & ~(PET_FLASH_BLOCK - 1);
+    // 擦除一开始，缓存中的旧槽信息就不可再用于状态报告和复用。
+    s_slots[next.target_slot].valid = false;
     /* 素材已复制到 PSRAM且不再持有 Flash mmap，可使用 64 KiB Block Erase
      * 加速；不足 64 KiB 的尾部仍按 4 KiB 扇区处理。每个擦除命令后主动
      * 让出调度，避免 USB/LVGL 在长擦除期间饥饿。 */
@@ -302,7 +325,8 @@ esp_err_t codex_pet_storage_commit(void) {
         header->total_size != s_transfer.expected_size ||
         strcmp(header->avatar_id, s_transfer.expected_avatar_id) != 0 ||
         memcmp(header->content_sha256, s_transfer.expected_sha256, 32) != 0 ||
-        (s_transfer.payload_crc ^ 0xFFFFFFFFu) != header->payload_crc32) {
+        (s_transfer.payload_crc ^ 0xFFFFFFFFu) != header->payload_crc32 ||
+        !animation_valid(s_transfer.target_slot, header)) {
         ESP_LOGE(TAG, "❌ 宠物素材完整性校验失败");
         return ESP_ERR_INVALID_CRC;
     }
@@ -346,6 +370,12 @@ esp_err_t codex_pet_storage_activate(int slot, const char *avatar_id,
     }
 
     uint8_t expected_sha256[32];
+    slot_info_t checked;
+    if (!scan_slot(slot, &checked)) {
+        s_slots[slot].valid = false;
+        return ESP_ERR_INVALID_CRC;
+    }
+    s_slots[slot] = checked;
     const codex_pet_package_header_t *slot_header = &s_slots[slot].header;
     if (!parse_sha256(sha256_hex, expected_sha256) ||
         strcmp(slot_header->avatar_id, avatar_id) != 0 ||
@@ -457,4 +487,15 @@ void codex_pet_storage_release_mapping(void) {
         s_active_map = 0;
         s_active_data = NULL;
     }
+}
+
+esp_err_t codex_pet_storage_map_active(void) {
+    if (s_transfer.active || s_active_slot < 0 || !s_slots[s_active_slot].valid) return ESP_ERR_INVALID_STATE;
+    return s_active_map ? ESP_OK : map_active_slot(s_active_slot);
+}
+
+void codex_pet_storage_restore_active(int slot) {
+    codex_pet_storage_release_mapping();
+    // 热加载失败仍显示旧 PSRAM 素材；新包保留为备用槽，允许稍后重试。
+    s_active_slot = slot >= 0 && slot < PET_SLOT_COUNT && s_slots[slot].valid ? slot : -1;
 }

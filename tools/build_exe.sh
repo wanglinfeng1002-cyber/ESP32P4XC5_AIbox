@@ -121,6 +121,7 @@ PYINSTALLER_ARGS=(
     --collect-submodules "serial.tools"
     --hidden-import "tomllib"
     --hidden-import "codex_desktop_ui"
+    --hidden-import "codex_control"
     --hidden-import "codex_desktop_mac"
     --add-data "$PACKAGE_DIR:assets/codex_pets/packages"
 )

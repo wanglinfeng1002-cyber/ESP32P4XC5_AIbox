@@ -123,11 +123,15 @@ class CodexOutputCodec {
     if (enable && output_enabled_ && sample_rate == sample_rate_) return ESP_OK;
 
     if (output_enabled_) {
+      if (kAudioPa != GPIO_NUM_NC) gpio_set_level(kAudioPa, 0);
       int close_ret = esp_codec_dev_close(output_dev_);
       if (close_ret != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "⚠️ 提示音输出关闭失败 ret=%d", close_ret);
+        return ESP_FAIL;
       }
       output_enabled_ = false;
+      tx_channel_enabled_ = false;
+      ESP_LOGI(TAG, "提示音输出已关闭，功放控制已拉低");
     }
     if (!enable) {
       if (kAudioPa != GPIO_NUM_NC) {
@@ -136,6 +140,15 @@ class CodexOutputCodec {
       return ESP_OK;
     }
 
+    // esp_codec_dev 1.5.11 的 set_fmt 会先关闭 I2S；重新打开前恢复通道，避免重复关闭。
+    if (!tx_channel_enabled_) {
+      esp_err_t channel_ret = i2s_channel_enable(tx_handle_);
+      if (channel_ret != ESP_OK) {
+        ESP_LOGE(TAG, "提示音 I2S 恢复失败：%s", esp_err_to_name(channel_ret));
+        return channel_ret;
+      }
+      tx_channel_enabled_ = true;
+    }
     esp_codec_dev_sample_info_t fs = {};
     fs.bits_per_sample = 16;
     fs.channel = 2;
@@ -147,6 +160,8 @@ class CodexOutputCodec {
       ret = esp_codec_dev_set_out_vol(output_dev_, kOutputVolume);
     }
     if (ret != ESP_CODEC_DEV_OK) {
+      esp_codec_dev_close(output_dev_);
+      tx_channel_enabled_ = false;
       ESP_LOGE(TAG, "❌ 提示音输出开启失败 ret=%d", ret);
       return ESP_FAIL;
     }
@@ -459,8 +474,10 @@ void SoundTask(void *) {
 
   for (;;) {
     codex_sound_id_t sound = CODEX_SOUND_MESSAGE;
-    if (xQueueReceive(s_queue, &sound, portMAX_DELAY) != pdTRUE) continue;
-    if (!IsSoundEnabled()) continue;
+    if (xQueueReceive(s_queue, &sound, pdMS_TO_TICKS(500)) != pdTRUE || !IsSoundEnabled()) {
+      codec.EnableOutput(false);
+      continue;
+    }
 
     int64_t now_ms = esp_timer_get_time() / 1000;
     if (!audio_available && now_ms < next_retry_ms) continue;

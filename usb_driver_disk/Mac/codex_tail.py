@@ -132,6 +132,9 @@ _LATEST_SESSION_CACHE: tuple[float, Path | None] | None = None
 _SELECTED_AVATAR_CACHE: tuple[int | None, str | None] | None = None
 _CUMULATIVE_TOKENS_CACHE: tuple[float, int] | None = None
 _ACCOUNT_RATE_LIMIT_CACHE: tuple[float, dict | None] | None = None
+_RATE_LIMIT_BACKGROUND = False
+_RATE_LIMIT_THREAD: threading.Thread | None = None
+_RATE_LIMIT_LOCK = threading.Lock()
 _ACCOUNT_RATE_LIMIT_WARNED = False
 _UNAVAILABLE_AVATAR_WARNED: set[str] = set()
 SESSION_META_SCAN_LINES = 200
@@ -580,6 +583,7 @@ def session_cwd(path: Path | None) -> str | None:
         return cached.get("cwd")
 
     cwd = None
+    internal_review = False
     try:
         with path.open("rb") as f:
             for _, line in zip(range(SESSION_META_SCAN_LINES), f):
@@ -589,6 +593,9 @@ def session_cwd(path: Path | None) -> str | None:
                 if raw.get("type") == "session_meta":
                     payload = raw.get("payload") or {}
                     cwd = payload.get("cwd")
+                    source = payload.get("source")
+                    subagent = source.get("subagent") if isinstance(source, dict) else None
+                    internal_review = isinstance(subagent, dict) and subagent.get("other") == "guardian"
                     break
     except (OSError, json.JSONDecodeError):
         cwd = None
@@ -597,10 +604,17 @@ def session_cwd(path: Path | None) -> str | None:
         "cwd": cwd,
         "signature": signature,
         "has_cwd": bool(cwd),
+        "internal_review": internal_review,
     }
     while len(_SESSION_META_CACHE) > SESSION_META_CACHE_LIMIT:
         _SESSION_META_CACHE.pop(next(iter(_SESSION_META_CACHE)))
     return cwd
+
+
+def is_internal_review_session(path: Path) -> bool:
+    """审批器会写独立会话；它不属于用户任务，不能抢占屏幕消息与模型状态。"""
+    session_cwd(path)
+    return bool(_SESSION_META_CACHE.get(str(path), {}).get("internal_review"))
 
 
 def active_project_color_for(cwd: str | None, path: Path | None = None) -> int:
@@ -653,7 +667,8 @@ def latest_session_file() -> Path | None:
     if not cands:
         _LATEST_SESSION_CACHE = (now, None)
         return None
-    latest = max(cands, key=session_sort_key)
+    latest = next((path for path in sorted(cands, key=session_sort_key, reverse=True)
+                   if not is_internal_review_session(path)), None)
     _LATEST_SESSION_CACHE = (now, latest)
     return latest
 
@@ -677,7 +692,12 @@ def recent_session_files(limit: int = 6, max_age_seconds: int = 12 * 60 * 60) ->
         except FileNotFoundError:
             continue
     cands.sort(key=session_sort_key, reverse=True)
-    result = cands[:limit]
+    result = []
+    for path in cands:
+        if len(result) >= limit:
+            break
+        if not is_internal_review_session(path):
+            result.append(path)
     _RECENT_SESSIONS_CACHE[key] = (now_mono, result)
     return list(result)
 
@@ -1187,16 +1207,31 @@ def _account_weekly_event_from_result(result: dict) -> dict | None:
 
 def account_weekly_token_event(*, force_refresh: bool = False) -> dict | None:
     """返回账号周额度快照；失败时返回 None，绝不回退到模型专属额度。"""
-    global _ACCOUNT_RATE_LIMIT_CACHE, _ACCOUNT_RATE_LIMIT_WARNED
+    global _ACCOUNT_RATE_LIMIT_CACHE, _ACCOUNT_RATE_LIMIT_WARNED, _RATE_LIMIT_THREAD
     now = time.monotonic()
     if (not force_refresh and _ACCOUNT_RATE_LIMIT_CACHE and
             now - _ACCOUNT_RATE_LIMIT_CACHE[0] < ACCOUNT_RATE_LIMIT_CACHE_SECONDS):
         cached = _ACCOUNT_RATE_LIMIT_CACHE[1]
         return dict(cached) if cached else None
 
+    if _RATE_LIMIT_BACKGROUND:
+        # GUI 工作线程只取最近快照；账号查询不占用串口命令处理线程。
+        with _RATE_LIMIT_LOCK:
+            if _RATE_LIMIT_THREAD is None:
+                _RATE_LIMIT_THREAD = threading.Thread(target=_refresh_rate_limits_background, daemon=True)
+                _RATE_LIMIT_THREAD.start()
+            cached = _ACCOUNT_RATE_LIMIT_CACHE[1] if _ACCOUNT_RATE_LIMIT_CACHE else None
+        return dict(cached) if cached else None
+
+    return _refresh_account_rate_limits()
+
+
+def _refresh_account_rate_limits() -> dict | None:
+    global _ACCOUNT_RATE_LIMIT_CACHE, _ACCOUNT_RATE_LIMIT_WARNED
+
     result = _app_server_request_rate_limits()
     event = _account_weekly_event_from_result(result) if result else None
-    _ACCOUNT_RATE_LIMIT_CACHE = (now, dict(event) if event else None)
+    _ACCOUNT_RATE_LIMIT_CACHE = (time.monotonic(), dict(event) if event else None)
     if event is None:
         if not _ACCOUNT_RATE_LIMIT_WARNED:
             LOG.warning("未取得 Codex 账号周额度，屏幕将显示未知值")
@@ -1204,6 +1239,18 @@ def account_weekly_token_event(*, force_refresh: bool = False) -> dict | None:
         return None
     _ACCOUNT_RATE_LIMIT_WARNED = False
     return event
+
+
+def _refresh_rate_limits_background() -> None:
+    global _RATE_LIMIT_THREAD, _ACCOUNT_RATE_LIMIT_CACHE
+    try:
+        _refresh_account_rate_limits()
+    except Exception:
+        LOG.exception("后台账号额度查询失败")
+        _ACCOUNT_RATE_LIMIT_CACHE = (time.monotonic(), None)
+    finally:
+        with _RATE_LIMIT_LOCK:
+            _RATE_LIMIT_THREAD = None
 
 
 def event_time_label(raw: dict | None = None) -> str:
@@ -1982,7 +2029,7 @@ def send(ser: serial.Serial, event: dict, *, echo: bool = True,
     event = attach_usage_snapshot(event, force_refresh=force_usage)
     event = strip_internal_event_fields(event)
     event, data = serialize_event_line(event)
-    ser.write(data)
+    write_serial_all(ser, data)
     ser.flush()
     if echo:
         LOG.info("发送 %s", event_log_summary(event))
@@ -1998,7 +2045,7 @@ def write_control_event(ser: serial.Serial, event: dict) -> None:
     message = dict(event)
     message.setdefault("v", PROTOCOL_VERSION)
     data = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    ser.write(data)
+    write_serial_all(ser, data)
     ser.flush()
 
 
@@ -2052,7 +2099,12 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
         == package["size"]
     )
     if same_asset:
-        write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
+        selected = pet_avatar_event(avatar, source="dynamic")
+        if status.get("apply_ack"):
+            selected["ack"] = True
+        write_control_event(ser, selected)
+        if selected.get("ack"):
+            require_device_event(ser, "avatar_selected", 5.0)
         return avatar, package["asset_key"], False
 
     for slot in slots:
@@ -2116,7 +2168,7 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
         total = len(data)
         for offset in range(0, total, PET_PACKAGE_CHUNK_SIZE):
             chunk = data[offset:offset + PET_PACKAGE_CHUNK_SIZE]
-            ser.write(chunk)
+            write_serial_all(ser, chunk)
             if progress is not None:
                 progress(min(offset + len(chunk), total), total)
         ser.flush()
@@ -2129,7 +2181,11 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
         require_device_event(ser, "avatar_committed", 15.0)
     except Exception:
         try:
-            write_control_event(ser, {"type": "avatar_abort"})
+            # 未收齐的二进制流无法解释 JSON 取消；用线路关闭让固件结束会话。
+            ser.dtr = False
+            ser.rts = False
+            ser.reset_output_buffer()
+            reset_device_reader(ser)
         except Exception:
             pass
         raise
@@ -2160,22 +2216,80 @@ def read_hello(ser: serial.Serial, timeout_seconds: float = 2.0) -> dict:
     raise serial.SerialException("等待设备 hello 超时")
 
 
+def write_serial_all(ser, data: bytes) -> None:
+    """保留短写的偏移，绝不把剩余字节交给下一条命令。"""
+    sent = 0
+    deadline = time.monotonic() + float(getattr(ser, "write_timeout", None) or 2)
+    while sent < len(data):
+        n = ser.write(data[sent:])
+        if not isinstance(n, int) or n <= 0 or n > len(data) - sent:
+            raise serial.SerialTimeoutException("串口发送没有取得进展")
+        sent += n
+        if sent < len(data) and time.monotonic() >= deadline:
+            raise serial.SerialTimeoutException("串口发送剩余数据超时")
+
+
+class DeviceEventReader:
+    """每个串口独立的有界行缓冲及事件邮箱，由同一上位机线程调用。"""
+    def __init__(self):
+        self.buffer = bytearray()
+        self.events: list[dict] = []
+        self.dropping = False
+
+    def feed(self, raw: bytes) -> None:
+        for b in raw:
+            if b in (10, 13):
+                if self.buffer and not self.dropping:
+                    try:
+                        event = json.loads(self.buffer.decode("utf-8"))
+                    except (ValueError, UnicodeError):
+                        event = None
+                    if isinstance(event, dict):
+                        if len(self.events) >= 256:
+                            raise serial.SerialException("设备事件积压超过上限，请重新连接")
+                        self.events.append(event)
+                self.buffer.clear()
+                self.dropping = False
+            elif not self.dropping:
+                if len(self.buffer) >= 4096:
+                    self.buffer.clear()
+                    self.dropping = True
+                else:
+                    self.buffer.append(b)
+
+    def pop(self, wanted_type=None):
+        for i, event in enumerate(self.events):
+            if wanted_type is None or event.get("type") == wanted_type:
+                return self.events.pop(i)
+        return None
+
+
+def reset_device_reader(ser) -> None:
+    ser._codex_event_reader = DeviceEventReader()
+
+
 def read_device_event(ser: serial.Serial, wanted_type: str | None = None,
                       timeout_seconds: float = 1.0) -> dict | None:
+    reader = getattr(ser, "_codex_event_reader", None)
+    if reader is None:
+        reset_device_reader(ser)
+        reader = ser._codex_event_reader
     deadline = time.monotonic() + timeout_seconds
     old_timeout = ser.timeout
-    ser.timeout = min(0.2, max(0.05, timeout_seconds))
+    ser.timeout = min(0.2, max(0, timeout_seconds))
     try:
-        while time.monotonic() < deadline:
-            raw = ser.readline()
-            if not raw:
-                continue
-            try:
-                event = json.loads(raw.decode("utf-8", "replace").strip())
-            except json.JSONDecodeError:
-                continue
-            if wanted_type is None or event.get("type") == wanted_type:
+        while True:
+            event = reader.pop(wanted_type)
+            if event is not None:
                 return event
+            raw = ser.readline()
+            if raw:
+                reader.feed(raw)
+            event = reader.pop(wanted_type)
+            if event is not None:
+                return event
+            if time.monotonic() >= deadline:
+                return None
     finally:
         try:
             ser.timeout = old_timeout
@@ -2188,15 +2302,22 @@ def open_codex_serial(port: str, baud: int, *, require_hello: bool = True,
                       verbose: bool = True) -> serial.Serial:
     if serial is None:
         raise RuntimeError("缺少 pyserial，请先安装依赖")
-    ser = serial.Serial(port, baud, timeout=1, write_timeout=2)
-    ser.reset_input_buffer()
-    ser.reset_output_buffer()
+    # 先保持 DTR/RTS 关闭再打开端口，避免设备提前发送的 hello 被清缓冲丢弃。
+    ser = serial.Serial(port=None, baudrate=baud, timeout=1, write_timeout=2)
+    ser.port = port
     ser.dtr = False
     ser.rts = False
-    time.sleep(0.05)
-    ser.dtr = True
-    ser.rts = True
-    hello = read_hello(ser) if require_hello else None
+    try:
+        ser.open()
+        ser.reset_input_buffer()
+        ser.reset_output_buffer()
+        time.sleep(0.05)
+        ser.dtr = True
+        ser.rts = True
+        hello = read_hello(ser) if require_hello else None
+    except Exception:
+        ser.close()
+        raise
     if verbose:
         if hello:
             LOG.info("串口已打开: %s DTR=%d RTS=%d hello=%s",

@@ -16,6 +16,7 @@ extern "C" {
 #define CODEX_PET_PACKAGE_I8_PALETTE_SIZE 1024u
 #define CODEX_PET_PACKAGE_MAX_FRAMES 128
 #define CODEX_PET_PACKAGE_MAX_ANIM_ENTRIES 256
+#define CODEX_PET_PACKAGE_STATE_COUNT 9
 
 typedef struct __attribute__((packed)) {
     uint8_t magic[4];

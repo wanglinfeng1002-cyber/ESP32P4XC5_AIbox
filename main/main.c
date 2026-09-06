@@ -15,6 +15,7 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
@@ -228,29 +229,41 @@ static void IRAM_ATTR touch_interrupt_cb(axs15260_touch_handle_t handle,
 
 static void touch_task(void *arg) {
   (void)arg;
+  int64_t error_since_us = 0;
   ESP_LOGI(TAG, "✅ 触摸 INT 任务已启动");
 
   while (true) {
-    ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
+    uint32_t notified = ulTaskNotifyTake(pdTRUE, error_since_us ? pdMS_TO_TICKS(50) : portMAX_DELAY);
+    if (error_since_us && esp_timer_get_time() - error_since_us >= 200000) {
+      if (s_touch_state == LV_INDEV_STATE_PRESSED && lvgl_port_lock(0)) {
+        s_touch_state = LV_INDEV_STATE_RELEASED;
+        if (s_indev) lv_indev_read(s_indev);
+        lvgl_port_unlock();
+        ESP_LOGW(TAG, "触摸读取异常持续 200ms，已恢复松开状态");
+      }
+      error_since_us = 0;
+    }
+    if (!notified) continue;
     do {
       axs15260_touch_data_t touch = {0};
       esp_err_t ret = axs15260_touch_read(s_touch, &touch);
-      if (ret != ESP_OK || touch.point_num == 0) {
+      if (ret != ESP_OK && ret != ESP_ERR_NOT_FOUND) {
+        if (!error_since_us) error_since_us = esp_timer_get_time();
         continue;
       }
+      if (ret == ESP_ERR_NOT_FOUND || touch.point_num == 0) continue;
+      error_since_us = 0;
 
       const axs15260_touch_point_t *point = &touch.points[0];
-      s_last_x = point->x;
-      s_last_y = point->y;
-      s_touch_state = point->event == AXS15260_TOUCH_EVT_UP
-                          ? LV_INDEV_STATE_RELEASED
-                          : LV_INDEV_STATE_PRESSED;
-
       if (s_indev != NULL && lvgl_port_lock(0)) {
+        s_last_x = point->x;
+        s_last_y = point->y;
+        s_touch_state = point->event == AXS15260_TOUCH_EVT_UP
+                            ? LV_INDEV_STATE_RELEASED : LV_INDEV_STATE_PRESSED;
         lv_indev_read(s_indev);
         lvgl_port_unlock();
       }
-    } while (ulTaskNotifyTake(pdFALSE, 0) > 0);
+    } while (ulTaskNotifyTake(pdTRUE, 0) > 0);
   }
 }
 
