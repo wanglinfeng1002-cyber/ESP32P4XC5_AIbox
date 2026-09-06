@@ -267,12 +267,36 @@ def pet_package_path(avatar_id: str | None) -> Path | None:
     return None
 
 
+_PET_PACKAGE_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+_PET_PACKAGE_CACHE_LIMIT = 8
+
+
+def _read_package_bytes(path: Path) -> bytes:
+    return path.read_bytes()
+
+
 def pet_package_info(avatar_id: str | None) -> dict | None:
-    """读取并完整验证 CPET 包，返回同步所需元数据。"""
+    """读取并完整验证 CPET 包，返回同步所需元数据。
+
+    上位机每 0.5 秒轮询一次形象, 包有 600 KiB 且要算 CRC32 + SHA-256;
+    按 (大小, mtime) 签名缓存, 文件没变就直接复用, 不再每轮重读重算。"""
     path = pet_package_path(avatar_id)
     if path is None:
         return None
-    data = path.read_bytes()
+    stat = path.stat()
+    signature = (stat.st_size, stat.st_mtime_ns)
+    cached = _PET_PACKAGE_CACHE.get(str(path))
+    if cached and cached[0] == signature:
+        return dict(cached[1])
+    info = _parse_pet_package(path, avatar_id, stat)
+    _PET_PACKAGE_CACHE[str(path)] = (signature, info)
+    while len(_PET_PACKAGE_CACHE) > _PET_PACKAGE_CACHE_LIMIT:
+        _PET_PACKAGE_CACHE.pop(next(iter(_PET_PACKAGE_CACHE)))
+    return dict(info)
+
+
+def _parse_pet_package(path: Path, avatar_id: str | None, stat: os.stat_result) -> dict:
+    data = _read_package_bytes(path)
     if len(data) < PET_PACKAGE_HEADER_SIZE:
         raise ValueError(f"宠物素材包过短: {path}")
     header = data[:PET_PACKAGE_HEADER_SIZE]
@@ -296,7 +320,6 @@ def pet_package_info(avatar_id: str | None) -> dict | None:
         raise ValueError(f"宠物素材包 SHA-256 错误: {path}")
     if normalize_avatar_id(package_avatar) != normalize_avatar_id(avatar_id):
         raise ValueError(f"宠物素材包 ID 不匹配: {path}")
-    stat = path.stat()
     return {
         "path": path,
         "source": "custom" if path.parent == pet_package_dirs()[0] else "builtin",

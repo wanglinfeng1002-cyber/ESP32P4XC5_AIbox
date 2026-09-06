@@ -106,7 +106,7 @@ cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
 
 ## 设备重启与消息补发
 
-固件每次上电随机生成 `boot_id` 随 `hello` 上报。上位机只在 `boot_id` 变化时补发最近 3 条回复（消息中心不持久化，重启后为空）；单纯重启上位机或 USB 抖动重连不会重放，避免重复卡片。注意 `open_codex_serial()` 在打开串口时就把第一条 `hello` 读走了，它挂在 `ser.codex_hello` 上，`HostWorker` 连接后立刻交给 `handle_hello()` 处理（记录固件版本、推会话快照、按 boot_id 补发）；此前这条 hello 被吞掉，导致设备重启后既不补发也不推 `session_status`。上位机日志会在会话状态的模型/强度/倍速变化时记一条"发送会话状态"，便于确认设备到底收到了什么。构建注意：macOS 上 `export.sh` 会按 PATH 里的 `python3` 选虚拟环境，Homebrew 的 3.14 与已安装的 `idf5.5_py3.9_env` 不匹配时需 `PATH=/usr/bin:$PATH` 先选系统 3.9；组件仓库 `components-file.espressif.com` 经本地代理会 TLS 失败，构建时去掉 `HTTP_PROXY/HTTPS_PROXY`。
+固件每次上电随机生成 `boot_id` 随 `hello` 上报。上位机只在 `boot_id` 变化时补发最近 3 条回复（消息中心不持久化，重启后为空）；单纯重启上位机或 USB 抖动重连不会重放，避免重复卡片。注意 `open_codex_serial()` 在打开串口时就把第一条 `hello` 读走了，它挂在 `ser.codex_hello` 上，`HostWorker` 连接后立刻交给 `handle_hello()` 处理（记录固件版本、推会话快照、按 boot_id 补发）；此前这条 hello 被吞掉，导致设备重启后既不补发也不推 `session_status`。上位机日志会在会话状态的模型/强度/倍速变化时记一条"发送会话状态"，便于确认设备到底收到了什么。其它已修的上位机缺陷：图形界面保存配置只覆盖有控件的键（`merge_ui_config`），不再抹掉手改的 `heartbeat_seconds` 等项；`save_config` 失败写 warning 而非静默；`pet_package_info` 按 (大小, mtime) 缓存，形象每 0.5 秒轮询时不再重读并重算 600 KiB 包的 CRC/SHA；Windows 进程查询改用 PowerShell `Get-CimInstance`（wmic 在 Windows 11 24H2 起移除），无 PowerShell 时回退 wmic；Desktop 自动化失败时把后端 `last_error` 写进日志（窗口不可访问、档位不可达、按钮不存在等）。构建注意：macOS 上 `export.sh` 会按 PATH 里的 `python3` 选虚拟环境，Homebrew 的 3.14 与已安装的 `idf5.5_py3.9_env` 不匹配时需 `PATH=/usr/bin:$PATH` 先选系统 3.9；组件仓库 `components-file.espressif.com` 经本地代理会 TLS 失败，构建时去掉 `HTTP_PROXY/HTTPS_PROXY`。
 
 ## 会话状态显示
 

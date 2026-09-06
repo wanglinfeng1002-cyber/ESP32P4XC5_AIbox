@@ -200,8 +200,17 @@ def save_config(config: dict) -> None:
             json.dumps(config, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        codex_tail.LOG.warning("保存上位机配置失败 %s: %s", CONFIG_PATH, exc)
+
+
+def merge_ui_config(base: dict, overrides: dict) -> dict:
+    """界面只覆盖它有控件的键; 其余 (replay_on_hello / heartbeat_seconds 等
+    用户手改的项) 必须原样保留, 否则关窗口一次就被抹回默认值。"""
+    merged = dict(DEFAULT_CONFIG)
+    merged.update(base)
+    merged.update(overrides)
+    return merged
 
 
 class SingleInstanceLock:
@@ -767,6 +776,16 @@ class HostWorker(threading.Thread):
         self.recent_agent_keys.clear()
         self.replay_events(ser, count)
 
+    @staticmethod
+    def backend_last_error(backend) -> str:
+        fn = getattr(backend, "last_error", None)
+        if fn is None:
+            return ""
+        try:
+            return str(fn() or "")
+        except Exception as exc:
+            return f"读取后端错误失败: {type(exc).__name__}"
+
     def log_desktop_access_hint(self, backend) -> None:
         """后端说明自己为何连不上 Desktop (典型: macOS 未授予辅助功能)。
         原因每分钟最多提示一次, 避免每次触摸都刷屏。"""
@@ -801,7 +820,8 @@ class HostWorker(threading.Thread):
             picker = backend.DesktopPicker()
             if not picker.connect():
                 if backend.desktop_process_running():
-                    self.log("Desktop 正在运行但窗口不可访问")
+                    self.log("Desktop 正在运行但窗口不可访问: "
+                             + (getattr(picker, "last_error", "") or "未知原因"))
                     self.log_desktop_access_hint(backend)
                     return "failed"
                 self.log("Desktop 未运行, 只写 config")
@@ -813,7 +833,9 @@ class HostWorker(threading.Thread):
         except Exception as exc:  # pywinauto/COM 的异常种类很杂, 一律兜住
             self.log(f"Desktop 自动化异常 ({what}): {type(exc).__name__}: {str(exc)[:120]}")
             return "failed"
-        self.log(f"Desktop 自动化 {what}={value}: {'成功' if ok else '失败'} ({time.time() - started:.1f}s)")
+        reason = "" if ok else (getattr(picker, "last_error", "") or "")
+        self.log(f"Desktop 自动化 {what}={value}: {'成功' if ok else '失败'} ({time.time() - started:.1f}s)"
+                 + (f" 原因: {reason}" if reason else ""))
         return "synced" if ok else "failed"
 
     def handle_set_dictation(self, ser, event: dict) -> None:
@@ -825,7 +847,9 @@ class HostWorker(threading.Thread):
             if backend is not None:
                 started = time.time()
                 ok, on = backend.apply_dictation(action)
-                self.log(f"Desktop 听写 {action}: {'成功' if ok else '失败'} on={on} ({time.time() - started:.1f}s)")
+                reason = "" if ok else str(self.backend_last_error(backend))
+                self.log(f"Desktop 听写 {action}: {'成功' if ok else '失败'} on={on} ({time.time() - started:.1f}s)"
+                         + (f" 原因: {reason}" if reason else ""))
                 if not ok:
                     self.log_desktop_access_hint(backend)
             else:
@@ -1337,28 +1361,49 @@ def macos_codex_desktop_running() -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
+def _windows_process_property(pid: int, prop: str) -> str:
+    """读取 Win32_Process 的一个属性。wmic 在 Windows 11 24H2 起已移除, 优先用
+    PowerShell CIM; 旧系统没有 PowerShell 可用时再退回 wmic。"""
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    command = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        f"(Get-CimInstance Win32_Process -Filter \"ProcessId={int(pid)}\").{prop}"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, creationflags=creation_flags,
+        )
+        if result.returncode == 0:
+            return (result.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        result = subprocess.run(
+            ["wmic", "process", "where", f"ProcessId={pid}", "get", prop, "/value"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith(f"{prop}="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
 def _pid_parent(pid: int) -> int | None:
     """返回 pid 的父进程 PID, 取不到返回 None. 用于判断当前 headless 是否是 pm2 子进程."""
     if pid <= 0:
         return None
     if sys.platform.startswith("win"):
+        value = _windows_process_property(pid, "ParentProcessId")
         try:
-            result = subprocess.run(
-                ["wmic", "process", "where", f"ProcessId={pid}", "get",
-                 "ParentProcessId", "/value"],
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=3,
-            )
-        except (OSError, subprocess.SubprocessError):
+            return int(value) if value else None
+        except ValueError:
             return None
-        for line in (result.stdout or "").splitlines():
-            line = line.strip()
-            if line.startswith("ParentProcessId="):
-                try:
-                    return int(line.split("=", 1)[1])
-                except ValueError:
-                    return None
-        return None
     if sys.platform == "darwin":
         try:
             result = subprocess.run(
@@ -1386,20 +1431,7 @@ def _process_command(pid: int) -> str:
     if pid <= 0:
         return ""
     if sys.platform.startswith("win"):
-        try:
-            result = subprocess.run(
-                ["wmic", "process", "where", f"ProcessId={pid}", "get",
-                 "CommandLine", "/value"],
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=3,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return ""
-        for line in (result.stdout or "").splitlines():
-            line = line.strip()
-            if line.startswith("CommandLine="):
-                return line.split("=", 1)[1].strip()
-        return ""
+        return _windows_process_property(pid, "CommandLine")
     if sys.platform == "darwin":
         try:
             result = subprocess.run(
@@ -2206,7 +2238,7 @@ class HostApp:
             typewriter_delay = int(self.typewriter_delay_var.get())
         except (tk.TclError, ValueError):
             typewriter_delay = codex_tail.TYPEWRITER_DEFAULT_DELAY_MS
-        return {
+        return merge_ui_config(self.config, {
             "port": self.current_port(),
             "baud": int(self.baud_var.get() or 115200),
             "avatar_id": self.current_avatar_id(),
@@ -2218,7 +2250,7 @@ class HostApp:
             "typewriter_delay_ms": max(5, typewriter_delay),
             "typewriter_step": int(self.config.get("typewriter_step") or
                                    codex_tail.TYPEWRITER_DEFAULT_STEP),
-        }
+        })
 
     def sync_avatar(self) -> None:
         avatar_id = self.current_avatar_id()

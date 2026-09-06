@@ -84,6 +84,7 @@ MENU_OPEN_TIMEOUT_S = 2.0
 WALK_LIMIT = 6000
 
 _TRUST_PROMPTED = False
+_LAST_ERROR = ""
 ACCESSIBILITY_SETTINGS_URL = (
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
 
@@ -152,6 +153,16 @@ def access_hint() -> str:
     return ("macOS 未授予辅助功能权限, 无法操作 Codex Desktop: 请在 系统设置 → 隐私与安全性 → "
             f"辅助功能 里添加并勾选 {accessibility_target_path()} (可执行 codex_desktop_mac.py grant 打开设置并定位该文件), "
             "然后重启后台: pm2 restart CodexPetHost")
+
+
+def last_error() -> str:
+    """最近一次 apply_* / connect 失败的原因, 供上位机写日志; 成功后清空。"""
+    return _LAST_ERROR
+
+
+def _remember(picker: "DesktopPicker") -> None:
+    global _LAST_ERROR
+    _LAST_ERROR = picker.last_error
 
 
 def open_accessibility_settings() -> None:
@@ -553,19 +564,26 @@ class DesktopPicker:
 
 def apply_effort(effort: str) -> bool:
     picker = DesktopPicker()
-    return picker.connect() and picker.set_effort(effort)
+    ok = picker.connect() and picker.set_effort(effort)
+    _remember(picker)
+    return ok
 
 
 def apply_fast(on: bool) -> bool:
     picker = DesktopPicker()
-    return picker.connect() and picker.set_fast(on)
+    ok = picker.connect() and picker.set_fast(on)
+    _remember(picker)
+    return ok
 
 
 def apply_dictation(action: str) -> tuple[bool, bool | None]:
     picker = DesktopPicker()
     if not picker.connect():
+        _remember(picker)
         return False, None
-    return picker.set_dictation(action)
+    result = picker.set_dictation(action)
+    _remember(picker)
+    return result
 
 
 def read_state() -> dict | None:
