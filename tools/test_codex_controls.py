@@ -31,9 +31,13 @@ class DesktopControlTest(unittest.TestCase):
             codex_desktop_ui.PICKER_NAME_RE.match("5.3 Codex Spark 极高"))
         self.assertIsNone(codex_desktop_ui.PICKER_NAME_RE.match("普通按钮"))
 
+    @unittest.skipUnless(sys.platform.startswith("win"), "pywinauto 只在 Windows 安装")
     def test_desktop_automation_dependency_is_available_on_windows(self) -> None:
-        with mock.patch.object(codex_desktop_ui.sys, "platform", "win32"):
-            self.assertTrue(codex_desktop_ui.available())
+        self.assertTrue(codex_desktop_ui.available())
+
+    def test_available_is_false_off_windows(self) -> None:
+        with mock.patch.object(codex_desktop_ui.sys, "platform", "darwin"):
+            self.assertFalse(codex_desktop_ui.available())
 
     def test_running_desktop_is_not_mistaken_for_absent(self) -> None:
         result = CompletedProcess(

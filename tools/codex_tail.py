@@ -270,12 +270,36 @@ def pet_package_path(avatar_id: str | None) -> Path | None:
     return None
 
 
+_PET_PACKAGE_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+_PET_PACKAGE_CACHE_LIMIT = 8
+
+
+def _read_package_bytes(path: Path) -> bytes:
+    return path.read_bytes()
+
+
 def pet_package_info(avatar_id: str | None) -> dict | None:
-    """读取并完整验证 CPET 包，返回同步所需元数据。"""
+    """读取并完整验证 CPET 包，返回同步所需元数据。
+
+    上位机每 0.5 秒轮询一次形象, 包有 600 KiB 且要算 CRC32 + SHA-256;
+    按 (大小, mtime) 签名缓存, 文件没变就直接复用, 不再每轮重读重算。"""
     path = pet_package_path(avatar_id)
     if path is None:
         return None
-    data = path.read_bytes()
+    stat = path.stat()
+    signature = (stat.st_size, stat.st_mtime_ns)
+    cached = _PET_PACKAGE_CACHE.get(str(path))
+    if cached and cached[0] == signature:
+        return dict(cached[1])
+    info = _parse_pet_package(path, avatar_id, stat)
+    _PET_PACKAGE_CACHE[str(path)] = (signature, info)
+    while len(_PET_PACKAGE_CACHE) > _PET_PACKAGE_CACHE_LIMIT:
+        _PET_PACKAGE_CACHE.pop(next(iter(_PET_PACKAGE_CACHE)))
+    return dict(info)
+
+
+def _parse_pet_package(path: Path, avatar_id: str | None, stat: os.stat_result) -> dict:
+    data = _read_package_bytes(path)
     if len(data) < PET_PACKAGE_HEADER_SIZE:
         raise ValueError(f"宠物素材包过短: {path}")
     header = data[:PET_PACKAGE_HEADER_SIZE]
@@ -299,7 +323,6 @@ def pet_package_info(avatar_id: str | None) -> dict | None:
         raise ValueError(f"宠物素材包 SHA-256 错误: {path}")
     if normalize_avatar_id(package_avatar) != normalize_avatar_id(avatar_id):
         raise ValueError(f"宠物素材包 ID 不匹配: {path}")
-    stat = path.stat()
     return {
         "path": path,
         "source": "custom" if path.parent == pet_package_dirs()[0] else "builtin",
@@ -309,6 +332,14 @@ def pet_package_info(avatar_id: str | None) -> dict | None:
         "asset_key": (str(path), stat.st_mtime_ns, total_size, content_sha.hex()),
         "data": data,
     }
+
+
+def pet_asset_key(avatar_id: str | None, package: dict | None) -> tuple:
+    """同步后记录的素材键。没有本地 .cpet 包时按固件内置形象记键,
+    上位机据此判断"已同步过", 避免每个轮询周期都重发 pet_avatar。"""
+    if package:
+        return tuple(package["asset_key"])
+    return ("builtin", normalize_avatar_id(avatar_id))
 
 
 def available_avatar_or_codex(avatar_id: str | None) -> str:
@@ -2070,8 +2101,7 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
     package = pet_package_info(avatar)
     if package is None or package["source"] == "builtin":
         write_control_event(ser, pet_avatar_event(avatar, source="builtin"))
-        asset_key = package["asset_key"] if package else ("builtin", avatar)
-        return avatar, asset_key, False
+        return avatar, pet_asset_key(avatar, package), False
 
     write_control_event(ser, {"type": "avatar_status"})
     status = require_device_event(ser, "avatar_status", 3.0)
@@ -2300,6 +2330,7 @@ def read_device_event(ser: serial.Serial, wanted_type: str | None = None,
 
 def open_codex_serial(port: str, baud: int, *, require_hello: bool = True,
                       verbose: bool = True) -> serial.Serial:
+    """打开串口并等 hello; 首条 hello 存到 ser.codex_hello, 供上位机补发/推快照。"""
     if serial is None:
         raise RuntimeError("缺少 pyserial，请先安装依赖")
     # 先保持 DTR/RTS 关闭再打开端口，避免设备提前发送的 hello 被清缓冲丢弃。
@@ -2318,6 +2349,8 @@ def open_codex_serial(port: str, baud: int, *, require_hello: bool = True,
     except Exception:
         ser.close()
         raise
+    # 打开串口时已经把 hello 读走, 调用方再 drain 是看不到的; 挂在对象上传出去
+    ser.codex_hello = hello
     if verbose:
         if hello:
             LOG.info("串口已打开: %s DTR=%d RTS=%d hello=%s",

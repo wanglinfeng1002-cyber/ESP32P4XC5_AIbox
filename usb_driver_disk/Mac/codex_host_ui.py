@@ -126,7 +126,8 @@ def host_script_path() -> Path:
 
 
 def host_python_path(windowed: bool = False) -> Path:
-    exe = Path(sys.executable).resolve()
+    # venv 的 Python 通常是符号链接，解析到系统解释器会丢失虚拟环境依赖。
+    exe = Path(sys.executable).absolute()
     if windowed and sys.platform.startswith("win"):
         candidate = exe.with_name("pythonw.exe")
         if candidate.exists():
@@ -200,8 +201,17 @@ def save_config(config: dict) -> None:
             json.dumps(config, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        codex_tail.LOG.warning("保存上位机配置失败 %s: %s", CONFIG_PATH, exc)
+
+
+def merge_ui_config(base: dict, overrides: dict) -> dict:
+    """界面只覆盖它有控件的键; 其余 (replay_on_hello / heartbeat_seconds 等
+    用户手改的项) 必须原样保留, 否则关窗口一次就被抹回默认值。"""
+    merged = dict(DEFAULT_CONFIG)
+    merged.update(base)
+    merged.update(overrides)
+    return merged
 
 
 class SingleInstanceLock:
@@ -441,6 +451,8 @@ class HostWorker(threading.Thread):
         self.last_status_sent_at = 0.0
         self.controls = ControlCoordinator(desktop_backend)
         self.last_control_poll = 0.0
+        self.last_access_hint_at = 0.0
+        self.last_session_log_key: tuple | None = None
 
     def emit(self, kind: str, value: object = None) -> None:
         self.ui_events.put((kind, value))
@@ -525,8 +537,15 @@ class HostWorker(threading.Thread):
             self.last_token_key = token_key
             self.last_token_sync = time.time()
         kind = "消息" if sent_event.get("type") == "agent_message" else "状态"
+        if sent_event.get("type") == "session_status":
+            key = (str(sent_event.get("model") or ""), str(sent_event.get("effort") or ""),
+                   str(sent_event.get("config_effort") or ""), sent_event.get("fast"))
+            if key != self.last_session_log_key:
+                self.last_session_log_key = key
+                self.log("发送会话状态 model={} effort={} config_effort={} fast={}".format(*key))
+            return True
         if sent_event.get("type") in {"ping", "reasoning", "function_call",
-                                      "tool_result", "bubble", "session_status"}:
+                                      "tool_result", "bubble"}:
             return True
         self.log(f"发送{kind} " + codex_tail.event_log_summary(sent_event))
         return True
@@ -550,23 +569,7 @@ class HostWorker(threading.Thread):
 
             event_type = str(event.get("type") or "")
             if event_type == "hello":
-                now = time.time()
-                if now - self.last_hello_log >= 30.0:
-                    self.log(f"收到设备 hello: v={event.get('v')} fw={event.get('fw_ver')}")
-                    self.last_hello_log = now
-                if int(event.get("v") or 0) != codex_tail.PROTOCOL_VERSION:
-                    self.log(
-                        f"协议版本不匹配: PC={codex_tail.PROTOCOL_VERSION}, 设备={event.get('v')}"
-                    )
-                self.push_session_snapshot(ser)
-                boot_id = event.get("boot_id")
-                if isinstance(boot_id, int) and boot_id != self.last_boot_id:
-                    rebooted = self.last_boot_id is not None
-                    self.last_boot_id = boot_id
-                    save_last_boot_id(boot_id)
-                    if rebooted:
-                        self.log(f"设备已重启 (boot_id={boot_id:#010x}), 补发最近回复")
-                    self.replay_after_hello(ser)
+                self.handle_hello(ser, event)
             elif event_type == "set_effort":
                 self.handle_set_effort(ser, event)
             elif event_type == "set_fast":
@@ -581,6 +584,28 @@ class HostWorker(threading.Thread):
                 self.sync_controls(ser, force=True)
             elif event_type == "version_mismatch":
                 self.log("收到设备事件 " + json.dumps(event, ensure_ascii=False))
+
+    def handle_hello(self, ser, event: dict) -> None:
+        """设备 hello: 打开串口时 open_codex_serial 已读走第一条, 运行中 DTR 翻转
+        会再收到; 两条路径都走这里, 记录固件版本、推会话快照、按 boot_id 补发。"""
+        now = time.time()
+        if now - self.last_hello_log >= 30.0:
+            self.log(f"收到设备 hello: v={event.get('v')} fw={event.get('fw_ver')} "
+                     f"boot_id={int(event.get('boot_id') or 0):#010x}")
+            self.last_hello_log = now
+        if int(event.get("v") or 0) != codex_tail.PROTOCOL_VERSION:
+            self.log(
+                f"协议版本不匹配: PC={codex_tail.PROTOCOL_VERSION}, 设备={event.get('v')}"
+            )
+        self.push_session_snapshot(ser)
+        boot_id = event.get("boot_id")
+        if isinstance(boot_id, int) and boot_id != self.last_boot_id:
+            rebooted = self.last_boot_id is not None
+            self.last_boot_id = boot_id
+            save_last_boot_id(boot_id)
+            if rebooted:
+                self.log(f"设备已重启 (boot_id={boot_id:#010x}), 补发最近回复")
+            self.replay_after_hello(ser)
 
     def heartbeat(self, ser) -> None:
         self.drain_device_events(ser)
@@ -672,7 +697,8 @@ class HostWorker(threading.Thread):
             self.last_avatar_failure_key = failure_key
             self.last_avatar_retry_after = time.time() + 30.0
             return
-        asset_key = package["asset_key"] if package else None
+        # 必须与 sync_pet_avatar_asset 返回的键同源, 否则内置形象永远"未同步"
+        asset_key = codex_tail.pet_asset_key(avatar, package)
         failure_key = (avatar, asset_key)
         if (not force and self.last_avatar_failure_key == failure_key and
                 time.time() < self.last_avatar_retry_after):
@@ -735,6 +761,34 @@ class HostWorker(threading.Thread):
         self.recent_agent_keys.clear()
         self.replay_events(ser, count)
 
+    @staticmethod
+    def backend_last_error(backend) -> str:
+        fn = getattr(backend, "last_error", None)
+        if fn is None:
+            return ""
+        try:
+            return str(fn() or "")
+        except Exception as exc:
+            return f"读取后端错误失败: {type(exc).__name__}"
+
+    def log_desktop_access_hint(self, backend) -> None:
+        """后端说明自己为何连不上 Desktop (典型: macOS 未授予辅助功能)。
+        原因每分钟最多提示一次, 避免每次触摸都刷屏。"""
+        hint_fn = getattr(backend, "access_hint", None)
+        if hint_fn is None:
+            return
+        try:
+            hint = str(hint_fn() or "")
+        except Exception as exc:
+            hint = f"读取 Desktop 访问状态失败: {type(exc).__name__}: {exc}"
+        if not hint:
+            return
+        now = time.time()
+        if now - self.last_access_hint_at < 60.0:
+            return
+        self.last_access_hint_at = now
+        self.log(hint)
+
     def handle_set_dictation(self, ser, event: dict) -> None:
         """屏幕点 logo: 让 Desktop 开始听写 / 转录并发送 (仅 UI 自动化, 无 config 兜底)。"""
         action = str(event.get("action") or "toggle")
@@ -744,7 +798,11 @@ class HostWorker(threading.Thread):
             if backend is not None:
                 started = time.time()
                 ok, on = backend.apply_dictation(action)
-                self.log(f"Desktop 听写 {action}: {'成功' if ok else '失败'} on={on} ({time.time() - started:.1f}s)")
+                reason = "" if ok else str(self.backend_last_error(backend))
+                self.log(f"Desktop 听写 {action}: {'成功' if ok else '失败'} on={on} ({time.time() - started:.1f}s)"
+                         + (f" 原因: {reason}" if reason else ""))
+                if not ok:
+                    self.log_desktop_access_hint(backend)
             else:
                 self.log("Desktop 听写: 当前系统不支持 UI 自动化")
         except Exception as exc:
@@ -998,6 +1056,7 @@ class HostWorker(threading.Thread):
                 self.last_control_poll = 0.0
                 self.emit("connected", port)
                 self.connected_at = time.time()
+                hello = getattr(ser, "codex_hello", None)
                 latest = codex_tail.latest_session_file()
                 self.emit("session", str(latest or "未找到会话"))
                 self.current_project_meta = (
@@ -1015,6 +1074,9 @@ class HostWorker(threading.Thread):
                 if self.config.get("sync_token_on_start", True):
                     self.sync_token(ser, force=True)
                 self.sync_avatar(ser, force=True)
+                # 打开串口时读走的那条 hello 在这里处理, 否则设备重启后既不补发也不推会话快照
+                if isinstance(hello, dict):
+                    self.handle_hello(ser, hello)
                 # 置空让 poll_session_once 走一次会话切换分支: 重新插拔后
                 # 补发会话状态, 且整轮只整扫一次 rollout。
                 self.current = None
@@ -1227,28 +1289,49 @@ def macos_codex_desktop_running() -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
+def _windows_process_property(pid: int, prop: str) -> str:
+    """读取 Win32_Process 的一个属性。wmic 在 Windows 11 24H2 起已移除, 优先用
+    PowerShell CIM; 旧系统没有 PowerShell 可用时再退回 wmic。"""
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    command = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        f"(Get-CimInstance Win32_Process -Filter \"ProcessId={int(pid)}\").{prop}"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, creationflags=creation_flags,
+        )
+        if result.returncode == 0:
+            return (result.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        result = subprocess.run(
+            ["wmic", "process", "where", f"ProcessId={pid}", "get", prop, "/value"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith(f"{prop}="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
 def _pid_parent(pid: int) -> int | None:
     """返回 pid 的父进程 PID, 取不到返回 None. 用于判断当前 headless 是否是 pm2 子进程."""
     if pid <= 0:
         return None
     if sys.platform.startswith("win"):
+        value = _windows_process_property(pid, "ParentProcessId")
         try:
-            result = subprocess.run(
-                ["wmic", "process", "where", f"ProcessId={pid}", "get",
-                 "ParentProcessId", "/value"],
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=3,
-            )
-        except (OSError, subprocess.SubprocessError):
+            return int(value) if value else None
+        except ValueError:
             return None
-        for line in (result.stdout or "").splitlines():
-            line = line.strip()
-            if line.startswith("ParentProcessId="):
-                try:
-                    return int(line.split("=", 1)[1])
-                except ValueError:
-                    return None
-        return None
     if sys.platform == "darwin":
         try:
             result = subprocess.run(
@@ -1276,20 +1359,7 @@ def _process_command(pid: int) -> str:
     if pid <= 0:
         return ""
     if sys.platform.startswith("win"):
-        try:
-            result = subprocess.run(
-                ["wmic", "process", "where", f"ProcessId={pid}", "get",
-                 "CommandLine", "/value"],
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=3,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return ""
-        for line in (result.stdout or "").splitlines():
-            line = line.strip()
-            if line.startswith("CommandLine="):
-                return line.split("=", 1)[1].strip()
-        return ""
+        return _windows_process_property(pid, "CommandLine")
     if sys.platform == "darwin":
         try:
             result = subprocess.run(
@@ -2096,7 +2166,7 @@ class HostApp:
             typewriter_delay = int(self.typewriter_delay_var.get())
         except (tk.TclError, ValueError):
             typewriter_delay = codex_tail.TYPEWRITER_DEFAULT_DELAY_MS
-        return {
+        return merge_ui_config(self.config, {
             "port": self.current_port(),
             "baud": int(self.baud_var.get() or 115200),
             "avatar_id": self.current_avatar_id(),
@@ -2108,7 +2178,7 @@ class HostApp:
             "typewriter_delay_ms": max(5, typewriter_delay),
             "typewriter_step": int(self.config.get("typewriter_step") or
                                    codex_tail.TYPEWRITER_DEFAULT_STEP),
-        }
+        })
 
     def sync_avatar(self) -> None:
         avatar_id = self.current_avatar_id()
