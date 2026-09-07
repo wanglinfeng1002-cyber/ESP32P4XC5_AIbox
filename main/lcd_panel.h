@@ -95,6 +95,7 @@ extern const lcd_panel_desc_t lcd_panel_jd9365tx_5_08in; // 5.08 寸 720x720 RGB
 extern const lcd_panel_desc_t lcd_panel_fl7707n_9_2in;  // 9.2  寸 462x1920 RGB565 无触摸(AV092K5U-N10, FL7707N 反扫)
 extern const lcd_panel_desc_t lcd_panel_jd9365da_3_4in; // 3.4  寸 800x800  RGB565 GT911(BOE QV034LDQ-N80, JD9365DA-H3)
 extern const lcd_panel_desc_t lcd_panel_jd9365da_4in;   // 4    寸 720x720  RGB565 GT911(BOE QV040LDQ-N80, JD9365DA-H3)
+extern const lcd_panel_desc_t lcd_panel_jd9365tn_9_3in; // 9.3  寸 600x1600 RGB565 无触摸(天马 TM093XYKS01-00, JD9365TN)
 
 #ifdef __cplusplus
 }

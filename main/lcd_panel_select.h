@@ -15,6 +15,7 @@
 //     - lcd_panel_fl7707n_9_2in  9.2  寸 462x1920 RGB565 无触摸（AV092K5U-N10 + FL7707N，反扫）
 //     - lcd_panel_jd9365da_3_4in 3.4  寸 800x800  RGB565 触摸 GT911（BOE QV034LDQ-N80 + JD9365DA-H3）
 //     - lcd_panel_jd9365da_4in   4    寸 720x720  RGB565 触摸 GT911（BOE QV040LDQ-N80 + JD9365DA-H3）
+//     - lcd_panel_jd9365tn_9_3in 9.3  寸 600x1600 RGB565 无触摸（天马 TM093XYKS01-00 + JD9365TN，长条）
 //
 //   新增屏：在 lcd_panel.h 加 extern，在对应 .c 填 lcd_panel_desc_t，再改这里。
 #pragma once
@@ -32,10 +33,11 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in_round
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365_5in
-#define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_5_08in
+// #define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_5_08in
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7707n_9_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_3_4in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_4in
+#define LCD_PANEL_ACTIVE   lcd_panel_jd9365tn_9_3in
 
 // ====== 🎹 面板身份自动判定（勿手改）======
 // 钢琴 demo 是为 12 寸条形屏(1920x140)设计的，仅在选中 gx610 时启用；
