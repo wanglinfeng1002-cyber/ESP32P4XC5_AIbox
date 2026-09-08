@@ -1,6 +1,103 @@
-# ESP32-P4 MIPI-DSI 屏幕 + LVGL
+# ESP32-P4 6.2 寸桌搭
 
-ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD9366TC、JD9365、JD9365DA、JD9365TN、FL7703 和 FL7707N 等 MIPI-DSI 屏，用 LVGL 显示 `lv_demo_widgets`（可切换为条形屏桌面钢琴）。各屏共用同一 DSI 接口与 AIbox 控制引脚，编译期选择一块屏；BOOT 键（GPIO35）运行时切换横竖屏。
+AIbox 板（ESP32-P4 + ESP32-C5）上的 6.2 寸 AXS15260 桌面伴侣固件：主页图标轮播、翻页时钟、股票查看器、游戏大厅（2048 / 小恐龙 / 打砖块）、小智 AI 对话、音乐频谱、USB 副屏、Wi-Fi 配网和天气。
+
+应用层从范例工程 `E:\ESP32P4\esp32p4_6.2in_axs15260d`（分支 `codex/lvgl8-port`）移植；屏幕上电、LVGL 接入和触摸挂载仍走本工程原有的**面板描述表**，所以换屏只改 `main/lcd_panel_select.h`。
+
+## 目录结构
+
+| 目录 | 作用 |
+| :--- | :--- |
+| `main/app/` | 应用框架：板级显示、素材、页面注册/运行时/任务调度、导航按钮 |
+| `main/ui/` | 页面 UI：主页、配网、翻页时钟、股票、游戏大厅 |
+| `main/games/` | 2048 / Dino Run / Block Breaker |
+| `main/features/` | 小智 AI 对话（esp-sr 唤醒 + MQTT）、音乐频谱、USB 副屏 |
+| `main/services/` | Wi-Fi 扫描连接、配网信息 NVS、天气、SNTP |
+| `main/drivers/` | SD 卡扫描 |
+| `main/tusb/` | TinyUSB 描述符与配置（USB 副屏用） |
+| `main/*_lcd.c/.h` | 面板描述表（本工程原有的多屏架构，见下文） |
+| `main/cmake/*.cmake` | 分组源码清单，`main/CMakeLists.txt` 汇总 |
+| `assets/ui/` | ARGB8888 图片素材原图 + `manifest.json` |
+| `assets/app_font_dingtalk_20.bin` | 独立烧录到 `app_assets` 分区的字体素材 |
+| `tools/gen_static_images.py` | 由 `assets/ui/` 生成 `main/app/generated_assets/app_static_images.c` |
+
+## 启动流程（`main/main.c`）
+
+1. `app_nvs_init()` —— NVS。
+2. `app_hosted_wifi_init()` —— **先释放 C5 的 BOOT strap（P4 IO53=1），再 `esp_hosted_init()`**。失败只警告，不挡界面。
+3. `board_display_init()` —— 面板描述表上电 → PWM 接管背光并熄灭 → `esp_lvgl_port` 接入显示 → 挂触摸。
+4. 建 UI（素材、主页、事件），`lv_refr_now()` 刷出首帧。
+5. 首帧完成后才 `board_display_backlight_set(100)` 点亮背光，避免开机白屏。
+
+## Wi-Fi：P4 host + C5 从片（ESP-Hosted）
+
+引脚与配置和本仓库 `main` 分支（实测跑通的扫描固件）一致：SDIO `CMD=19 CLK=18 D0=14 D1=15 D2=16 D3=17`，C5 复位 `IO54`，40MHz 4-bit。
+
+⚠️ **本板 C5 的下载 Strap（C5 GPIO28）由 P4 IO53 控制，必须在 hosted 复位从片之前拉高**，否则 C5 停在下载模式、Wi-Fi 直接不通。因此：
+
+- 根 `CMakeLists.txt` 移除了 `esp_hosted` 的自动构造入口 `port_esp_hosted_host_init.c`（它会在 `app_main` 之前抢先初始化传输层）；
+- 改由 `main/app/app_init.c` 的 `app_hosted_wifi_init()` 先拉高 IO53，再显式 `esp_hosted_init()`。
+
+C5 空片请先经 U14 排针用 UART 烧录 ESP-Hosted-MCU Slave 2.12.9 的 `network_adapter`，本分支不带 SDIO 首刷。
+
+## 音频：ES8389（与范例工程不同）
+
+范例板是 **ES8311（出）+ ES7210 四麦阵列（入，TDM 4 slot）**；AIbox 板是**单颗 ES8389 双工**。已按本板重新接线：
+
+| 信号 | P4 GPIO | 说明 |
+| :--- | :--- | :--- |
+| I2S BCLK / WS | IO12 / IO10 | P4 出时钟，codec 作从机 |
+| I2S DOUT / DIN | IO9 / IO11 | DOUT→功放，DIN←麦克风 |
+| I2S MCLK | **未连线** | codec 从 BCLK/LRCK 派生，`use_mclk=false` |
+| codec I2C SDA / SCL | IO7 / IO8 | I2C1，ES8389 地址 `0x20` |
+| PA_CTRL | **IO31** | 高有效，由应用在 codec open 成功后拉高 |
+
+> ⚠️ 范例把功放使能放在 **GPIO53**，而本板 GPIO53 是 C5 的 BOOT 释放脚。直接照搬会同时毁掉声音和 Wi-Fi，已改为 IO31。
+
+其余同步改动：I2S 收发都用 STD 立体声（不再是 TDM 四 slot）；采样率 24k → **16k**（本板无 MCLK 时实测通过的速率）；输入固定取 ch0 麦克风（ch1 是 DAC 回采参考，"取最响通道"会在播放时把 TTS 当成输入导致自唤醒）；单声道解码结果在写入前复制成左右声道。
+
+## 分区与素材（16MB Flash）
+
+| 分区 | 偏移 | 大小 | 内容 |
+| :--- | :--- | :--- | :--- |
+| `nvs` | 0x9000 | 24K | 配网信息、自选股 |
+| `otadata` | 0xf000 | 8K | |
+| `phy_init` | 0x11000 | 4K | |
+| `model` | 0x12000 | 952K | esp-sr 唤醒词模型（`CONFIG_MODEL_IN_FLASH=y`） |
+| `ota_0` | 0x100000 | 13M | 应用（约 10MB，内嵌图片和中文字体） |
+| `app_assets` | 0xE00000 | 2M | 字体素材 SPIFFS，运行时挂在 `/app_assets` |
+
+图片素材以 ARGB8888 C 数组编译进固件（约 4.8MB）。改图流程：换掉 `assets/ui/*.raw` 与 `manifest.json`，再跑
+
+```bash
+python tools/gen_static_images.py
+```
+
+## 从范例工程移植时改了什么
+
+| 项 | 范例工程 | 本分支 |
+| :--- | :--- | :--- |
+| LVGL | 8.4（`lvgl8_compat.h` 把 LVGL9 命名映射回 8） | **9.5**，兼容层整体被 `#if` 关掉，等于空操作 |
+| 图片素材 | LVGL8 `TRUE_COLOR_ALPHA`（RGB565+A，3B/px） | **ARGB8888**（4B/px），从范例仓库 `e137e72^` 取回原始素材重新生成，无 565 round-trip 损失 |
+| 显示接入 | `board_display.c` 里写死 DSI 建总线 + 面板初始化 | 走本工程面板描述表，`board_display.c` 只做背光 / 直刷锁 / 性能统计 |
+| 屏幕引脚 | RST=24 BL=29 TP=26·27·28·25 | AIbox：RST=26 BL=30 TP=28·29·27（TP 复位与 LCD 共用） |
+| Wi-Fi 从片 | ESP32-C6 | **ESP32-C5**，且需先释放 IO53 |
+| 音频 | ES8311 + ES7210 | **ES8389**（见上） |
+| 背光 | 自己 LEDC，初始化即为 0 | 面板描述表初始化末尾会点亮，`board_display` 随后立刻用 LEDC 接管并熄灭 |
+
+未移植：`components/eezui`（53MB 生成代码，范例固件已不再链接它）。
+
+## 未上板验证的部分
+
+代码已编译通过（`p4_6_2in_desk_setup.bin` 约 10MB，ota_0 余量 23%），但**尚未在实机上跑过**。风险最高的三处：
+
+1. **音频链路**——ES8389 的接线、采样率和声道数按本板 `xiaozhi-p4c5` 分支的实现对齐，但小智对话/频谱页在本分支未实测。
+2. **LVGL 8→9 的视觉差异**——范例在 LVGL8 上做过 20 多个"对齐"修复（翻页时钟卡片尺寸/动画节奏、主页图标位置等），这些是针对 LVGL8 渲染差异调的，在 LVGL9 上可能需要重调。
+3. **Wi-Fi**——依赖 C5 已烧录 `network_adapter`。
+
+## 面板层：多屏描述表（本工程原有架构）
+
+⚠️ 本分支是单一产品固件，**不编译**多屏 demo 相关文件：`lvgl_demo.c` / `ui_piano.c` / `piano_audio.c` / `rotate_key.c` / `touch_raw_test.c`（它们由 demo 版 `main.c` 驱动，会和 `board_display.c` 抢 `lvgl_port_init`）。文件仍保留在树里，见 `main/cmake/panel_sources.cmake`。以下架构说明沿用自 `mipi_lcd` 分支。
 
 ## 架构：面板描述表
 
@@ -29,7 +126,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 | `main/ui_piano.c/.h` + `main/piano_audio.c/.h` | 条形屏桌面钢琴 UI + ES8389 实时合成发声（`LVGL_APP_PIANO` 开关） |
 | `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`；仅 `LVGL_DEMO_BENCHMARK`/`LVGL_APP_PIANO` 两个应用级开关，无面板相关 `#if` |
 | `main/lcd_panel_select.h` | 用 `#define LCD_PANEL_ACTIVE lcd_panel_xxx` 选当前屏 |
-| `main/main.c` | 统一配置 6 个信号 → `pd->lcd_init` → 可选 `touch_prepare` → `lvgl_start` |
+| `main/main.c` | **本分支已换成桌搭应用入口**；demo 版的「配 6 个信号 → `pd->lcd_init` → `lvgl_start`」流程见 `mipi_lcd` 分支 |
 
 ### 换屏 / 加新屏
 
@@ -38,7 +135,9 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 
 依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、本地 `components/esp_lcd_gx610`、本地 `components/esp_lcd_jd9366` + `components/esp_lcd_touch_jd9366`、本地 `components/esp_lcd_jd9365`、本地 `components/esp_lcd_fl7703` + `components/esp_lcd_touch_ft6336u`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_codec_dev ~1.5`（钢琴发声）和各屏触摸组件。FL7707N（9.2 寸）复用 `components/esp_lcd_fl7703` 组件（同族命令通道，只换初始化表与时序）。LVGL 由 `esp_lvgl_port` 后台任务驱动。
 
-## 引脚（本板 AIbox，各屏共用，统一在 `main.c` 配置）
+## 屏幕引脚（本板 AIbox，各屏共用）
+
+> 本分支这 6 个引脚定义在 `main/app/board_display.c`（`mipi_lcd` 分支在 `main/main.c`）。
 
 | 信号 | P4 GPIO |
 | :--- | :--- |
@@ -97,17 +196,33 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 
 ## BOOT 键横竖屏切换
 
+> ⚠️ 本分支不编译 `rotate_key.c`：桌搭固定横屏。以下说明沿用自 `mipi_lcd` 分支。
+
 `main/rotate_key.c`（GPIO35）：按一次在横竖屏间切换，面板无关，所有屏生效。按物理长宽判定方向（物理竖屏时 0° 为竖、90° 为横），初始方向沿用面板描述的 `init_rotation`。中断只发通知，消抖与 LVGL 操作在任务里做（`lvgl_port_lock` 内），长按不连续翻转。**只在 0°/90° 之间切**：180°/270° 依赖 PPA 整块翻转，而 `esp_lvgl_port` 在 PPA 失败时会静默回退未旋转原图，表现为"设了却没反应"。
 
 ## 桌面钢琴（条形屏）
+
+> ⚠️ 本分支不编译 `ui_piano.c` / `piano_audio.c`。以下说明沿用自 `mipi_lcd` 分支；注意其中
+> `CODEC_I2C_BACKWARD_COMPATIBLE` 的说法已作废——全仓已统一新版 `i2c_master` 驱动，该项必须为 `n`。
 
 `main/lvgl_demo.h` 的 `LVGL_APP_PIANO` 开关：为 GX610 12 寸 1920×140 横屏设计的钢琴 UI（`ui_piano.c`，纯 LVGL、按逻辑分辨率自适应，换屏也能用），发声走 `piano_audio.c`：ES8389 codec + I2S + 内置加法合成器，纯实时合成无采样文件，依赖 `espressif/esp_codec_dev`（必须开 `CODEC_I2C_BACKWARD_COMPATIBLE`，否则新版 i2c_master 与触摸的 legacy i2c 驱动冲突）。多点触摸事件经 `touch_listener` 直通钢琴 UI，支持和弦。
 
 ## 构建与烧录
 
+本机 `export.ps1` 会找错 venv，必须显式指定；另外 `components-file.espressif.com` 在本网络不可达，组件解析要走官方中国镜像：
+
 ```powershell
-cd E:\ESP32P4\ESP32P4C5_AIbox
-cmd /c "call `"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat`" && idf.py set-target esp32p4 && idf.py -p <串口> flash monitor"
+$env:IDF_PATH="C:\Espressif\frameworks\esp-idf-v5.5.4"
+$env:IDF_TOOLS_PATH="C:\Espressif"
+$env:IDF_PYTHON_ENV_PATH="C:\Espressif\python_env\idf5.5_py3.11_env"
+$env:IDF_COMPONENT_STORAGE_URL="https://components-file.espressif.cn"
+& "$env:IDF_PATH\export.ps1" | Out-Null; idf.py build
+```
+
+烧录（首次或素材变更时会一并烧 `srmodels.bin` 与 `app_assets.bin`）：
+
+```powershell
+idf.py -p <串口> flash monitor
 ```
 
 ## 关键配置（血泪坑，缺一不显示）
@@ -118,14 +233,14 @@ cmd /c "call `"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat`" && idf.py set
 - **`CONFIG_ESP_TASK_WDT_EN=n`** —— 大屏（1280×452）+ 软件旋转的首屏渲染占住 CPU 超过默认 5s 看门狗超时，否则 IDLE 饿死 panic。
 - **`CONFIG_FREERTOS_HZ=1000`**、`CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096` —— 与已验证范例对齐。
 - **PSRAM**：`SPIRAM_MODE_HEX` + `SPEED_200M` + `XIP_FROM_PSRAM`；**Cache**：256KB / 128B line；`COMPILER_OPTIMIZATION_PERF`。
-- **LVGL**：原生色深 16 位，各屏在显示设备层显式指定 RGB565/RGB888；`LV_USE_DEMO_WIDGETS`。
+- **LVGL**：原生色深 16 位，各屏在显示设备层显式指定 RGB565/RGB888。本分支是产品固件，`LV_BUILD_DEMOS=n`；另需 `LV_FONT_FMT_TXT_LARGE=y` + `LV_USE_FONT_COMPRESSED=y`（中文大字库）和 `LV_USE_FS_STDIO`（字体素材从 `/app_assets` 读）。
 - **PPA / 基准测试**：`LVGL_PORT_ENABLE_PPA`、`LV_USE_DEMO_BENCHMARK`、`LV_USE_SYSMON` + `LV_USE_PERF_MONITOR`，见下文两节。
 
 > ⚠️ **改 `sdkconfig.defaults` 不会影响已存在的 `sdkconfig`**——IDF 只在首次生成时读取默认值。改完必须确认目标项在 `sdkconfig` 里的实际取值（`grep CONFIG_XXX sdkconfig`），否则就是空改：构建照样通过，配置一项没生效。本工程 `sdkconfig` 已入库，两个文件都要同步改。
 
 ### 代码侧三个必备约束
 
-- **LVGL 任务栈 ≥ 16KB**（`lvgl_start` 里 `port_cfg.task_stack = pd->task_stack`）：`lv_demo_widgets` 的图表画坐标轴标签走 newlib 浮点 printf 吃栈，默认 7168 会栈溢出。
+- **LVGL 任务栈 ≥ 16KB**（本分支在 `board_display.c` 的 `port_cfg.task_stack = pd->task_stack`）：`lv_demo_widgets` 的图表画坐标轴标签走 newlib 浮点 printf 吃栈，默认 7168 会栈溢出。
 - **所有 LVGL API 必须在 `lvgl_port_lock()` 内调用**（`set_rotation` / indev 创建 / `lv_demo_widgets`）：否则与 esp_lvgl_port 渲染任务竞态，命中 `lv_inv_area` 的 `rendering_in_progress` 断言 → 死锁（白屏 / 看门狗）。
 - **不要自己调 `lv_init()`**：`esp_lvgl_port` 会在它自己的 `taskLVGL` 里调用，并用任务通知阻塞 `lvgl_port_init()` 直到初始化完成（超时 5s）。抢先调只会让 port 那次变成空操作并打印 `lv_init: already initialized` 警告，还把初始化上下文挪到了 app_main 任务。`lvgl_port_init()` 返回后 LVGL 即已就绪，可直接用。
 

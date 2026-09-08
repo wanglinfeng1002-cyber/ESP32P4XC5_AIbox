@@ -1,0 +1,76 @@
+menu "USB secondary display"
+
+    menu "TinyUSB"
+        config TUSB_VID
+            hex "USB device VID"
+            default 0x303A
+
+        config TUSB_PID
+            hex "USB device PID"
+            default 0x2987
+
+        config TUSB_MANUFACTURER
+            string "USB device manufacturer"
+            default "Espressif"
+
+        config TUSB_PRODUCT
+            string "USB product name"
+            default "udisp"
+
+        choice TINYUSB_RHPORT
+            depends on IDF_TARGET_ESP32P4
+            prompt "TinyUSB PHY"
+            default TINYUSB_RHPORT_HS
+
+            config TINYUSB_RHPORT_HS
+                bool "High speed internal PHY"
+        endchoice
+    endmenu
+
+    config USB_EXTEND_SCREEN_HEIGHT
+        int "Landscape width sent by Windows driver"
+        default 1280
+
+    config USB_EXTEND_SCREEN_WIDTH
+        int "Landscape height sent by Windows driver"
+        default 452
+
+    config USB_EXTEND_SCREEN_JPEG_QUALITY
+        int "Windows driver JPEG quality descriptor"
+        default 6
+        range 1 10
+
+    config USB_EXTEND_SCREEN_MAX_FPS
+        int "Maximum FPS descriptor"
+        default 20
+        range 1 60
+
+    config USB_EXTEND_SCREEN_FRAME_LIMIT_B
+        int "Maximum encoded frame size"
+        default 2000000
+
+    config USB_TASK_PRIORITY
+        int "USB task priority"
+        default 3
+        range 1 15
+
+    config VENDOR_TASK_PRIORITY
+        int "Vendor RX task priority"
+        default 2
+        range 1 15
+
+endmenu
+
+menu "P4 Hosted C5"
+
+    config P4_HOSTED_C5_BOOT_RELEASE_GPIO
+        int "P4 GPIO that drives the C5 BOOT/GPIO28 strap (-1 = none)"
+        default 53
+        range -1 56
+        help
+            On the AIbox board the C5 download strap (C5 GPIO28) is driven by a
+            P4 GPIO. It must be released high before ESP-Hosted resets the slave,
+            otherwise the C5 stays in download mode instead of running the
+            network_adapter firmware.
+
+endmenu

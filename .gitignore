@@ -5,6 +5,8 @@ dependencies.lock
 releases/
 .cache
 *.bin
+# 桌搭字体素材要跟踪（会打包进 app_assets 分区）
+!assets/*.bin
 /*.exe
 .clangd
 .agents/

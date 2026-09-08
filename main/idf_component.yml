@@ -1,14 +1,30 @@
 dependencies:
+  # ---- 面板驱动（本工程多屏描述表，见 main/cmake/panel_sources.cmake）----
   # ST7703 720x720 MIPI-DSI 面板驱动
   waveshare/esp_lcd_st7703: "*"
   # ST7701 480x480 MIPI-DSI 面板驱动（2.76 寸）
   espressif/esp_lcd_st7701: "*"
-  # LVGL 图形栈 + ESP LVGL 移植层 + GT911 触摸
+  espressif/esp_lcd_touch_gt911: "*"
+
+  # ---- 图形栈 ----
   lvgl/lvgl: "9.5.0"
   espressif/esp_lvgl_port: "~2.7.0"
-  espressif/esp_lcd_touch_gt911: "*"
-  # ES8389 音频 codec（钢琴发声）；必须开 CODEC_I2C_BACKWARD_COMPATIBLE，
-  # 否则它会拉起新版 i2c_master 驱动，与触摸的 legacy i2c 驱动冲突
-  espressif/esp_codec_dev: "~1.5.0"
+
+  # ---- Wi-Fi：P4 host 通过 SDIO 调用 C5 的 Wi-Fi ----
+  # 版本与本仓库 main 分支一致（C5 从片跑 ESP-Hosted-MCU Slave 2.12.9）
+  espressif/esp_hosted: "2.12.9"
+  espressif/esp_wifi_remote: "1.6.1"
+
+  # ---- 音频：ES8389 codec + 小智 AI 对话（编解码/音效/唤醒词）----
+  # ⚠️ 必须开 CODEC_I2C_BACKWARD_COMPATIBLE=n，否则与全仓统一的新版
+  #    i2c_master 驱动冲突（触摸也走 bus_handle）
+  espressif/esp_codec_dev: "~1.5.4"
+  espressif/esp_audio_codec: "~2.4.1"
+  espressif/esp_audio_effects: "~1.2.1"
+  espressif/esp-sr: "~2.3.0"
+
+  # ---- USB 副屏 ----
+  espressif/tinyusb: "*"
+
   idf:
-    version: ">=5.3"
+    version: ">=5.5"
