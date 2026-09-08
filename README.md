@@ -1,6 +1,6 @@
 # ESP32-P4 MIPI-DSI 屏幕 + LVGL
 
-ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD9365、JD9365DA、JD9365TN、FL7703 和 FL7707N 等 MIPI-DSI 屏，用 LVGL 显示 `lv_demo_widgets`（可切换为条形屏桌面钢琴）。各屏共用同一 DSI 接口与 AIbox 控制引脚，编译期选择一块屏；BOOT 键（GPIO35）运行时切换横竖屏。
+ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD9366TC、JD9365、JD9365DA、JD9365TN、FL7703 和 FL7707N 等 MIPI-DSI 屏，用 LVGL 显示 `lv_demo_widgets`（可切换为条形屏桌面钢琴）。各屏共用同一 DSI 接口与 AIbox 控制引脚，编译期选择一块屏；BOOT 键（GPIO35）运行时切换横竖屏。
 
 ## 架构：面板描述表
 
@@ -24,6 +24,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 | `main/jd9365da_3_4in_lcd.c/.h` | 3.4 寸 JD9365DA-H3（BOE QV034LDQ-N80，800×800）+ GT911 触摸，填 `lcd_panel_jd9365da_3_4in` |
 | `main/jd9365da_4in_lcd.c/.h` | 4 寸 JD9365DA-H3（BOE QV040LDQ-N80，720×720）+ GT911 触摸，填 `lcd_panel_jd9365da_4in` |
 | `main/jd9365tn_9_3in_lcd.c/.h` | 9.3 寸 JD9365TN 长条屏（天马 TM093XYKS01-00，600×1600，无触摸），填 `lcd_panel_jd9365tn_9_3in` |
+| `main/jd9366tc_10_25in_lcd.c/.h` | 10.25 寸 JD9366TC 长条屏（INX A325，720×1920，无触摸），填 `lcd_panel_jd9366tc_10_25in` |
 | `main/rotate_key.c/.h` | BOOT 键（GPIO35）横竖屏切换，面板无关的通用模块 |
 | `main/ui_piano.c/.h` + `main/piano_audio.c/.h` | 条形屏桌面钢琴 UI + ES8389 实时合成发声（`LVGL_APP_PIANO` 开关） |
 | `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`；仅 `LVGL_DEMO_BENCHMARK`/`LVGL_APP_PIANO` 两个应用级开关，无面板相关 `#if` |
@@ -32,7 +33,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 
 ### 换屏 / 加新屏
 
-- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in` / `lcd_panel_st7703_4in_round` / `lcd_panel_fl7707n_9_2in` / `lcd_panel_jd9365da_3_4in` / `lcd_panel_jd9365da_4in` / `lcd_panel_jd9365tn_9_3in`，重新编译。
+- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in` / `lcd_panel_st7703_4in_round` / `lcd_panel_fl7707n_9_2in` / `lcd_panel_jd9365da_3_4in` / `lcd_panel_jd9365da_4in` / `lcd_panel_jd9365tn_9_3in` / `lcd_panel_jd9366tc_10_25in`，重新编译。
 - **加新屏**：① 写一个 `xxx_lcd.c`（实现 `lcd_init`/`touch_attach`，填一份 `lcd_panel_desc_t`）；② 在 `main/lcd_panel.h` 加一行 `extern`；③ 在 `lcd_panel_select.h` 指向它。**其他文件一律不动。**
 
 依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、本地 `components/esp_lcd_gx610`、本地 `components/esp_lcd_jd9366` + `components/esp_lcd_touch_jd9366`、本地 `components/esp_lcd_jd9365`、本地 `components/esp_lcd_fl7703` + `components/esp_lcd_touch_ft6336u`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_codec_dev ~1.5`（钢琴发声）和各屏触摸组件。FL7707N（9.2 寸）复用 `components/esp_lcd_fl7703` 组件（同族命令通道，只换初始化表与时序）。LVGL 由 `esp_lvgl_port` 后台任务驱动。
@@ -52,13 +53,13 @@ MIPI DSI 数据/时钟为 P4 专用 DSI PHY 引脚（非普通 GPIO）。
 GX610 的 TW31xx 触摸在 GPIO28/29 上使用 100kHz I2C；当前板卡独立扫描实测 0x0C 为触摸、0x34 为 AXP2101。驱动启动时直接执行范例的 `1..126` 全地址扫描，再确认 0x0C/0x14，并按厂家 `tpIntPullEnable=0` 把 GPIO27 配成无内部上下拉、低有效下降沿的 INT。
 GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放共享复位后等待 10ms，立即创建触摸 I2C/INT，再继续约 630ms 的 LCD 命令初始化；触摸驱动不会再次配置或翻转共享复位脚。GPIO27 为高时实时任务只做 1ms 电平监测，不访问事件寄存器；捕获下降沿或低电平后立即读取 `0x0000`，Event=5 时读取触摸载荷，校验 CRC 并写 `0x10FF=0x01` DONE。诊断版本只打印前 10 帧的事件头、载荷、CRC、X/Y/ID/Stat 和 DONE，随后继续正常处理但停止原始包日志。LVGL 只读取缓存坐标。
 
-| | ST7703（4 寸） | ST7703 圆屏（4 寸） | AXS15260（6.2 寸） | GX610（12 寸） | JD9366（10.1 寸） | JD9365（10.1 寸） | FL7703（4 寸） | JD9365TX（5.08 寸） | FL7707N（9.2 寸） | JD9365DA（3.4 寸） | JD9365DA（4 寸） | JD9365TN（9.3 寸） |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 分辨率 | 720×720 | 720×720（圆形显示区） | 452×1280（横屏旋转 90° → 1280×452） | 140×1920（横屏旋转 90° → 1920×140） | 800×1280（竖屏） | 800×1280（竖屏） | 720×720 | 720×720 | 462×1920（开机竖屏，BOOT 键切横屏） | 800×800 | 720×720 | 600×1600（开机竖屏，BOOT 键切横屏） |
-| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 480Mbps，DPI 49MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz | 2-lane / 1000Mbps，DPI 80MHz | 2-lane / 1500Mbps，DPI 80MHz | 2-lane / 750Mbps，DPI 50MHz | 2-lane / 750Mbps，DPI 40MHz | 2-lane / 750Mbps，DPI 80MHz（≈56.7Hz） | 2-lane / 750Mbps，DPI 48MHz（≈60.0Hz） | 2-lane / 750Mbps，DPI 40MHz（≈59.8Hz） | 2-lane / 750Mbps，DPI 80MHz（≈60.0Hz） |
-| 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 |
-| 触摸 | GT911 | 无 | AXS15260（内置） | TW31xx（内置） | JD9366T（I2C1，地址 0x68） | 无 | FT6336U（地址 0x48） | Jadard In-Cell（I2C0，地址 0x68） | 无 | GT911 | GT911 | 无 |
-| LVGL 缓冲 | 局部缓冲 `h×50`，DMA 缓冲 | 内部 RAM 单局部缓冲 `h×50`，DMA 缓冲 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 300 行） | PSRAM 双整屏缓冲，direct mode + 避撕裂 | 内部 RAM 双局部缓冲 `h×50` | 内部 RAM 单局部缓冲 `h×50` | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | 内部 RAM 双局部缓冲 `h×50` | 内部 RAM 双局部缓冲 `h×50` | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 |
+| | ST7703（4 寸） | ST7703 圆屏（4 寸） | AXS15260（6.2 寸） | GX610（12 寸） | JD9366（10.1 寸） | JD9365（10.1 寸） | FL7703（4 寸） | JD9365TX（5.08 寸） | FL7707N（9.2 寸） | JD9365DA（3.4 寸） | JD9365DA（4 寸） | JD9365TN（9.3 寸） | JD9366TC（10.25 寸） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 分辨率 | 720×720 | 720×720（圆形显示区） | 452×1280（横屏旋转 90° → 1280×452） | 140×1920（横屏旋转 90° → 1920×140） | 800×1280（竖屏） | 800×1280（竖屏） | 720×720 | 720×720 | 462×1920（开机竖屏，BOOT 键切横屏） | 800×800 | 720×720 | 600×1600（开机竖屏，BOOT 键切横屏） | 720×1920（开机竖屏，BOOT 键切横屏） |
+| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 480Mbps，DPI 49MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz | 2-lane / 1000Mbps，DPI 80MHz | 2-lane / 1500Mbps，DPI 80MHz | 2-lane / 750Mbps，DPI 50MHz | 2-lane / 750Mbps，DPI 40MHz | 2-lane / 750Mbps，DPI 80MHz（≈56.7Hz） | 2-lane / 750Mbps，DPI 48MHz（≈60.0Hz） | 2-lane / 750Mbps，DPI 40MHz（≈59.8Hz） | 2-lane / 750Mbps，DPI 80MHz（≈60.0Hz） | 2-lane / 1000Mbps，DPI 80MHz（≈47.23Hz） |
+| 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 |
+| 触摸 | GT911 | 无 | AXS15260（内置） | TW31xx（内置） | JD9366T（I2C1，地址 0x68） | 无 | FT6336U（地址 0x48） | Jadard In-Cell（I2C0，地址 0x68） | 无 | GT911 | GT911 | 无 | 无 |
+| LVGL 缓冲 | 局部缓冲 `h×50`，DMA 缓冲 | 内部 RAM 单局部缓冲 `h×50`，DMA 缓冲 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 300 行） | PSRAM 双整屏缓冲，direct mode + 避撕裂 | 内部 RAM 双局部缓冲 `h×50` | 内部 RAM 单局部缓冲 `h×50` | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | 内部 RAM 双局部缓冲 `h×50` | 内部 RAM 双局部缓冲 `h×50` | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 |
 
 > AXS15260 软件旋转模式下禁止直接用 DPI framebuffer + `avoid_tearing`（行宽变化会越界花屏）；LVGL 接入同时保留 DPI 数据面板与 vendor 控制面板。
 
@@ -79,6 +80,20 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 > JD9365DA-H3 系列（3.4 寸 BOE QV034LDQ-N80 800×800、4 寸 BOE QV040LDQ-N80 720×720）均为 GT911 触摸，复用 `esp_lcd_jd9365` 组件（同家族，只换初始化表与时序）。两份厂家初始化表逐字比对，唯一实质差异是页 1 的 `0x40`（RSO 分辨率：800 宽为 `0x00`，720 宽为 `0x04`）——同一颗驱动 IC 配不同玻璃。厂家 0x80=0x01 本就是 2 lane，无需像其他 JD9365 系列那样改 lane 字节。时序沿用 5 寸 8862A 的教训：保住面板标称行时间 19.84µs，DPI 取 48MHz（240/5 整数分频）后把多出的 72px 全加进 HFP（40→112），htotal 952 / vtotal 840 ≈ 60.0Hz。厂家 PLL_CLOCK=177（354Mbps/lane）恰为 16bpp 带宽下限，主机取 750Mbps。初始化表 197 条由脚本转换自厂家 MTK LCM 文件，未手抄。
 
 > JD9365TN（9.3 寸天马 TM093XYKS01-00）为 600×1600 长条屏，本批次无触摸。命令通道与 JD9365TX 同族（0xDF 解锁 90 69 F9、0xDE 翻页、整段 Generic Write——厂家 SSD2828 配置寄存器 B7=0x0159 的 DCS 位为 0），所以不能套 `esp_lcd_jd9365` 组件（那颗是 0xE0 翻页 + 0x80 设 lane），`jd9365tn_9_3in_lcd.c` 自己建 DPI 面板、经 DSI HAL 下发 48 条厂家序列（脚本转换，未手抄）。厂家原文两处必改：① `0xCC` 由 `0x33`(4 Lane) 改 `0x31`(2 Lane)，与 JD9365TX 同解；② `0xCF` 的长度字段写 `0x2E`(45 个参数) 但正文实际列了 51 个（多出的是 CGO_TCH_LV_KEEP_L/R 与 CGO_VBLK_SEL），按实际参数发送，与 FL7707N 的 `0xEA` 处理一致。时序沿用 JD9365DA 的做法保住面板标称行时间 9.137µs：厂家 htotal 680 @74.4192MHz，P4 取 80MHz（240/3）后把多出的 51px 全加进 HFP（20→71），htotal 731 / vtotal 1824 ≈ 60.0Hz。**未经实机验证**；若出现行相位错位或画面水平回卷，先试 `dpi_config.flags.disable_lp = true`（GX610 与 JD9365TX 都靠这一项对齐厂家的连续 HS 视频模式）。
+
+> JD9366TC（10.25 寸 INX A325）为 720×1920 长条屏，3 Power，本批次无触摸。复用 `components/esp_lcd_jd9366` 组件；传入本屏外部初始化表时，组件按顺序原样下发，不使用组件默认表。原始厂家 102 条序列来自《JD9366TC_Single_INX10.25(A325)_720x1920_3 power_wi TESN_Long V_Gamma2.0_20251107》：`SSD_SEND(0x00,…)` 为单参数写、`SSD_SEND(0x01,…)` 为多参数写、`DCS_Short_Write_NP` 为无参数写。
+>
+> **2 Lane 初始化已按厂家补充截图修改（2026-09-08）**：`0x30=0x08` 切到 Page 0x08 后，在 `0x5C=0x72` 与 `0x62=0x00` 之间依次加入 `0x5D=0x0D`、`0x5F=0x01`，共 104 条初始化命令。截图明确注明 `0x5F` 的 `0x01=2 Lane`、`0x02=3 Lane`；ESP32-P4 主机使用 2 Lane。截图文件名为 `5418bbb3b140f4d088d990f7b79c5297.png`，由用户提供。
+>
+> 当前点屏配置为 **RGB888、2 Lane @ 1000Mbps、80MHz DPI**，HSA/HBP/HFP=`8/28/40`，VSA/VBP/VFP=`8/20/180`，总时序 `796×2128`，计算刷新率约 **47.23Hz**。采用突发模式（`JD9366TC_NON_BURST=0`），消隐期禁止进入 LP（`JD9366TC_DISABLE_LP=1`）。当前 RGB888 的像素流按 `80MHz×24bit/2 Lane` 计算为每 Lane 960Mbps；保留 80MHz，不启用原有 120MHz 条件分支。厂家模组规格书第 14 页 UI 最小 1ns，对应每 Lane 上限 1000Mbps。
+>
+> 当前默认 `JD9366TC_TEST_PATTERN=0`，通过 `MIPI_DSI_PATTERN_NONE` 关闭硬件彩条并启用 DSI bridge 的 framebuffer 输出，启动 LVGL 9.5.0 的 `lv_demo_widgets`。显示层使用 RGB888、720×1920 竖屏、PSRAM 中两块各 345600 像素的绘制缓冲，采用部分刷新；全局 `CONFIG_LV_COLOR_DEPTH=16` 保持不变，构建配置已启用 RGB888 软件绘制支持。BOOT 键 GPIO35 可切换横竖屏，本批次无触摸。默认 `JD9366TC_ENABLE_DSI_READBACK=0`，视频启动后不发送面板回读命令，仅通过 MMIO 记录主机状态，排除模式切换对 framebuffer 连续输出的影响；若手动启用回读，保留原有视频模式恢复逻辑。
+>
+> **2026-09-08 用户已确认 LVGL 实物画面正常**：采用关闭面板回读与硬件彩条的版本，通过 COM107 烧录至 ESP32-P4 v1.3（MAC `80:f1:b2:d1:33:ee`），各分段写入校验通过。该实机固件 ELF SHA256 前缀为 `1fbaf5ce0`，本地启动日志 `build/jd9366tc_lvgl_no_readback_boot_20260908_121225.log` 确认 `lv_demo_widgets` 已加载、RGB888 双缓冲生效；`CMD_MODE=0`、`LPCLK=0x03`，主机颜色编码 `0x05`，`INT0/INT1` 快照均为 0。15 秒日志采集期间未发现崩溃，并记录到 BOOT 键切换横屏事件；旋转画面效果尚未单独确认。
+
+> 像素格式依据：实测 `0x0C=0x70`，DPI 字段 `[6:4]=7` 对应 RGB888，而旧主机颜色编码为 `0x00`（RGB565），两端格式不一致。模组规格书第 4 页也注明 8-bit 色深、16.7M 色。因此将 LVGL、framebuffer、DPI 输入/输出统一为 RGB888，并在初始化结构体中直接设置输入/输出格式。Page 0x08 回读 `0x5D=0x0D`、`0x5F=0x01`，确认厂家 Lane 配置已写入；访问后恢复 Page 0。
+
+> 回读限制与黑屏修复依据：ESP-IDF v5.5.4 的 `components/hal/mipi_dsi_hal.c` 中，`mipi_dsi_hal_host_gen_read_short_packet()` 会关闭视频模式，返回时不恢复。初始化后回读会把主机留在命令模式，阻断视频和硬件彩条。诊断分支保存并恢复 `MODE_CFG.CMD_VIDEO_MODE`，实机日志确认 `读取前=0，读取后=1，恢复后=0`，但仅恢复模式时 LVGL 仍只有背光；默认关闭整个面板回读流程后，用户确认 LVGL 显示正常。因此正常运行必须保持回读关闭，不能把模式寄存器恢复视为 framebuffer 连续输出的充分保证。诊断分支依赖 P4 私有寄存器，升级 IDF 后需复核 HAL 行为。
 
 ## BOOT 键横竖屏切换
 
