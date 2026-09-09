@@ -56,7 +56,10 @@ sleepy、silly、confused。未知情绪回落 neutral；小智 `llm.emotion` �
 复位后的串口日志确认：约 2.43 秒创建 XL 首页，2.56 秒开启背光，16.72 秒获得 IP，
 17.04 秒完成 SNTP 校时，18.67 秒连接小智 MQTT，18.74 秒启用 `wn9_nihaoxiaozhi_tts` 监听。
 天气与万年历已收到有效数据；实际语音触发、TTS 听感及屏幕观感仍需现场确认。
-现场反馈：当前版本无法正常语音唤醒；日志中的“监听已启动”仅表示任务初始化完成，不能作为识别成功的证据，后续对比 `xiaozhi-p4c5` 分支排查。
+现场反馈的无法唤醒问题已定位：16 kHz 输入无需重采样器，但原读取函数把空重采样器判为失败，在读取麦克风前直接返回，唤醒与对话录音都受影响。
+已参照 `xiaozhi-p4c5` 的 `AudioService::ReadAudioData` 增加同采样率 PCM 直通；`tools/tests/xiaozhi_audio_input_test.py` 验证 16 kHz 直通、48 kHz 转换、通道选择与失败处理。
+日志中的“监听已启动”仅表示任务初始化完成；实际采样需检查输入能量日志，识别成功需看到“唤醒词触发”。
+修复版已构建并烧录校验通过；`.cache/xl-wake-boot.log` 在 18.27 秒记录音频输入开启，之后每约 3.2 秒记录 100 帧麦克风采样统计，确认 PCM 已持续送入 AFE。实际口令识别仍以现场触发记录为准。
 本机验证日志为 `.cache/xl-ui-flash.log` 与 `.cache/xl-ui-boot.log`，不纳入提交。
 
 离屏测试入口：`tools/tests/xl_ui_host_test.py`（从仓库根目录运行）。

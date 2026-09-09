@@ -997,7 +997,8 @@ struct AudioEngine::Impl {
   }
 
   bool ReadMonoFrame(std::vector<int16_t> &mono) {
-    if (!codec || !input_resampler || encoder_frame_samples <= 0) {
+    if (!codec || encoder_frame_samples <= 0 ||
+        (kInputSampleRate != kEncodeSampleRate && !input_resampler)) {
       return false;
     }
     if (codec->EnableInput(true) != ESP_OK) {
@@ -1015,6 +1016,15 @@ struct AudioEngine::Impl {
     int input_channel = ExtractBestMicChannel(input_raw_buffer, source_samples,
                                               input_source_buffer, &input_avg,
                                               &input_peak);
+
+    // 与 xiaozhi-p4c5 的 ReadAudioData 一致：同采样率直接使用 PCM，不依赖重采样器。
+    if (kInputSampleRate == kEncodeSampleRate) {
+      mono = input_source_buffer;
+      last_capture_channel = input_channel;
+      last_capture_avg = input_avg;
+      last_capture_peak = input_peak;
+      return true;
+    }
 
     uint32_t out_samples = 0;
     if (esp_ae_rate_cvt_get_max_out_sample_num(input_resampler, source_samples,
@@ -1046,7 +1056,8 @@ struct AudioEngine::Impl {
 
   bool ReadWakeWordFrame(std::vector<int16_t> &frame, int frame_samples,
                          int feed_channels) {
-    if (!codec || !input_resampler || frame_samples <= 0 || feed_channels <= 0) {
+    if (!codec || frame_samples <= 0 || feed_channels <= 0 ||
+        (kInputSampleRate != kEncodeSampleRate && !input_resampler)) {
       return false;
     }
     if (codec->EnableInput(true) != ESP_OK) {
@@ -1064,6 +1075,20 @@ struct AudioEngine::Impl {
     int input_channel = ExtractBestMicChannel(input_raw_buffer, source_samples,
                                               input_source_buffer, &input_avg,
                                               &input_peak);
+
+    // 16 kHz 麦克风直通 WakeNet，保留既有 AFE 喂入通道布局。
+    if (kInputSampleRate == kEncodeSampleRate) {
+      frame.resize(frame_samples * feed_channels);
+      for (int i = 0; i < frame_samples; ++i) {
+        for (int ch = 0; ch < feed_channels; ++ch) {
+          frame[i * feed_channels + ch] = input_source_buffer[i];
+        }
+      }
+      last_wake_channel = input_channel;
+      last_wake_avg = input_avg;
+      last_wake_peak = input_peak;
+      return true;
+    }
 
     uint32_t out_samples = 0;
     if (esp_ae_rate_cvt_get_max_out_sample_num(input_resampler, source_samples,
