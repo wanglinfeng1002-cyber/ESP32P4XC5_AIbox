@@ -36,6 +36,10 @@ typedef enum {
   XZ_SHELL_CONNECTING, // 连接中
 } xz_shell_state_t;
 
+// 触摸唤醒回调：点屏任意处触发（杰理版三个区都挂了 PRESSED/CLICKED）
+typedef void (*xz_shell_wake_cb_t)(void);
+void xz_shell_set_wake_cb(xz_shell_wake_cb_t cb);
+
 // 全部接口都必须在 LVGL 锁内调用（app_page_runtime_lvgl_lock）
 esp_err_t xz_shell_create(void);
 

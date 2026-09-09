@@ -40,6 +40,7 @@ static bool s_standby;
 static uint32_t s_last_active_ms;
 static char s_emotion[16] = "neutral";
 static lv_timer_t *s_standby_timer;
+static xz_shell_wake_cb_t s_wake_cb;
 
 // 表情：杰理版用 Twemoji 64px 图片放大 4 倍（256px）。本工程没有那套图片素材，
 // 暂用文字表情占位，尺寸和居中方式保持一致，换成图片时只改这一处。
@@ -133,12 +134,20 @@ static void apply_theme(void) {
   }
 }
 
-// ── 触摸：任何交互都刷新待机计时；待机时点击退出待机 ──
+void xz_shell_set_wake_cb(xz_shell_wake_cb_t cb) { s_wake_cb = cb; }
+
+// ── 触摸：任何交互都刷新待机计时；待机时点击退出待机并唤醒对话 ──
+//    LVGL 的滑动手势不产生 CLICKED，所以"点击=唤醒 / 拖动=翻聊天记录"互不冲突
 static void touch_cb(lv_event_t *e) {
-  LV_UNUSED(e);
   s_last_active_ms = lv_tick_get();
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) {
+    return;  // PRESSED 只用来续待机计时
+  }
   if (s_standby) {
     xz_shell_exit_standby();
+  }
+  if (s_wake_cb) {
+    s_wake_cb();
   }
 }
 
@@ -242,7 +251,7 @@ esp_err_t xz_shell_create(void) {
   lv_obj_remove_flag(s_flip_layer, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(s_flip_layer, LV_OBJ_FLAG_HIDDEN);
   // 时钟层全屏盖住三区布局，CLICKABLE 吞掉点击避免透到底下的聊天区
-  lv_obj_add_flag(s_flip_layer, LV_OBJ_FLAG_CLICKABLE);
+  attach_touch(s_flip_layer);
   ui_flip_clock_create(s_flip_layer);
 
   // 🎨 注册完立刻套用一次，免得首帧还是硬编码配色
