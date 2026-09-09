@@ -1,72 +1,54 @@
 # ESP32-P4 6.2 寸小智
 
-AIbox 板（ESP32-P4 + ESP32-C5）上的 6.2 寸 AXS15260D 小智 AI 对话固件。
+AIbox（ESP32-P4 + ESP32-C5）上的 6.2 寸 AXS15260D 小智 AI 对话固件。
+当前界面移植自 `D:/Embedded/AC792/AC792N-XiaoZhi-XL` 的实际工作区：
+保留时分翻页时钟、月历与三区对话布局，网络、音频和硬件仍使用 P4 工程原有实现。
 
-形态对齐杰理 **`AC7923AF_XiaoZhi_AXS15260D_6_2in`**（同一块 1280×452 屏在杰理
-AC7923AF 上的实现）：一块常驻主屏 + 待机翻页时钟层，没有页面切换框架。
+## 当前界面与功能
 
-```
-┌────────────────────────────────────────────────┐
-│ 状态栏：左=待机中/聆听中/回答中   右=WiFi + HH:MM  │  44px
-├──────────────┬─────────────────────────────────┤
-│ 表情面板      │ 聊天记录（微信风格气泡，可滚动）    │  408px
-│  408px       │            872px                │
-└──────────────┴─────────────────────────────────┘
-待机时整屏切换到翻页时钟（天气 / 万年历），触摸任意处唤醒
-```
+| 页面 | 内容 |
+| --- | --- |
+| 首页 | 左侧时分翻页时钟、天气、日期与宜忌；右侧月历、Wi-Fi 状态和三个控制图标 |
+| AI 对话 | 56 像素状态栏，460 像素表情区，820 像素聊天区；用户右侧、小智左侧气泡 |
+| 配网 | 点击首页 Wi-Fi 图标扫描热点、输入密码；连接成功后保存到 NVS |
+| 控制 | 本机 ES8389 音量、背光亮度、暖琥珀/浅灰/午夜蓝主题；设置掉电保存 |
 
-> ⚠️ 杰理 AC7923A 是异构芯片（自有 SDK + WL83 UBOOT USB 盘烧录），**代码零复用**。
-> 这里移植的是**功能形态**，不是源码。而杰理那版本身又是
-> [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 的下游移植。
+- 开机直接显示首页，不接入开机动画。
+- 唤醒词使用默认 **“你好小智”**（WakeNet9）；也可点击首页 AI 图标开始聆听。
+- 表情恢复自历史 `xiaozhi-p4c5` 分支的 **21 种 Twemoji64**，随云端情绪消息切换；不使用文字占位。
+- 同一轮回答的多个句子合并在一个气泡中，历史最多保留 40 条。
+- 语音唤醒自动切到对话页，活动会话不会因没有触摸而被待机时钟遮挡；会话结束返回首页。
+- **不移植蓝牙音响播放**、蓝牙扫描/配对、杰理旋钮和品牌 GIF。
 
-## 目录结构
+详细来源、适配边界与测试说明见 [界面移植说明](main/ui/README.md)。
+
+## 目录与入口
 
 | 目录 | 作用 |
-| :--- | :--- |
-| `main/ui/shell/` | 🖥️ 主屏外壳：状态栏 + 表情 + 聊天气泡 + 待机层切换 |
-| `main/ui/flip_clock/` | 🕰️ 待机全屏翻页时钟 |
-| `main/features/ai_chat/` | 💡 小智核心：协议 / 音频引擎 / MQTT / OTA / 设置 / 系统 |
-| `main/services/` | Wi-Fi 扫描连接、配网 NVS、天气、SNTP |
-| `main/app/` | 板级显示、素材、极简运行时（LVGL 锁 + 定时器） |
-| `main/*_lcd.c/.h` | 面板描述表（本工程原有多屏架构，见下文） |
-| `assets/ui/` | ARGB8888 素材（6 天气图标 + 4 WiFi 图标） |
-| `tools/gen_static_images.py` | 由 `assets/ui/` 生成图片 C 源文件 |
+| --- | --- |
+| `main/main.c` | 初始化、回调消息队列、网络/音频/配置工作任务 |
+| `main/ui/clock_home/` | 从 XL 移植的翻页时钟、月历、天气和控制菜单 |
+| `main/ui/shell/` | 小智对话页、聊天记录与首页切换 |
+| `main/ui/emoji/` | 历史分支同源 Twemoji64 素材与情绪查表 |
+| `main/ui/provision/xz_provision.c` | 当前配网叠加层 |
+| `main/features/ai_chat/` | 小智 MQTT 协议、服务配置、音频编解码、WakeNet 唤醒 |
+| `main/services/` | Wi-Fi、NVS 配网存储、天气与万年历、SNTP |
+| `main/app/` | 板级显示、素材、LVGL 运行时 |
+| `main/lcd_panel_select.h` | 当前选择 AXS15260 6.2 寸面板 |
+| `tools/tests/xl_ui_host_test.py` | 真实 LVGL 源码的离屏布局及交互回归 |
 
-## 相对旧「桌搭」形态的变化
+## 启动与验证
 
-旧形态是 7 图标轮播主页 + 8 个独立页面（游戏大厅 / 2048 / 小恐龙 / 打砖块 /
-股票查看器 / 音乐频谱 / USB 副屏），配一整套页面目录 + 切换状态机 + 按页任务托管。
-框架过重，已整体废弃（历史仍在 git 里，见 `7c22f37` 及更早）。
+1. 初始化 NVS，恢复主题、音量和亮度。
+2. 释放 C5 的 BOOT strap，再显式启动 ESP-Hosted SDIO。
+3. 初始化显示/触摸，构建首页，首帧完成后开启背光。
+4. 工作任务连接已保存的 Wi-Fi；获得 IP 后启动 SNTP、天气服务与小智。
+5. 网络和音频回调投递消息，LVGL 定时器统一更新界面；界面操作交给工作任务处理。
 
-| | 旧（桌搭） | 新（小智） |
-| :--- | ---: | ---: |
-| 固件大小 | 10.15 MB | **3.55 MB** |
-| ota_0 余量 | 26% | **73%** |
-| 开机到点亮 | 7024 ms | **2085 ms** |
-| 首帧渲染 | 255 ms | **59 ms** |
-| 图片素材 | 4.2 MB / 21 张 | **0.08 MB / 10 张** |
-
-删除：`games/`、`ui/home`、`ui/stock`、`ui/game_menu`、`features/secondary_display`、
-`features/audio_spectrum`、`tusb/`、`app_page_catalog/task_manager/screen/nav_button`。
-`app_page_runtime` 从整套页面生命周期机器缩成「LVGL 锁 + 定时器 + 兼容空实现」。
-
-## 启动流程（`main/main.c`）
-
-1. `app_nvs_init()`
-2. `app_hosted_wifi_init()` —— 先释放 C5 的 BOOT strap（P4 IO53=1），再 `esp_hosted_init()`
-3. `board_display_init()` —— 面板描述表上电 → PWM 接管背光并熄灭 → LVGL 接入 → 挂触摸
-4. `xz_shell_create()` 建主屏，`lv_refr_now()` 刷出首帧
-5. 首帧完成后才点亮背光，避免开机白屏
-
-## 待接线（当前为骨架）
-
-主屏外壳、待机翻页时钟、小智核心三者已各自就位并能编译运行，但**尚未互相接线**：
-
-- 小智会话状态 → `xz_shell_set_state()` / `xz_shell_set_emotion()`
-- 小智对话内容 → `xz_shell_add_message()`
-- SNTP / 天气 / 万年历 → 状态栏时钟与待机时钟
-- 配网页（`main/ui/provision/`）需按叠加层重做，当前**不参与编译**
-- 云端 OTA（`components/cloud_ota/`）当前**不参与编译**
+本轮移植已完成 ESP-IDF 5.5.4 构建和 LVGL 9.5 离屏回归。
+最新产物是 `build/p4_6_2in_xiaozhi.bin`；实际大小以最终构建日志为准。
+2026-09-09 已通过 COM107 烧录，六个分区哈希校验通过；启动日志确认首页创建、背光开启、Wi-Fi 联网、SNTP 校时、MQTT 连接及默认唤醒监听就绪。实际语音触发、TTS 听感与屏幕观感仍需现场确认。
+旧桌搭多页面框架已经停用，历史实现保留在 Git 中。
 
 ## 面板层：多屏描述表（本工程原有架构）
 
@@ -99,7 +81,7 @@ AC7923AF 上的实现）：一块常驻主屏 + 待机翻页时钟层，没有�
 | `main/ui_piano.c/.h` + `main/piano_audio.c/.h` | 条形屏桌面钢琴 UI + ES8389 实时合成发声（`LVGL_APP_PIANO` 开关） |
 | `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`；仅 `LVGL_DEMO_BENCHMARK`/`LVGL_APP_PIANO` 两个应用级开关，无面板相关 `#if` |
 | `main/lcd_panel_select.h` | 用 `#define LCD_PANEL_ACTIVE lcd_panel_xxx` 选当前屏 |
-| `main/main.c` | **本分支已换成桌搭应用入口**；demo 版的「配 6 个信号 → `pd->lcd_init` → `lvgl_start`」流程见 `mipi_lcd` 分支 |
+| `main/main.c` | **本分支已换成小智应用入口**；demo 版的「配 6 个信号 → `pd->lcd_init` → `lvgl_start`」流程见 `mipi_lcd` 分支 |
 
 ### 换屏 / 加新屏
 
@@ -169,7 +151,7 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 
 ## BOOT 键横竖屏切换
 
-> ⚠️ 本分支不编译 `rotate_key.c`：桌搭固定横屏。以下说明沿用自 `mipi_lcd` 分支。
+> ⚠️ 本分支不编译 `rotate_key.c`：小智固定横屏。以下说明沿用自 `mipi_lcd` 分支。
 
 `main/rotate_key.c`（GPIO35）：按一次在横竖屏间切换，面板无关，所有屏生效。按物理长宽判定方向（物理竖屏时 0° 为竖、90° 为横），初始方向沿用面板描述的 `init_rotation`。中断只发通知，消抖与 LVGL 操作在任务里做（`lvgl_port_lock` 内），长按不连续翻转。**只在 0°/90° 之间切**：180°/270° 依赖 PPA 整块翻转，而 `esp_lvgl_port` 在 PPA 失败时会静默回退未旋转原图，表现为"设了却没反应"。
 
@@ -241,4 +223,4 @@ I lvgl: 📊 基准配置 | 缓冲 245760 px ×2 | RGB565 | dma=0 spiram=1 | dir
 > `CONFIG_LV_USE_PERF_MONITOR=y` 会在屏幕右下角常驻 FPS/CPU 悬浮层——**跑日常 widgets demo 时也会显示**，不需要就把它和 `LV_USE_SYSMON` 关掉。`CONFIG_LV_USE_DEMO_BENCHMARK=y` 会让固件固定增大约 70KB（当前分区仍余 72%），不跑基准可关闭。
 
 > 日志默认走 USB-JTAG（删 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` 可回到 UART 控制台）。
-> ESP-Hosted WiFi 相关代码在 `main`/`p4-hosted-wifi-scan` 分支，本分支已移除。
+> 当前分支通过 `app_hosted_wifi_init()` 启动 ESP-Hosted，使用 ESP32-C5 提供 Wi-Fi；没有接入蓝牙音响功能。

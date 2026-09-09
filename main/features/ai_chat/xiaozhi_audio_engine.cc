@@ -296,7 +296,7 @@ class AudioEngine::Codec {
       };
       ret = esp_codec_dev_open(output_dev_, &fs);
       if (ret == ESP_CODEC_DEV_OK) {
-        ret = esp_codec_dev_set_out_vol(output_dev_, kOutputVolume);
+        ret = esp_codec_dev_set_out_vol(output_dev_, output_volume_);
       }
       if (ret == ESP_CODEC_DEV_OK) {
         SetPowerAmp(true);
@@ -314,6 +314,13 @@ class AudioEngine::Codec {
     tx_channel_enabled_ = enable;
     ESP_LOGI(TAG, "🔊 小智音频输出%s", enable ? "开启" : "关闭");
     return ESP_OK;
+  }
+
+  esp_err_t SetOutputVolume(int volume) {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    output_volume_ = volume;
+    if (!output_enabled_ || !output_dev_) return ESP_OK;
+    return esp_codec_dev_set_out_vol(output_dev_, volume) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
   }
 
   bool Read(std::vector<int16_t> &data) {
@@ -365,6 +372,7 @@ class AudioEngine::Codec {
   esp_codec_dev_handle_t input_dev_ = nullptr;
   bool input_enabled_ = false;
   bool output_enabled_ = false;
+  int output_volume_ = kOutputVolume;
   bool tx_channel_enabled_ = false;
   bool rx_channel_enabled_ = false;
   std::vector<int16_t> output_stereo_buffer_;
@@ -1593,6 +1601,11 @@ struct AudioEngine::Impl {
 AudioEngine::AudioEngine() : impl_(new Impl()) {}
 
 AudioEngine::~AudioEngine() { Stop(); }
+
+esp_err_t AudioEngine::SetOutputVolume(int volume) {
+  if (volume < 0 || volume > 100) return ESP_ERR_INVALID_ARG;
+  return impl_->codec ? impl_->codec->SetOutputVolume(volume) : ESP_ERR_INVALID_STATE;
+}
 
 esp_err_t AudioEngine::Start(MqttProtocol *protocol) {
   return impl_->Start(protocol);

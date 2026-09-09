@@ -27,6 +27,7 @@ class AudioEngine {
   void StopWakeDetection();
   void PushIncomingAudio(std::unique_ptr<AudioPacket> packet);
   bool IsStarted() const;
+  esp_err_t SetOutputVolume(int volume);
 
  private:
   class Codec;

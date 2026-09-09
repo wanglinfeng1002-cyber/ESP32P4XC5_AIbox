@@ -40,6 +40,7 @@ std::mutex s_mutex;
 std::unique_ptr<xiaozhi::MqttProtocol> s_protocol;
 std::unique_ptr<xiaozhi::AudioEngine> s_audio;
 std::string s_pending_wake_word;
+int s_output_volume = 70;
 
 esp_err_t EnsureProtocolLocked();
 esp_err_t EnsureAudioLocked();
@@ -99,6 +100,7 @@ void HandleIncomingJson(const cJSON *root) {
       EmitStatus("小智正在回答");
     } else if (cJSON_IsString(state) &&
                std::strcmp(state->valuestring, "stop") == 0) {
+      if (s_config.turn_end_cb) s_config.turn_end_cb(s_config.user_ctx);
       bool should_resume = false;
       {
         std::lock_guard<std::mutex> lock(s_mutex);
@@ -126,7 +128,8 @@ void HandleIncomingJson(const cJSON *root) {
   } else if (std::strcmp(type->valuestring, "llm") == 0) {
     cJSON *emotion = cJSON_GetObjectItem(root, "emotion");
     if (cJSON_IsString(emotion)) {
-      ESP_LOGI(TAG, "🧠 小智情绪状态: %s", emotion->valuestring);
+      if (s_config.emotion_cb) s_config.emotion_cb(emotion->valuestring, s_config.user_ctx);
+      ESP_LOGI(TAG, "小智情绪状态: %s", emotion->valuestring);
     }
   } else if (std::strcmp(type->valuestring, "alert") == 0) {
     cJSON *status = cJSON_GetObjectItem(root, "status");
@@ -181,6 +184,7 @@ esp_err_t EnsureProtocolLocked() {
             ESP_LOGI(TAG, "👋 小智服务端结束会话，请求返回主页");
             EmitStatus("小智已退下，正在返回主页");
             EmitExitRequest();
+            StartWakeDetectionFromEvent("服务端结束会话");
           } else {
             ESP_LOGI(TAG, "🛑 小智语音通道关闭，进入语音唤醒待机");
             EmitStatus("语音通道已关闭，语音唤醒待机");
@@ -221,6 +225,7 @@ esp_err_t EnsureAudioLocked() {
       return ret;
     }
   }
+  (void)s_audio->SetOutputVolume(s_output_volume);
   return ESP_OK;
 }
 
@@ -736,6 +741,13 @@ extern "C" void xiaozhi_chat_component_stop_async(void) {
 
 extern "C" bool xiaozhi_chat_component_is_running(void) {
   return s_running;
+}
+
+extern "C" esp_err_t xiaozhi_chat_component_set_volume(int volume) {
+  if (volume < 0 || volume > 100) return ESP_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lock(s_mutex);
+  s_output_volume = volume;
+  return s_audio ? s_audio->SetOutputVolume(volume) : ESP_OK;
 }
 
 extern "C" esp_err_t xiaozhi_chat_component_start_listening(void) {
