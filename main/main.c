@@ -1,11 +1,13 @@
 // -*- coding: utf-8 -*-
 /**
  * @file main.c
- * @brief ESP32-P4 6.2 寸桌搭应用入口
+ * @brief ESP32-P4 6.2 寸小智入口
  *
- * 从范例工程 esp32p4_6.2in_axs15260d 移植。屏幕上电、LVGL 接入和触摸挂载
- * 走本工程原有的面板描述表（改屏见 lcd_panel_select.h），板级封装在
- * main/app/board_display.c。
+ * 形态对齐杰理 AC7923AF_XiaoZhi_AXS15260D_6_2in（同一块 AXS15260D 1280x452 屏）：
+ * 一块常驻主屏（状态栏 + 表情 + 聊天气泡）+ 待机翻页时钟层。
+ *
+ * 屏幕上电、LVGL 接入和触摸挂载走本工程原有的面板描述表（改屏见
+ * lcd_panel_select.h），板级封装在 main/app/board_display.c。
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -13,42 +15,36 @@
 #include "app_assets.h"
 #include "app_init.h"
 #include "app_page_runtime.h"
-#include "app_ui.h"
-#include "app_ui_events.h"
 #include "board_display.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lvgl.h"
+#include "xz_shell.h"
 
 static const char *TAG = "main";
 
 void app_main(void) {
-  ESP_LOGI(TAG, "🚀 ESP32-P4 6.2 寸桌搭启动");
-  ESP_LOGI(TAG, "📋 设备固定横屏显示");
+  ESP_LOGI(TAG, "🚀 ESP32-P4 6.2 寸小智启动");
 
   ESP_ERROR_CHECK(app_nvs_init());
 
-  // 📡 Wi-Fi 走 C5（ESP-Hosted SDIO）。必须在建 UI 之前就绪：配网页初始化时
-  //    会直接调用 wifi_scanner_init()。没有 C5 时只是没网，不阻塞界面。
+  // 📡 Wi-Fi 走 C5（ESP-Hosted SDIO）。没有 C5 时只是没网，不阻塞界面。
   if (app_hosted_wifi_init() != ESP_OK) {
     ESP_LOGW(TAG, "⚠️ ESP-Hosted 未就绪，本次启动无 Wi-Fi 功能");
   }
 
   ESP_ERROR_CHECK(board_display_init());
+  app_page_runtime_init();
 
-  ESP_LOGI(TAG, "🎨 启动应用主界面...");
+  ESP_LOGI(TAG, "🎨 构建主屏...");
   bool ui_ready = false;
   if (app_page_runtime_lvgl_lock(1000)) {
-    esp_err_t asset_err = app_assets_init();
-    if (asset_err != ESP_OK) {
-      ESP_LOGE(TAG, "❌ 应用静态素材初始化失败: %s，请检查 C 数组素材是否完整",
-               esp_err_to_name(asset_err));
-    } else {
-      app_assets_warmup_game_fonts();
-      app_ui_init();
-      app_ui_events_init();
+    esp_err_t err = app_assets_init();
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "❌ 素材初始化失败: %s", esp_err_to_name(err));
+    } else if (xz_shell_create() == ESP_OK) {
       lv_refr_now(board_display_get_lvgl_display());
       ui_ready = true;
     }

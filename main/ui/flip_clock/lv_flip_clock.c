@@ -14,7 +14,6 @@
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "app_assets.h"
-#include "app_ui.h"
 #include "weather_service.h"
 
 LV_FONT_DECLARE(lv_font_segoeui_260);

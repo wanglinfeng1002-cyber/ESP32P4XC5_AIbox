@@ -1,86 +1,5 @@
 [
   {
-    "name": "blackgrand",
-    "file": "blackgrand.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 1280,
-    "h": 452,
-    "stride": 5120,
-    "size": 2314240
-  },
-  {
-    "name": "chart",
-    "file": "chart.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 260,
-    "h": 260,
-    "stride": 1040,
-    "size": 270400
-  },
-  {
-    "name": "device",
-    "file": "device.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 260,
-    "h": 260,
-    "stride": 1040,
-    "size": 270400
-  },
-  {
-    "name": "game",
-    "file": "game.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 260,
-    "h": 260,
-    "stride": 1040,
-    "size": 270400
-  },
-  {
-    "name": "game_2048",
-    "file": "game_2048.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 240,
-    "h": 240,
-    "stride": 960,
-    "size": 230400
-  },
-  {
-    "name": "message",
-    "file": "message.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 260,
-    "h": 260,
-    "stride": 1040,
-    "size": 270400
-  },
-  {
-    "name": "music",
-    "file": "music.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 260,
-    "h": 260,
-    "stride": 1040,
-    "size": 270400
-  },
-  {
-    "name": "settings",
-    "file": "settings.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 260,
-    "h": 260,
-    "stride": 1040,
-    "size": 270400
-  },
-  {
-    "name": "weather",
-    "file": "weather.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 260,
-    "h": 260,
-    "stride": 1040,
-    "size": 270400
-  },
-  {
     "name": "cloudy",
     "file": "cloudy.raw",
     "cf": "LV_COLOR_FORMAT_ARGB8888",
@@ -169,23 +88,5 @@
     "h": 36,
     "stride": 160,
     "size": 5760
-  },
-  {
-    "name": "game_dino",
-    "file": "game_dino.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 240,
-    "h": 240,
-    "stride": 960,
-    "size": 230400
-  },
-  {
-    "name": "game_breakout",
-    "file": "game_breakout.raw",
-    "cf": "LV_COLOR_FORMAT_ARGB8888",
-    "w": 240,
-    "h": 240,
-    "stride": 960,
-    "size": 230400
   }
 ]

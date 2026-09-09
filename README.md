@@ -1,99 +1,72 @@
-# ESP32-P4 6.2 寸桌搭
+# ESP32-P4 6.2 寸小智
 
-AIbox 板（ESP32-P4 + ESP32-C5）上的 6.2 寸 AXS15260 桌面伴侣固件：主页图标轮播、翻页时钟、股票查看器、游戏大厅（2048 / 小恐龙 / 打砖块）、小智 AI 对话、音乐频谱、USB 副屏、Wi-Fi 配网和天气。
+AIbox 板（ESP32-P4 + ESP32-C5）上的 6.2 寸 AXS15260D 小智 AI 对话固件。
 
-应用层从范例工程 `E:\ESP32P4\esp32p4_6.2in_axs15260d`（分支 `codex/lvgl8-port`）移植；屏幕上电、LVGL 接入和触摸挂载仍走本工程原有的**面板描述表**，所以换屏只改 `main/lcd_panel_select.h`。
+形态对齐杰理 **`AC7923AF_XiaoZhi_AXS15260D_6_2in`**（同一块 1280×452 屏在杰理
+AC7923AF 上的实现）：一块常驻主屏 + 待机翻页时钟层，没有页面切换框架。
+
+```
+┌────────────────────────────────────────────────┐
+│ 状态栏：左=待机中/聆听中/回答中   右=WiFi + HH:MM  │  44px
+├──────────────┬─────────────────────────────────┤
+│ 表情面板      │ 聊天记录（微信风格气泡，可滚动）    │  408px
+│  408px       │            872px                │
+└──────────────┴─────────────────────────────────┘
+待机时整屏切换到翻页时钟（天气 / 万年历），触摸任意处唤醒
+```
+
+> ⚠️ 杰理 AC7923A 是异构芯片（自有 SDK + WL83 UBOOT USB 盘烧录），**代码零复用**。
+> 这里移植的是**功能形态**，不是源码。而杰理那版本身又是
+> [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 的下游移植。
 
 ## 目录结构
 
 | 目录 | 作用 |
 | :--- | :--- |
-| `main/app/` | 应用框架：板级显示、素材、页面注册/运行时/任务调度、导航按钮 |
-| `main/ui/` | 页面 UI：主页、配网、翻页时钟、股票、游戏大厅 |
-| `main/games/` | 2048 / Dino Run / Block Breaker |
-| `main/features/` | 小智 AI 对话（esp-sr 唤醒 + MQTT）、音乐频谱、USB 副屏 |
-| `main/services/` | Wi-Fi 扫描连接、配网信息 NVS、天气、SNTP |
-| `main/drivers/` | SD 卡扫描 |
-| `main/tusb/` | TinyUSB 描述符与配置（USB 副屏用） |
-| `main/*_lcd.c/.h` | 面板描述表（本工程原有的多屏架构，见下文） |
-| `main/cmake/*.cmake` | 分组源码清单，`main/CMakeLists.txt` 汇总 |
-| `assets/ui/` | ARGB8888 图片素材原图 + `manifest.json` |
-| `assets/app_font_dingtalk_20.bin` | 独立烧录到 `app_assets` 分区的字体素材 |
-| `tools/gen_static_images.py` | 由 `assets/ui/` 生成 `main/app/generated_assets/app_static_images.c` |
+| `main/ui/shell/` | 🖥️ 主屏外壳：状态栏 + 表情 + 聊天气泡 + 待机层切换 |
+| `main/ui/flip_clock/` | 🕰️ 待机全屏翻页时钟 |
+| `main/features/ai_chat/` | 💡 小智核心：协议 / 音频引擎 / MQTT / OTA / 设置 / 系统 |
+| `main/services/` | Wi-Fi 扫描连接、配网 NVS、天气、SNTP |
+| `main/app/` | 板级显示、素材、极简运行时（LVGL 锁 + 定时器） |
+| `main/*_lcd.c/.h` | 面板描述表（本工程原有多屏架构，见下文） |
+| `assets/ui/` | ARGB8888 素材（6 天气图标 + 4 WiFi 图标） |
+| `tools/gen_static_images.py` | 由 `assets/ui/` 生成图片 C 源文件 |
+
+## 相对旧「桌搭」形态的变化
+
+旧形态是 7 图标轮播主页 + 8 个独立页面（游戏大厅 / 2048 / 小恐龙 / 打砖块 /
+股票查看器 / 音乐频谱 / USB 副屏），配一整套页面目录 + 切换状态机 + 按页任务托管。
+框架过重，已整体废弃（历史仍在 git 里，见 `7c22f37` 及更早）。
+
+| | 旧（桌搭） | 新（小智） |
+| :--- | ---: | ---: |
+| 固件大小 | 10.15 MB | **3.55 MB** |
+| ota_0 余量 | 26% | **73%** |
+| 开机到点亮 | 7024 ms | **2085 ms** |
+| 首帧渲染 | 255 ms | **59 ms** |
+| 图片素材 | 4.2 MB / 21 张 | **0.08 MB / 10 张** |
+
+删除：`games/`、`ui/home`、`ui/stock`、`ui/game_menu`、`features/secondary_display`、
+`features/audio_spectrum`、`tusb/`、`app_page_catalog/task_manager/screen/nav_button`。
+`app_page_runtime` 从整套页面生命周期机器缩成「LVGL 锁 + 定时器 + 兼容空实现」。
 
 ## 启动流程（`main/main.c`）
 
-1. `app_nvs_init()` —— NVS。
-2. `app_hosted_wifi_init()` —— **先释放 C5 的 BOOT strap（P4 IO53=1），再 `esp_hosted_init()`**。失败只警告，不挡界面。
-3. `board_display_init()` —— 面板描述表上电 → PWM 接管背光并熄灭 → `esp_lvgl_port` 接入显示 → 挂触摸。
-4. 建 UI（素材、主页、事件），`lv_refr_now()` 刷出首帧。
-5. 首帧完成后才 `board_display_backlight_set(100)` 点亮背光，避免开机白屏。
+1. `app_nvs_init()`
+2. `app_hosted_wifi_init()` —— 先释放 C5 的 BOOT strap（P4 IO53=1），再 `esp_hosted_init()`
+3. `board_display_init()` —— 面板描述表上电 → PWM 接管背光并熄灭 → LVGL 接入 → 挂触摸
+4. `xz_shell_create()` 建主屏，`lv_refr_now()` 刷出首帧
+5. 首帧完成后才点亮背光，避免开机白屏
 
-## Wi-Fi：P4 host + C5 从片（ESP-Hosted）
+## 待接线（当前为骨架）
 
-引脚与配置和本仓库 `main` 分支（实测跑通的扫描固件）一致：SDIO `CMD=19 CLK=18 D0=14 D1=15 D2=16 D3=17`，C5 复位 `IO54`，40MHz 4-bit。
+主屏外壳、待机翻页时钟、小智核心三者已各自就位并能编译运行，但**尚未互相接线**：
 
-⚠️ **本板 C5 的下载 Strap（C5 GPIO28）由 P4 IO53 控制，必须在 hosted 复位从片之前拉高**，否则 C5 停在下载模式、Wi-Fi 直接不通。因此：
-
-- 根 `CMakeLists.txt` 移除了 `esp_hosted` 的自动构造入口 `port_esp_hosted_host_init.c`（它会在 `app_main` 之前抢先初始化传输层）；
-- 改由 `main/app/app_init.c` 的 `app_hosted_wifi_init()` 先拉高 IO53，再显式 `esp_hosted_init()`。
-
-C5 空片请先经 U14 排针用 UART 烧录 ESP-Hosted-MCU Slave 2.12.9 的 `network_adapter`，本分支不带 SDIO 首刷。
-
-## 音频：ES8389（与范例工程不同）
-
-范例板是 **ES8311（出）+ ES7210 四麦阵列（入，TDM 4 slot）**；AIbox 板是**单颗 ES8389 双工**。已按本板重新接线：
-
-| 信号 | P4 GPIO | 说明 |
-| :--- | :--- | :--- |
-| I2S BCLK / WS | IO12 / IO10 | P4 出时钟，codec 作从机 |
-| I2S DOUT / DIN | IO9 / IO11 | DOUT→功放，DIN←麦克风 |
-| I2S MCLK | **未连线** | codec 从 BCLK/LRCK 派生，`use_mclk=false` |
-| codec I2C SDA / SCL | IO7 / IO8 | I2C1，ES8389 地址 `0x20` |
-| PA_CTRL | **IO31** | 高有效，由应用在 codec open 成功后拉高 |
-
-> ⚠️ 范例把功放使能放在 **GPIO53**，而本板 GPIO53 是 C5 的 BOOT 释放脚。直接照搬会同时毁掉声音和 Wi-Fi，已改为 IO31。
-
-其余同步改动：I2S 收发都用 STD 立体声（不再是 TDM 四 slot）；采样率 24k → **16k**（本板无 MCLK 时实测通过的速率）；输入固定取 ch0 麦克风（ch1 是 DAC 回采参考，"取最响通道"会在播放时把 TTS 当成输入导致自唤醒）；单声道解码结果在写入前复制成左右声道。
-
-## 分区与素材（16MB Flash）
-
-| 分区 | 偏移 | 大小 | 内容 |
-| :--- | :--- | :--- | :--- |
-| `nvs` | 0x9000 | 24K | 配网信息、自选股 |
-| `otadata` | 0xf000 | 8K | |
-| `phy_init` | 0x11000 | 4K | |
-| `model` | 0x12000 | 952K | esp-sr 唤醒词模型（`CONFIG_MODEL_IN_FLASH=y`） |
-| `ota_0` | 0x100000 | 13M | 应用（约 10MB，内嵌图片和中文字体） |
-| `app_assets` | 0xE00000 | 2M | 字体素材 SPIFFS，运行时挂在 `/app_assets` |
-
-图片素材以 ARGB8888 C 数组编译进固件（约 4.8MB）。改图流程：换掉 `assets/ui/*.raw` 与 `manifest.json`，再跑
-
-```bash
-python tools/gen_static_images.py
-```
-
-## 从范例工程移植时改了什么
-
-| 项 | 范例工程 | 本分支 |
-| :--- | :--- | :--- |
-| LVGL | 8.4（`lvgl8_compat.h` 把 LVGL9 命名映射回 8） | **9.5**，兼容层整体被 `#if` 关掉，等于空操作 |
-| 图片素材 | LVGL8 `TRUE_COLOR_ALPHA`（RGB565+A，3B/px） | **ARGB8888**（4B/px），从范例仓库 `e137e72^` 取回原始素材重新生成，无 565 round-trip 损失 |
-| 显示接入 | `board_display.c` 里写死 DSI 建总线 + 面板初始化 | 走本工程面板描述表，`board_display.c` 只做背光 / 直刷锁 / 性能统计 |
-| 屏幕引脚 | RST=24 BL=29 TP=26·27·28·25 | AIbox：RST=26 BL=30 TP=28·29·27（TP 复位与 LCD 共用） |
-| Wi-Fi 从片 | ESP32-C6 | **ESP32-C5**，且需先释放 IO53 |
-| 音频 | ES8311 + ES7210 | **ES8389**（见上） |
-| 背光 | 自己 LEDC，初始化即为 0 | 面板描述表初始化末尾会点亮，`board_display` 随后立刻用 LEDC 接管并熄灭 |
-
-未移植：`components/eezui`（53MB 生成代码，范例固件已不再链接它）。
-
-## 未上板验证的部分
-
-代码已编译通过（`p4_6_2in_desk_setup.bin` 约 10MB，ota_0 余量 23%），但**尚未在实机上跑过**。风险最高的三处：
-
-1. **音频链路**——ES8389 的接线、采样率和声道数按本板 `xiaozhi-p4c5` 分支的实现对齐，但小智对话/频谱页在本分支未实测。
-2. **LVGL 8→9 的视觉差异**——范例在 LVGL8 上做过 20 多个"对齐"修复（翻页时钟卡片尺寸/动画节奏、主页图标位置等），这些是针对 LVGL8 渲染差异调的，在 LVGL9 上可能需要重调。
-3. **Wi-Fi**——依赖 C5 已烧录 `network_adapter`。
+- 小智会话状态 → `xz_shell_set_state()` / `xz_shell_set_emotion()`
+- 小智对话内容 → `xz_shell_add_message()`
+- SNTP / 天气 / 万年历 → 状态栏时钟与待机时钟
+- 配网页（`main/ui/provision/`）需按叠加层重做，当前**不参与编译**
+- 云端 OTA（`components/cloud_ota/`）当前**不参与编译**
 
 ## 面板层：多屏描述表（本工程原有架构）
 

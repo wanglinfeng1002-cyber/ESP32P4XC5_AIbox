@@ -23,8 +23,5 @@ dependencies:
   espressif/esp_audio_effects: "~1.2.1"
   espressif/esp-sr: "~2.3.0"
 
-  # ---- USB 副屏 ----
-  espressif/tinyusb: "*"
-
   idf:
     version: ">=5.5"

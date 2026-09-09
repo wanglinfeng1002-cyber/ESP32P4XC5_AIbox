@@ -1,24 +1,12 @@
 # -*- coding: utf-8 -*-
-# 🎨 页面 UI 源码
+# 🎨 UI 源码：小智形态是一块常驻主屏 + 待机翻页时钟层，没有页面切换框架
 set(UI_SRCS
-    "ui/home/app_ui.c"
-    "ui/home/app_ui_events.c"
-    "ui/home/home_icon_nav.c"
-    "ui/home/home_weather.c"
-    "ui/provision/provision_page.c"
+    "ui/shell/xz_shell.c"
     "ui/flip_clock/lv_flip_clock.c"
     "ui/flip_clock/fonts/lv_font_segoeui_260.c"
     "ui/flip_clock/fonts/lv_font_alimama_20.c"
-    "ui/flip_clock/fonts/lv_font_bebas_320.c"
-    "ui/stock/ui_stock_viewer.c"
-    "ui/stock/stock_api.c"
-    "ui/stock/stock_store.c"
-    "ui/stock/kline_cache.c"
-    "ui/game_menu/lv_main_menu.c")
+    "ui/flip_clock/fonts/lv_font_bebas_320.c")
 
 list(APPEND APP_INCLUDE_DIRS
-    "ui/home"
-    "ui/provision"
-    "ui/flip_clock"
-    "ui/stock"
-    "ui/game_menu")
+    "ui/shell"
+    "ui/flip_clock")
