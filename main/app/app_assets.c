@@ -50,6 +50,28 @@ static esp_err_t mount_app_assets_fs(void) {
   return ESP_OK;
 }
 
+#if LVGL_VERSION_MAJOR >= 9
+// ⚠️ LVGL9 的 lv_font_get_glyph_bitmap() 会把 A8 位图写进调用方提供的 draw_buf，
+//    且内部第一句就是 draw_buf->data，传 NULL 直接 Load access fault
+//    （lv_draw_buf_t::data 偏移 0x10，panic 的 MTVAL 就是 0x10）。
+//    范例工程跑 LVGL8，这条分支从未被编译过，所以带着这个空指针一路留到这里。
+//    lv_font_get_glyph_bitmap() 内部会强制把 req_raw_bitmap 清零，
+//    所以拿不到"不需要缓冲的原始位图"，必须真给一块。
+static bool glyph_bitmap_readable(lv_font_glyph_dsc_t *dsc) {
+  if (dsc->box_w == 0 || dsc->box_h == 0) {
+    return true;  // 空格一类字形本就没有位图，不算缺失
+  }
+  lv_draw_buf_t *buf =
+      lv_draw_buf_create(dsc->box_w, dsc->box_h, LV_COLOR_FORMAT_A8, 0);
+  if (!buf) {
+    return false;
+  }
+  const bool ok = lv_font_get_glyph_bitmap(dsc, buf) != NULL;
+  lv_draw_buf_destroy(buf);
+  return ok;
+}
+#endif
+
 static void verify_home_font_glyphs(void) {
   static const uint32_t required_codepoints[] = {
       0x526F, 0x5C4F, 0x97F3, 0x4E50, 0x804A, 0x5929, 0x65F6,
@@ -70,8 +92,7 @@ static void verify_home_font_glyphs(void) {
       continue;
     }
 #if LVGL_VERSION_MAJOR >= 9
-    const void *bitmap = lv_font_get_glyph_bitmap(&dsc, NULL);
-    if (!bitmap) {
+    if (!glyph_bitmap_readable(&dsc)) {
       bitmap_missing++;
       ESP_LOGW(TAG, "⚠️ 主页 25px 字体位图不可读: U+%04X",
                (unsigned)required_codepoints[i]);
@@ -214,7 +235,7 @@ static void warmup_font_text(const lv_font_t *font, const char *text) {
     if (lv_font_get_glyph_dsc(font, &dsc, letter, next)) {
       (void)lv_font_get_glyph_width(font, letter, next);
 #if LVGL_VERSION_MAJOR >= 9
-      (void)lv_font_get_glyph_bitmap(&dsc, NULL);
+      (void)glyph_bitmap_readable(&dsc);
       lv_font_glyph_release_draw_data(&dsc);
 #else
       (void)lv_font_get_glyph_bitmap(font, letter);
