@@ -126,6 +126,19 @@ void ui_flip_clock_create(lv_obj_t * parent);
  * @brief 🎨 切换到下一个主题配色 (循环切换)
  * @note 需要在持有 LVGL 锁的状态下调用
  */
+// 🎨 主屏配色跟随时钟主题：杰理版的 xz_ui_apply_theme 就是靠这个把状态栏、
+//    文字和聊天气泡与时钟主题统一起来的，否则切主题后新旧配色会割裂。
+typedef struct {
+    lv_color_t bg;        // 屏幕/表情区底色
+    lv_color_t surface2;  // 状态栏底色
+    lv_color_t accent;    // 状态文本、待机大时钟
+    lv_color_t subtext;   // 次要文字（状态栏时钟等）
+} flip_theme_colors_t;
+
+void ui_flip_clock_get_theme_colors(flip_theme_colors_t *out);
+// 主题切换时回调，用于让主屏跟着换色
+void ui_flip_clock_set_theme_changed_cb(void (*cb)(void));
+
 void ui_flip_clock_next_theme(void);
 
 /**

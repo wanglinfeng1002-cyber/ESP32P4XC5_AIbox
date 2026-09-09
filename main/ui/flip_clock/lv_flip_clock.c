@@ -108,6 +108,21 @@ static const clk_theme_t s_themes[] = {
 
 #define THEME_COUNT (sizeof(s_themes) / sizeof(s_themes[0]))
 static int s_theme_idx = 0;  // 当前主题索引
+static void (*s_theme_changed_cb)(void);
+
+void ui_flip_clock_set_theme_changed_cb(void (*cb)(void)) { s_theme_changed_cb = cb; }
+
+// 本工程主题表的字段是按时钟卡片设计的，这里映射成主屏需要的四个语义色：
+//   card_bot 是卡片暗面，正好当状态栏这类"表面"；highlight 是强调色；date 是次要文字色。
+void ui_flip_clock_get_theme_colors(flip_theme_colors_t *out)
+{
+    if (!out) return;
+    const clk_theme_t *t = &s_themes[s_theme_idx];
+    out->bg       = t->bg;
+    out->surface2 = t->card_bot;
+    out->accent   = t->highlight;
+    out->subtext  = t->date;
+}
 
 // ============================================================================
 // 💾 NVS 配置存储
@@ -1699,6 +1714,11 @@ void ui_flip_clock_next_theme(void) {
     }
     // ⚠️ Bug Fix: NVS 写操作已移至 ui_flip_clock_save_theme()，
     //             由调用方在释放 LVGL 锁后调用，避免阻塞渲染任务
+    // 🎨 主屏（状态栏/文字/气泡）跟着一起换，否则切主题后新旧配色割裂
+    if (s_theme_changed_cb) {
+        s_theme_changed_cb();
+    }
+
 }
 
 void ui_flip_clock_save_theme(void) {
