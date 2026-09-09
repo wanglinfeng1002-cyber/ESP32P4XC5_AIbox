@@ -120,12 +120,12 @@ static lv_obj_t *create_image(lv_obj_t *parent, int32_t x, int32_t y,
   return obj;
 }
 
-#if LVGL_VERSION_MAJOR == 8
-// LVGL8 没有 lv_image_set_scale，图标缩放要自己算目标尺寸；LVGL9 用不到
+// 按 256=1.0 的比例换算目标尺寸（LVGL8 实时算，LVGL9 用来定缓存位图大小）
 static int32_t scale_coord(int32_t value, int32_t scale) {
   return (value * scale + LV_SCALE_NONE / 2) / LV_SCALE_NONE;
 }
 
+#if LVGL_VERSION_MAJOR == 8
 static const lv_image_dsc_t *unwrap_cached_home_icon_source(
     const lv_image_dsc_t *src) {
   for (size_t i = 0; i < HOME_ICON_SCALE_CACHE_MAX; i++) {
@@ -271,6 +271,161 @@ static bool apply_scaled_home_icon(home_icon_geometry_t *geometry,
 }
 #endif
 
+#if LVGL_VERSION_MAJOR >= 9
+// ⚡ LVGL9 图标缩放缓存
+//
+// 主页 6 个侧边图标的缩放比是编译期常量（见 s_home_icon_geometries），但原实现
+// 用 lv_obj_set_style_transform_scale_x/y 做实时变换，等于每次重绘都对 260x260
+// 的 ARGB8888 做一遍软件仿射：每个目标像素要从 PSRAM 随机读 4 个源像素，缓存
+// 基本失效。实测一次轮播滑动要 250~256ms（6 张 ≈ 41ms/张 ≈ 0.9us/像素）。
+//
+// 这里把每个（原图, 缩放比）组合用 LVGL 自己的绘制管线离屏渲染一次并缓存，
+// 之后滑动只是换个已经缩好的位图指针，变换关掉（LV_SCALE_NONE），退化成普通
+// 带 alpha 的位图拷贝。用 LVGL 自己的管线而不是自己写最近邻，是为了保证画质
+// 与实时变换逐像素一致。
+//
+// 缓存懒填充：第一轮转完 7 个图标后全部命中，之后稳定。
+#define HOME_ICON_SCALE_CACHE_MAX 42
+
+typedef struct {
+  bool used;
+  const lv_image_dsc_t *source;
+  int32_t scale_x;
+  int32_t scale_y;
+  lv_draw_buf_t *buf;
+  lv_image_dsc_t scaled;
+} home_icon_scale_cache_t;
+
+static home_icon_scale_cache_t s_home_icon_scale_cache[HOME_ICON_SCALE_CACHE_MAX];
+// 离屏渲染用的 canvas，挂在一个永不加载的 screen 上，不会被绘制
+static lv_obj_t *s_home_icon_scale_canvas = NULL;
+
+// 传进来的可能已经是缓存里的缩放图，换回原图再查表
+static const lv_image_dsc_t *unwrap_cached_home_icon_source(
+    const lv_image_dsc_t *src) {
+  if (!src) {
+    return NULL;
+  }
+  for (size_t i = 0; i < HOME_ICON_SCALE_CACHE_MAX; i++) {
+    if (s_home_icon_scale_cache[i].used &&
+        src == &s_home_icon_scale_cache[i].scaled) {
+      return s_home_icon_scale_cache[i].source;
+    }
+  }
+  return src;
+}
+
+static home_icon_scale_cache_t *find_home_icon_cache(const lv_image_dsc_t *src,
+                                                     int32_t scale_x,
+                                                     int32_t scale_y) {
+  for (size_t i = 0; i < HOME_ICON_SCALE_CACHE_MAX; i++) {
+    home_icon_scale_cache_t *e = &s_home_icon_scale_cache[i];
+    if (e->used && e->source == src && e->scale_x == scale_x &&
+        e->scale_y == scale_y) {
+      return e;
+    }
+  }
+  return NULL;
+}
+
+static home_icon_scale_cache_t *alloc_home_icon_cache_slot(void) {
+  for (size_t i = 0; i < HOME_ICON_SCALE_CACHE_MAX; i++) {
+    if (!s_home_icon_scale_cache[i].used) {
+      return &s_home_icon_scale_cache[i];
+    }
+  }
+  return NULL;
+}
+
+// 用 LVGL 的绘制管线把 src 按 scale 渲染进 dst，画质与实时变换一致
+static bool render_scaled_home_icon(const lv_image_dsc_t *src, int32_t scale_x,
+                                    int32_t scale_y, lv_draw_buf_t *dst) {
+  if (!s_home_icon_scale_canvas) {
+    lv_obj_t *offscreen = lv_obj_create(NULL);  // 独立 screen，永不 load
+    if (!offscreen) {
+      return false;
+    }
+    s_home_icon_scale_canvas = lv_canvas_create(offscreen);
+    if (!s_home_icon_scale_canvas) {
+      return false;
+    }
+  }
+
+  lv_canvas_set_draw_buf(s_home_icon_scale_canvas, dst);
+  lv_canvas_fill_bg(s_home_icon_scale_canvas, lv_color_black(), LV_OPA_TRANSP);
+
+  lv_layer_t layer;
+  lv_canvas_init_layer(s_home_icon_scale_canvas, &layer);
+
+  lv_draw_image_dsc_t img_dsc;
+  lv_draw_image_dsc_init(&img_dsc);
+  img_dsc.src = src;
+  img_dsc.scale_x = scale_x;
+  img_dsc.scale_y = scale_y;
+  img_dsc.pivot.x = 0;
+  img_dsc.pivot.y = 0;
+
+  // coords 给原图尺寸，LVGL 以 pivot(0,0) 为原点按 scale 变换后落进 dst
+  lv_area_t coords = {0, 0, (int32_t)src->header.w - 1,
+                      (int32_t)src->header.h - 1};
+  lv_draw_image(&layer, &img_dsc, &coords);
+  lv_canvas_finish_layer(s_home_icon_scale_canvas, &layer);
+  return true;
+}
+
+static const lv_image_dsc_t *get_scaled_home_icon(const lv_image_dsc_t *src,
+                                                  int32_t scale_x,
+                                                  int32_t scale_y) {
+  src = unwrap_cached_home_icon_source(src);
+  if (!src || !src->data || src->header.w == 0 || src->header.h == 0) {
+    return src;
+  }
+  if (scale_x == LV_SCALE_NONE && scale_y == LV_SCALE_NONE) {
+    return src;  // 不缩放就直接用原图
+  }
+
+  home_icon_scale_cache_t *entry = find_home_icon_cache(src, scale_x, scale_y);
+  if (entry) {
+    return &entry->scaled;
+  }
+
+  entry = alloc_home_icon_cache_slot();
+  if (!entry) {
+    ESP_LOGW(TAG, "⚠️ 主页图标缩放缓存已满，回退实时变换");
+    return NULL;
+  }
+
+  const int32_t dst_w = scale_coord((int32_t)src->header.w, scale_x);
+  const int32_t dst_h = scale_coord((int32_t)src->header.h, scale_y);
+  if (dst_w <= 0 || dst_h <= 0) {
+    return NULL;
+  }
+
+  lv_draw_buf_t *buf =
+      lv_draw_buf_create(dst_w, dst_h, LV_COLOR_FORMAT_ARGB8888, 0);
+  if (!buf) {
+    ESP_LOGW(TAG, "⚠️ 主页图标缩放缓冲分配失败（%ldx%ld），回退实时变换",
+             (long)dst_w, (long)dst_h);
+    return NULL;
+  }
+  if (!render_scaled_home_icon(src, scale_x, scale_y, buf)) {
+    lv_draw_buf_destroy(buf);
+    return NULL;
+  }
+
+  entry->buf = buf;
+  entry->source = src;
+  entry->scale_x = scale_x;
+  entry->scale_y = scale_y;
+  lv_memzero(&entry->scaled, sizeof(entry->scaled));
+  entry->scaled.header = buf->header;
+  entry->scaled.data = buf->data;
+  entry->scaled.data_size = buf->data_size;
+  entry->used = true;
+  return &entry->scaled;
+}
+#endif  // LVGL_VERSION_MAJOR >= 9
+
 static void set_home_icon_geometry(home_icon_geometry_t *geometry) {
   if (!geometry || !geometry->image) {
     return;
@@ -297,9 +452,23 @@ static void set_home_icon_geometry(home_icon_geometry_t *geometry) {
   lv_img_set_pivot(obj, 0, 0);
   lv_img_set_zoom(obj, LV_IMG_ZOOM_NONE);
 #else
+  const lv_image_dsc_t *src =
+      unwrap_cached_home_icon_source((const lv_image_dsc_t *)lv_image_get_src(obj));
+  const lv_image_dsc_t *scaled =
+      get_scaled_home_icon(src, geometry->scale_x, geometry->scale_y);
+
   lv_obj_set_pos(obj, geometry->x, geometry->y);
-  lv_obj_set_style_transform_scale_x(obj, geometry->scale_x, LV_PART_MAIN);
-  lv_obj_set_style_transform_scale_y(obj, geometry->scale_y, LV_PART_MAIN);
+  if (scaled) {
+    // 已经是缩放好的位图，必须把实时变换关掉，否则会被二次缩放
+    lv_image_set_src(obj, scaled);
+    lv_obj_set_size(obj, scaled->header.w, scaled->header.h);
+    lv_obj_set_style_transform_scale_x(obj, LV_SCALE_NONE, LV_PART_MAIN);
+    lv_obj_set_style_transform_scale_y(obj, LV_SCALE_NONE, LV_PART_MAIN);
+  } else {
+    // 缓存不可用时退回原来的实时变换，行为与优化前一致
+    lv_obj_set_style_transform_scale_x(obj, geometry->scale_x, LV_PART_MAIN);
+    lv_obj_set_style_transform_scale_y(obj, geometry->scale_y, LV_PART_MAIN);
+  }
 #endif
 }
 
