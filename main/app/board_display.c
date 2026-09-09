@@ -71,6 +71,52 @@ typedef struct {
 static const char *s_perf_page_name = "boot";
 static display_perf_stats_t s_direct_frame_perf = {0};
 
+// ============================================================================
+// ⏱️ 单帧渲染耗时打点（调优用，稳定后置 0 关掉）
+//    打印每次实际重绘的耗时和失效面积，用来判断"整屏刷 vs 局部刷"的差距，
+//    以及图标缩放这类逐帧软件变换到底吃掉多少时间。
+// ============================================================================
+#ifndef BOARD_DISPLAY_PERF_LOG
+#define BOARD_DISPLAY_PERF_LOG 1
+#endif
+
+#if BOARD_DISPLAY_PERF_LOG
+static int64_t s_render_start_us = 0;
+static uint32_t s_inval_px = 0;
+static uint32_t s_inval_cnt = 0;
+
+static void on_invalidate_area(lv_event_t *e) {
+  const lv_area_t *a = lv_event_get_param(e);
+  if (!a) {
+    return;
+  }
+  s_inval_px += (uint32_t)lv_area_get_width(a) * (uint32_t)lv_area_get_height(a);
+  s_inval_cnt++;
+}
+
+static void on_render_start(lv_event_t *e) {
+  LV_UNUSED(e);
+  s_render_start_us = esp_timer_get_time();
+}
+
+static void on_render_ready(lv_event_t *e) {
+  LV_UNUSED(e);
+  if (s_render_start_us == 0) {
+    return;
+  }
+  const int64_t cost_us = esp_timer_get_time() - s_render_start_us;
+  s_render_start_us = 0;
+  ESP_LOGI(TAG, "⏱️ 渲染[%s]: %lld.%02llu ms | 失效 %lu px (%lu 块, 整屏的 %lu%%)",
+           s_perf_page_name, (long long)(cost_us / 1000),
+           (unsigned long long)((cost_us % 1000) / 10), (unsigned long)s_inval_px,
+           (unsigned long)s_inval_cnt,
+           (unsigned long)(s_inval_px * 100ULL /
+                           (LCD_PANEL_ACTIVE.h_res * LCD_PANEL_ACTIVE.v_res)));
+  s_inval_px = 0;
+  s_inval_cnt = 0;
+}
+#endif
+
 void board_display_perf_set_page(const char *page_name) {
   s_perf_page_name = (page_name && page_name[0]) ? page_name : "unknown";
 }
@@ -244,6 +290,13 @@ static esp_err_t lvgl_init(const lcd_panel_desc_t *pd) {
     lv_display_set_rotation(s_disp, pd->init_rotation);
     lvgl_port_unlock();
   }
+
+#if BOARD_DISPLAY_PERF_LOG
+  lv_display_add_event_cb(s_disp, on_invalidate_area, LV_EVENT_INVALIDATE_AREA, NULL);
+  lv_display_add_event_cb(s_disp, on_render_start, LV_EVENT_RENDER_START, NULL);
+  lv_display_add_event_cb(s_disp, on_render_ready, LV_EVENT_RENDER_READY, NULL);
+  ESP_LOGI(TAG, "⏱️ 单帧渲染打点已启用（BOARD_DISPLAY_PERF_LOG=1）");
+#endif
 
   ESP_LOGI(TAG, "🖥️ LVGL 逻辑分辨率 %lux%lu（旋转 %d°）",
            (unsigned long)lv_display_get_horizontal_resolution(s_disp),

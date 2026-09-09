@@ -83,11 +83,11 @@ void home_icon_nav_refresh(void) {
     set_slot(&slots[i], s_first_index + i);
   }
   app_ui_home_icon_apply_geometry();
-  // 🖥️ 图标切换会同时更新多张透明图片，整屏失效可减少分块刷新造成的轻微撕裂感。
-  lv_obj_t *screen = objects.main ? objects.main : lv_screen_active();
-  if (screen) {
-    lv_obj_invalidate(screen);
-  }
+  // ⚡ 这里原本整屏 lv_obj_invalidate(screen)，注释理由是"多张透明图片同时更新，
+  //    整屏刷可减少分块撕裂感"。但那是背景还带 alpha 时的顾虑——背景现在是不透明
+  //    RGB888（见 tools/gen_static_images.py），且 LVGL 在 set_src / set_pos /
+  //    transform_scale 变化时本就会自动失效旧区和新区，整屏刷属于纯粹放大重绘面积：
+  //    1280x452 全屏一帧要搬约 8.5MB PSRAM，而 DSI 常驻已占掉 81.6MB/s。
   if (!logged_once) {
     logged_once = true;
     for (int32_t i = 0; i < HOME_SLOT_COUNT; i++) {
