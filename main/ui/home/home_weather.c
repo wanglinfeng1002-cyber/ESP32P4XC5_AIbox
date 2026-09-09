@@ -102,18 +102,28 @@ static const char *weekday_from_tm(int tm_wday) {
   return weekdays[tm_wday];
 }
 
+// ⚡ 只在值真的变了时才写样式。
+//    本函数被每秒一次的 clock_tick_cb 无条件调用，而 lv_obj_set_style_* 不比较
+//    新旧值：即使字体没变也会 refresh_style + 标脏布局，级联下来主页待机时每秒
+//    要重绘约 25% 屏幕（实测 4.3~5.9ms / 149246 px / 18 块）。字体在
+//    app_assets_init() 之后不会再变，所以这里加一层比较，既保留"被改掉就恢复"
+//    的兜底语义，又让常态下零代价。
+static void set_text_font_if_changed(lv_obj_t *obj, const lv_font_t *font) {
+  if (!obj || !font) {
+    return;
+  }
+  if (lv_obj_get_style_text_font(obj, LV_PART_MAIN) == font) {
+    return;
+  }
+  lv_obj_set_style_text_font(obj, font, LV_PART_MAIN);
+}
+
 void home_weather_restore_status_fonts(void) {
-  if (objects.label2_time) {
-    lv_obj_set_style_text_font(objects.label2_time, app_assets_font_title_40(),
-                               LV_PART_MAIN);
-  }
-  if (objects.label2_temperature) {
-    lv_obj_set_style_text_font(objects.label2_temperature,
-                               app_assets_font_ui_25(), LV_PART_MAIN);
-  }
-  if (objects.label_week) {
-    lv_obj_set_style_text_font(objects.label_week, app_assets_font_ui_25(),
-                               LV_PART_MAIN);
+  set_text_font_if_changed(objects.label2_time, app_assets_font_title_40());
+  set_text_font_if_changed(objects.label2_temperature, app_assets_font_ui_25());
+  set_text_font_if_changed(objects.label_week, app_assets_font_ui_25());
+  if (objects.label_week &&
+      lv_obj_get_style_text_letter_space(objects.label_week, LV_PART_MAIN) != 0) {
     lv_obj_set_style_text_letter_space(objects.label_week, 0, LV_PART_MAIN);
   }
 }
