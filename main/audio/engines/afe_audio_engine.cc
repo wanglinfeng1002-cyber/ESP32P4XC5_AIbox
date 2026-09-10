@@ -134,7 +134,11 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
 
     afe_config->aec_init = codec_->input_reference();
     afe_config->aec_mode = AEC_MODE_VOIP_HIGH_PERF;
-    afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+    // ⚠️ 不用上游的 VERYAGGR：本板 ES8389 的参考通道（DAC2->ADC2 电回采）会渗入
+    //    约 2% 的麦克风信号（实测 mic峰值 4724 时 ref峰值 109，且比例稳定）。
+    //    NLP 开到最激进时，AEC 会把这部分相关分量当成回声，连近端人声一起压掉：
+    //    实测 AFE 输出比麦克风输入小 4~12 倍，WakeNet 根本触发不了。
+    afe_config->aec_nlp_level = AEC_NLP_LEVEL_NORMAL;
     afe_config->ns_init = false;
     afe_config->vad_init = kUseAfeForVoiceProcessing;
     afe_config->vad_mode = VAD_MODE_0;
@@ -191,12 +195,40 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
     return true;
 }
 
+// ── AFE 链路探针（定位「麦克风有信号但唤醒不触发」）────────────────────────
+// 每 2 秒一行：
+//   active/wake = AFE 是否激活、唤醒检测是否开启（都为 1 才会真正跑 WakeNet）
+//   drop        = Feed() 因为 AFE 未激活而丢弃的调用次数
+//   fed         = 真正喂进 afe_iface_->feed() 的 chunk 数
+//   fetch       = fetch_with_delay() 取回的帧数
+//   wn          = 交给 WakeNet 判断的帧数
+//   out峰值     = AFE 输出（AEC/NS 之后）的峰值，WakeNet 看到的就是这个
+// 定位完把 XZ_AFE_PROBE 改回 0。
+#define XZ_AFE_PROBE 1
+
+#if XZ_AFE_PROBE
+namespace {
+struct AfeProbe {
+    int64_t last_us = 0;
+    int drop = 0;
+    int fed = 0;
+    int fetch = 0;
+    int wn = 0;
+    int32_t out_peak = 0;
+};
+AfeProbe g_afe_probe;
+}  // namespace
+#endif
+
 void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     EventBits_t bits = xEventGroupGetBits(event_group_);
     if ((bits & kVoiceProcessingEnabled) && !kUseAfeForVoiceProcessing) {
         OutputRawAudio(data);
     }
     if (afe_data_ == nullptr || (bits & kAfeActive) == 0) {
+#if XZ_AFE_PROBE
+        g_afe_probe.drop++;
+#endif
         return;
     }
 
@@ -209,6 +241,9 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     while (input_buffer_.size() >= chunk_size) {
         afe_iface_->feed(afe_data_, input_buffer_.data());
         input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
+#if XZ_AFE_PROBE
+        g_afe_probe.fed++;
+#endif
     }
 }
 
@@ -374,6 +409,37 @@ void AfeAudioEngine::ProcessingTask() {
         }
 
         EventBits_t bits = xEventGroupGetBits(event_group_);
+#if XZ_AFE_PROBE
+        {
+            g_afe_probe.fetch++;
+            const int16_t* pcm = (const int16_t*)result->data;
+            const size_t n = result->data_size / sizeof(int16_t);
+            for (size_t i = 0; i < n; ++i) {
+                int32_t v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+                if (v > g_afe_probe.out_peak) {
+                    g_afe_probe.out_peak = v;
+                }
+            }
+            if (bits & kWakeWordEnabled) {
+                g_afe_probe.wn++;
+            }
+            const int64_t now = esp_timer_get_time();
+            if (g_afe_probe.last_us == 0) {
+                g_afe_probe.last_us = now;
+            } else if (now - g_afe_probe.last_us >= 2000000) {
+                ESP_LOGI(TAG, "AFE探针：active=%d wake=%d drop=%d fed=%d fetch=%d wn=%d out峰值=%d",
+                         (bits & kAfeActive) ? 1 : 0, (bits & kWakeWordEnabled) ? 1 : 0,
+                         g_afe_probe.drop, g_afe_probe.fed, g_afe_probe.fetch,
+                         g_afe_probe.wn, (int)g_afe_probe.out_peak);
+                g_afe_probe.last_us = now;
+                g_afe_probe.drop = 0;
+                g_afe_probe.fed = 0;
+                g_afe_probe.fetch = 0;
+                g_afe_probe.wn = 0;
+                g_afe_probe.out_peak = 0;
+            }
+        }
+#endif
         if (bits & kWakeWordEnabled) {
             HandleWakeWordResult(result);
         }
