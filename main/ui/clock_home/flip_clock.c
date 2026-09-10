@@ -986,12 +986,21 @@ static void flip_digit_set_val(flip_digit_t *d, int val, uint32_t delay_ms)
 static struct flip_clock *s_popup_owner;
 static lv_obj_t *s_popup, *s_popup_card, *s_popup_title, *s_popup_value, *s_popup_slider;
 static lv_obj_t *s_popup_close;
+/* 黄历弹窗：当前显示的是哪一天（y*10000+m*100+d），0 表示当前不是黄历弹窗；
+   异步取数回来时用它判断用户是不是已经切到别的日期/关掉弹窗了。
+   遮罩和卡片建一次就不动，结果回来只换 sub/body 这两块，省掉一次全屏重绘。 */
+static uint32_t s_almanac_key;
+static lv_obj_t *s_almanac_sub;
+static lv_obj_t *s_almanac_body;
 static lv_obj_t *s_theme_buttons[3];
 static lv_obj_t *s_last_btn_ico;
 static flip_action_t s_popup_kind;
 static weather_info_t s_last_weather;
 static calendar_info_t s_last_calendar;
 static void popup_close(void) {
+    s_almanac_sub = NULL;
+    s_almanac_body = NULL;
+    s_almanac_key = 0;
     if (s_popup) lv_obj_delete(s_popup);
     s_popup = s_popup_card = s_popup_title = s_popup_value = s_popup_slider = NULL;
     s_popup_close = NULL;
@@ -1092,29 +1101,19 @@ static void almanac_add_card(lv_obj_t *parent, int32_t x, int32_t y,
 
 static void popup_base(const char *title);
 
-/* 当前弹窗对应哪一天（y*10000+m*100+d），0 表示不是黄历弹窗。
-   异步取数回来时用它判断用户是不是已经切到别的日期/关掉弹窗了。 */
-static uint32_t s_almanac_key;
 #define ALM_KEY(y, m, d) ((uint32_t)(y) * 10000u + (uint32_t)(m) * 100u + (uint32_t)(d))
 
-/* cal 为 NULL 表示「正在取」，valid=false 表示「取不到」 */
-static void almanac_render(const calendar_info_t *cal) {
-    const int64_t build_start_us = esp_timer_get_time();
-    popup_base("黄历");
-    if (!s_popup_card) return;
-
-    /* 这个弹窗内容远多于音量条，单独铺满横屏 */
-    lv_obj_set_size(s_popup_card, ALM_CARD_W, ALM_CARD_H);
-    lv_obj_center(s_popup_card);
-    /* 1240x432 的卡片已经盖住 1280x452 的 96%，遮罩只剩 20px 的边框还看得见。
-       半透明遮罩要对整屏 578K 个 RGB888 像素做 alpha 混合，是这个弹窗弹出来
-       最慢的一步；这里换成不透明，观感几乎没差别，省掉一整轮全屏混合。 */
-    lv_obj_set_style_bg_opa(s_popup, LV_OPA_COVER, 0);
-
+/* 只重建内容区，遮罩和卡片保持不动。cal 为 NULL 表示「正在取」 */
+static void almanac_fill(const calendar_info_t *cal) {
+    if (!s_almanac_body || !s_almanac_sub) return;
+    const int64_t fill_start_us = esp_timer_get_time();
     const flip_theme_t *th = theme_at(s_theme_idx);
 
+    lv_obj_clean(s_almanac_body);
+
     if (!cal) {
-        lv_obj_t *hint = lv_label_create(s_popup_card);
+        lv_label_set_text(s_almanac_sub, "");
+        lv_obj_t *hint = lv_label_create(s_almanac_body);
         lv_obj_set_style_text_color(hint, lv_color_hex(th->subtext), 0);
         lv_label_set_text(hint, "正在获取黄历…");
         lv_obj_center(hint);
@@ -1126,19 +1125,9 @@ static void almanac_render(const calendar_info_t *cal) {
     char date_line[256];
     snprintf(date_line, sizeof(date_line), "%.31s  %.31s  农历%.63s  %.63s",
              cal->date_str, cal->weekday_str, cal->lunar_str, cal->chinese_year);
-    lv_obj_t *sub = lv_label_create(s_popup_card);
-    lv_obj_set_size(sub, ALM_CARD_W - 100 - 110, ALM_LINE_H);
-    lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_color(sub, lv_color_hex(th->subtext), 0);
-    lv_label_set_text(sub, date_line);
-    lv_obj_align(sub, LV_ALIGN_TOP_LEFT, 100, 10);
+    lv_label_set_text(s_almanac_sub, date_line);
 
-    lv_obj_t *body = lv_obj_create(s_popup_card);
-    plain_obj_init(body);
-    lv_obj_set_size(body, ALM_BODY_W, ALM_BODY_H);
-    lv_obj_align(body, LV_ALIGN_TOP_LEFT, ALM_BODY_X, ALM_HEAD_H);
-    lv_obj_set_style_bg_opa(body, LV_OPA_TRANSP, 0);
-
+    lv_obj_t *body = s_almanac_body;
     if (!cal->valid) {
         lv_obj_t *hint = lv_label_create(body);
         lv_obj_set_style_text_color(hint, lv_color_hex(th->subtext), 0);
@@ -1176,7 +1165,42 @@ static void almanac_render(const calendar_info_t *cal) {
     y += ALM_ROW_H;
     almanac_add_field(body,   0, y, ALM_BODY_W, "彭祖", cal->pengzu,   th);
     /* 最后一行底边 = 136+12+36*5+30 = 358，body 高 366，装得下不会溢出 */
-    ESP_LOGI("FLIP", "📅 黄历弹窗建控件耗时 %lld ms",
+    ESP_LOGI("FLIP", "📅 黄历内容区耗时 %lld ms",
+             (long long)((esp_timer_get_time() - fill_start_us) / 1000));
+}
+
+/* 从头建整个弹窗（遮罩 + 卡片 + 表头 + 内容区） */
+static void almanac_render(const calendar_info_t *cal) {
+    const int64_t build_start_us = esp_timer_get_time();
+    s_almanac_sub = NULL;
+    s_almanac_body = NULL;
+    popup_base("黄历");
+    if (!s_popup_card) return;
+
+    /* 这个弹窗内容远多于音量条，单独铺满横屏 */
+    lv_obj_set_size(s_popup_card, ALM_CARD_W, ALM_CARD_H);
+    lv_obj_center(s_popup_card);
+    /* 1240x432 的卡片已经盖住 1280x452 的 96%，遮罩只剩 20px 的边框还看得见。
+       半透明遮罩要对整屏 578K 个 RGB888 像素做 alpha 混合，是这个弹窗弹出来
+       最慢的一步；这里换成不透明，观感几乎没差别，省掉一整轮全屏混合。 */
+    lv_obj_set_style_bg_opa(s_popup, LV_OPA_COVER, 0);
+
+    /* 表头那行日期建一次，之后刷新只 set_text */
+    s_almanac_sub = lv_label_create(s_popup_card);
+    lv_obj_set_size(s_almanac_sub, ALM_CARD_W - 100 - 110, ALM_LINE_H);
+    lv_label_set_long_mode(s_almanac_sub, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(s_almanac_sub, lv_color_hex(theme_at(s_theme_idx)->subtext), 0);
+    lv_label_set_text(s_almanac_sub, "");
+    lv_obj_align(s_almanac_sub, LV_ALIGN_TOP_LEFT, 100, 14);
+
+    s_almanac_body = lv_obj_create(s_popup_card);
+    plain_obj_init(s_almanac_body);
+    lv_obj_set_size(s_almanac_body, ALM_BODY_W, ALM_BODY_H);
+    lv_obj_align(s_almanac_body, LV_ALIGN_TOP_LEFT, ALM_BODY_X, ALM_HEAD_H);
+    lv_obj_set_style_bg_opa(s_almanac_body, LV_OPA_TRANSP, 0);
+
+    almanac_fill(cal);
+    ESP_LOGI("FLIP", "📅 黄历弹窗整体建控件耗时 %lld ms",
              (long long)((esp_timer_get_time() - build_start_us) / 1000));
 }
 
@@ -1190,7 +1214,8 @@ static void almanac_async_apply(void *param) {
     almanac_async_result_t *res = (almanac_async_result_t *)param;
     /* 用户可能已经关掉弹窗或换了日期，那就别覆盖现在屏幕上的内容 */
     if (s_popup && s_almanac_key == res->key) {
-        almanac_render(&res->info);
+        /* 壳还在，只换内容区：省掉一次遮罩+卡片的重建和随之而来的全屏重绘 */
+        almanac_fill(&res->info);
     }
     free(res);
 }
