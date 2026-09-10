@@ -54,6 +54,16 @@ static constexpr uint16_t kI2sInputChannelMask =
 // ⚠️ 必须固定取 ch0：ch1 是自己的播放回采，播放时能量更大，
 //    若沿用"取最响通道"会把 TTS 输出当成麦克风输入，导致自唤醒。
 static constexpr int kI2sMicChannel = 0;
+// 🔍 诊断用：另一通道的电平，配合唤醒能量日志判断麦克风到底在哪个通道
+static int s_other_ch_avg = 0;
+static int s_other_ch_peak = 0;
+// 🔍 ADC 输入选择探测开关：定位麦克风接在哪一路时置 1，平时保持 0。
+//    置 1 后固件会每次打点轮换 0x72/0x73 的输入选择（5=单端MIC1P / 6=单端MIC2P /
+//    1=驱动默认差分），配合电平日志比对。
+#ifndef XZ_PROBE_MIC_INPUT
+#define XZ_PROBE_MIC_INPUT 0
+#endif
+static int s_probe_sel = 1;  // 当前 ADC 输入选择，1=驱动默认差分
 // ES8389 输出必须与输入同为立体声：两者共用同一组 BCLK/WS，
 // 把 TX 改成单声道会让 slot 时序与 RX 不一致。
 static constexpr int kI2sOutputSlots = 2;
@@ -337,6 +347,33 @@ class AudioEngine::Codec {
     return true;
   }
 
+  // 🔍 麦克风输入选择探测（临时诊断）
+  //
+  // esp_codec_dev 的 ES8389 驱动把 ADC 输入写死成差分：
+  //   es8389_reg.h:190  #define ES8389_ADCL_InputSel ES8389_ADC_INSEL_L_DIFF_MIC1P1N
+  // 若本板麦克风是单端接法，差分会把信号共模抵消，只剩噪声——实测正是如此
+  //（两通道电平恒定且完全一致，说话无跳变）。这里轮换 0x72 的输入选择位，
+  // 配合能量日志判断麦克风究竟接在哪一路。定论后改成固定写死即可。
+  //   寄存器格式：0x72 = (输入选择 << 4) | 增益档
+  //   输入选择：1=差分MIC1P1N(驱动默认)  5=单端MIC1P  6=单端MIC2P
+  //   增益档：0b1100 = 30.5dB
+  int ProbeMicInputNext() {
+    static const int kSel[] = {5, 6, 1};  // 先试两种单端，最后回到驱动默认差分
+    static size_t idx = 0;
+    if (!input_dev_) {
+      return -1;
+    }
+    const int sel = kSel[idx];
+    idx = (idx + 1) % (sizeof(kSel) / sizeof(kSel[0]));
+    const int regv = (sel << 4) | 0x0C;  // 30.5dB
+    if (esp_codec_dev_write_reg(input_dev_, 0x72, regv) != ESP_CODEC_DEV_OK) {
+      return -1;
+    }
+    // 右声道同样切一份，便于对照
+    (void)esp_codec_dev_write_reg(input_dev_, 0x73, regv);
+    return sel;
+  }
+
   bool Write(std::vector<int16_t> &data) {
     std::lock_guard<std::mutex> lock(io_mutex_);
     if (!output_enabled_ || !output_dev_ || data.empty()) {
@@ -545,7 +582,16 @@ class AudioEngine::Codec {
     es8389_cfg.digital_mic = false;
     es8389_cfg.invert_mclk = false;
     es8389_cfg.invert_sclk = false;
-    es8389_cfg.no_dac_ref = false;
+    // ⚠️ 时钟比例：本板无 MCLK，ES8389 从 BCLK 派生内部时钟。驱动按
+    //      mclk_fre = sample_rate * bits * (no_dac_ref ? 2 : 4)
+    //    反推 BCLK 并据此写 ADC 采样时钟寄存器（0x21/0x22/0x26）。
+    //    我们的 I2S 是 STEREO 两 slot，实际 BCLK = 16000*16*2 = 512kHz；
+    //    若 no_dac_ref=false 驱动会按 1024kHz 配置，ADC 时钟差 2 倍 → 录音全是
+    //    底噪（实测两通道 peak 恒在 130~350，说话无跳变）。DAC 不走这个比例，
+    //    所以放音一直正常，只有录音坏掉。
+    //    置 true 后乘数为 2，命中系数表 {32, 512000, 16000} 那一行。
+    //    代价是关掉 DAC→ADC 硬件回采参考，本工程 AFE 未启用 AEC，不受影响。
+    es8389_cfg.no_dac_ref = true;
     es8389_cfg.hw_gain.pa_voltage = 5.0;
     es8389_cfg.hw_gain.codec_dac_voltage = 3.3;
     output_codec_if_ = es8389_codec_new(&es8389_cfg);
@@ -971,17 +1017,29 @@ struct AudioEngine::Impl {
       return 0;
     }
 
-    // 范例板是四麦阵列，靠"取最响通道"选麦；AIbox 板 ch1 是自己的播放回采，
-    // 播放时能量必然更大，所以这里固定取麦克风通道，只统计它的电平用于日志。
+    // 范例板是四麦阵列，靠"取最响通道"选麦；本板 ES8389 只有两个通道，
+    // 约定 ch0=麦克风、ch1=DAC 回采参考，所以固定取 ch0，避免播放时选到回采。
+    // 🔍 诊断：两个通道的电平都统计出来。麦克风到底在哪个通道是逐板不同的
+    //    （RoBot 板与 10 寸板的回采行为就相反），必须实测而不是照搬约定。
     const int best_channel = kI2sMicChannel;
     int64_t sum_abs = 0;
     int best_peak = 0;
+    int64_t other_sum = 0;
+    int other_peak = 0;
+    const int other_channel = (kI2sMicChannel == 0) ? 1 : 0;
     for (int i = 0; i < frame_samples; ++i) {
       int value = std::abs((int)raw[(size_t)i * kI2sInputSlots + best_channel]);
       sum_abs += value;
       best_peak = std::max(best_peak, value);
+      if (kI2sInputSlots > 1) {
+        int o = std::abs((int)raw[(size_t)i * kI2sInputSlots + other_channel]);
+        other_sum += o;
+        other_peak = std::max(other_peak, o);
+      }
     }
     const int best_avg = (int)(sum_abs / frame_samples);
+    s_other_ch_avg = (int)(other_sum / frame_samples);
+    s_other_ch_peak = other_peak;
 
     mono.assign(frame_samples, 0);
     for (int i = 0; i < frame_samples; ++i) {
@@ -1372,8 +1430,14 @@ struct AudioEngine::Impl {
         }
         int avg = pcm.empty() ? 0 : (int)(sum_abs / (int64_t)pcm.size());
         ESP_LOGI(TAG,
-                 "📊 小智唤醒输入能量 mic=%d raw_avg=%d raw_peak=%d afe_avg=%d afe_peak=%d",
-                 last_wake_channel, last_wake_avg, last_wake_peak, avg, peak);
+                 "📊 唤醒电平 [输入选择=%d] ch0 avg=%d peak=%d | ch1 avg=%d peak=%d "
+                 "| AFE avg=%d peak=%d",
+                 s_probe_sel, last_wake_avg, last_wake_peak,
+                 s_other_ch_avg, s_other_ch_peak, avg, peak);
+        // 每次打点后切下一种输入选择：1=差分(驱动默认) 5=单端MIC1P 6=单端MIC2P
+#if XZ_PROBE_MIC_INPUT
+        s_probe_sel = codec->ProbeMicInputNext();
+#endif
       }
 
       int feed_ret = afe_iface->feed(afe_data, pcm.data());
