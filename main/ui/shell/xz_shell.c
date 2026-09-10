@@ -161,6 +161,10 @@ void xz_shell_set_emotion(const char *emotion) {
     if (s_emo_image) lv_image_set_src(s_emo_image, xz_emoji_get(emotion));
 }
 
+void xz_shell_set_emotion_image(const lv_image_dsc_t *dsc) {
+    if (s_emo_image && dsc) lv_image_set_src(s_emo_image, dsc);
+}
+
 void xz_shell_end_bot_turn(void) { s_bot_row = s_bot_label = NULL; }
 
 void xz_shell_add_message(xz_shell_role_t role, const char *text) {

@@ -733,6 +733,13 @@ def get_emoji_collection_path(default_emoji_collection, xiaozhi_fonts_path, proj
             print("Warning: project_root not provided, cannot locate otto-gif collection")
             return None
     
+    # Project-local collection (e.g. main/assets/emoji3d_240) takes priority:
+    # managed_components/ is gitignored, so board-specific art must live in the repo.
+    if project_root:
+        local_path = os.path.join(project_root, 'main', 'assets', default_emoji_collection)
+        if os.path.isdir(local_path):
+            return local_path
+
     # Try PNG emoji collections first (e.g., emojis_32, twemoji_64)
     emoji_path = os.path.join(xiaozhi_fonts_path, 'png', default_emoji_collection)
     if os.path.exists(emoji_path):

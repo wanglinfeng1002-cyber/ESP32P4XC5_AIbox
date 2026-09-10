@@ -35,6 +35,10 @@ public:
     virtual void SetTheme(Theme* theme) override;
     virtual void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
 
+    // 在 LVGL 任务里真正切换表情：优先播 assets 分区里的 3D 动态 GIF，
+    // 取不到再退回固件内置的静态表情。由 UiTick 排队后调用。
+    void ApplyEmotion(const char* name);
+
 private:
     lv_timer_t* tick_timer_ = nullptr;
 };

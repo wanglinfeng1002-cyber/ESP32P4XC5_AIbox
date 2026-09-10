@@ -207,7 +207,9 @@ elseif(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN)
     set(BOARD_TYPE "sila-p4c5-6.2in")
     set(BUILTIN_TEXT_FONT font_puhui_basic_30_4)
     set(BUILTIN_ICON_FONT font_awesome_30_4)
-    set(DEFAULT_EMOJI_COLLECTION twemoji_64)
+    # 21 个 240x240 的 3D 动态表情（fluentui-emoji-animated，MIT），放在
+    # main/assets/emoji3d_240，由 assets 分区加载；不是内置的 twemoji_64。
+    set(DEFAULT_EMOJI_COLLECTION emoji3d_240)
     # 此板不用 xiaozhi 默认界面，而是 XL 桌搭那套翻页时钟月历首页 +
     # 三区对话页（main/ui/），由 boards/sila-p4c5-6.2in/axs15260_display.cc 接管。
     file(GLOB XL_UI_SOURCES

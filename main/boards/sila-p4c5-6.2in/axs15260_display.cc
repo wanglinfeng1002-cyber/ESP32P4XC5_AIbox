@@ -6,6 +6,8 @@
 
 #include "application.h"
 #include "board.h"
+#include "display/lvgl_display/gif/lvgl_gif.h"
+#include "display/lvgl_display/lvgl_theme.h"
 #include "settings.h"
 #include "wifi_board.h"
 
@@ -61,6 +63,9 @@ struct UiMsg {
 };
 
 QueueHandle_t s_ui_queue = nullptr;
+/* DrainUiQueue 是自由函数，切表情要拿到 current_theme_ 和 gif_controller_，
+   这里存一份实例指针；本板只会有一个显示对象。 */
+Axs15260Display* s_display = nullptr;
 
 void PostUi(UiKind kind, xz_shell_role_t role, xz_shell_state_t state, const char* text) {
     if (s_ui_queue == nullptr) {
@@ -95,7 +100,9 @@ void DrainUiQueue() {
             xz_shell_set_status(msg->state, msg->text);
             break;
         case UiKind::kEmotion:
-            xz_shell_set_emotion(msg->text);
+            if (s_display != nullptr) {
+                s_display->ApplyEmotion(msg->text);
+            }
             break;
         case UiKind::kMessage:
             if (msg->text[0] == '\0') {
@@ -349,6 +356,7 @@ void Axs15260Display::SetupUI() {
         });
     });
 
+    s_display = this;
     s_ui_queue = xQueueCreate(32, sizeof(UiMsg*));
     if (s_ui_queue == nullptr) {
         ESP_LOGE(TAG, "创建界面消息队列失败");
@@ -394,6 +402,45 @@ void Axs15260Display::ShowNotification(const char* notification, int duration_ms
 
 void Axs15260Display::ShowNotification(const std::string& notification, int duration_ms) {
     ShowNotification(notification.c_str(), duration_ms);
+}
+
+void Axs15260Display::ApplyEmotion(const char* name) {
+    // 表情集由 Assets 从 assets 分区装载后挂到主题上（见 main/assets.cc），
+    // 开机头几秒还没装好，那时候只能用内置静态表情顶着。
+    auto* theme = static_cast<LvglTheme*>(current_theme_);
+    auto collection = theme != nullptr ? theme->emoji_collection() : nullptr;
+    auto image = collection != nullptr ? collection->GetEmojiImage(name) : nullptr;
+
+    // ⚠️ 先停旧的再换图源：控件的 src 指向 LvglGif 内部的 dsc，
+    //    reset 之后不立刻覆盖就成了野指针。下面每条分支都会重新设置图源。
+    if (gif_controller_) {
+        gif_controller_->Stop();
+        gif_controller_.reset();
+    }
+
+    if (image == nullptr) {
+        xz_shell_set_emotion(name);
+        return;
+    }
+
+    if (image->IsGif()) {
+        gif_controller_ = std::make_unique<LvglGif>(image->image_dsc());
+        if (gif_controller_->IsLoaded()) {
+            // 每解一帧就把新的 dsc 推给表情控件
+            gif_controller_->SetFrameCallback([this]() {
+                xz_shell_set_emotion_image(gif_controller_->image_dsc());
+            });
+            xz_shell_set_emotion_image(gif_controller_->image_dsc());
+            gif_controller_->Start();
+            return;
+        }
+        ESP_LOGW(TAG, "动态表情 %s 解码失败，退回静态表情", name);
+        gif_controller_.reset();
+        xz_shell_set_emotion(name);
+        return;
+    }
+
+    xz_shell_set_emotion_image(image->image_dsc());
 }
 
 // 状态栏由 flip_clock/xz_shell 自己画，基类那套图标标签在本板不存在

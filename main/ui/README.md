@@ -66,7 +66,27 @@
 切主题前失效对应图像缓存，再更换像素内存；升级 LVGL 时需复核图像缓存头文件路径。
 字体沿用本工程的中文字体和 `lv_font_segoeui_260`。
 
-## 表情来源
+## 表情素材
+
+首选 **21 个 240×240 的 3D 动态表情**（`main/assets/emoji3d_240/*.gif`，
+来自 microsoft/fluentui-emoji-animated，MIT），随 assets 分区烧录，
+由 `Assets`（main/assets.cc）解析 index.json 后挂到主题的表情集上，
+`Axs15260Display::ApplyEmotion()` 用 `LvglGif` 播放，每解一帧推给表情控件。
+
+⚠️ 这套素材 7.0MB，双 OTA 槽腾不出空间，所以 `partitions/v2/16m_xl.csv`
+**砍掉了备用 OTA 槽**（经用户确认：以后只走 USB 烧录）：
+单 app 槽 6MB + assets 9.875MB，实测 assets 镜像 10,167,624 字节，余约 183KB。
+换素材前先算这笔账，超了 `idf.py build` 不会报错，只有烧录时才发现装不下。
+
+⚠️ GIF 解码缓冲约 288KB（`5 × 240 × 240` + LZW 缓存），靠
+`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096` 落到 PSRAM；这项若被改小到大于
+288KB，缓冲会挤进只剩 70KB 的内部 RAM 直接失败。
+
+固件里仍保留下面那 21 个静态 Twemoji（约 258KB）作为兜底：assets 还没装载完
+（开机前 8 秒）、或者遇到素材里没有的情绪名（如 xiaozhi 激活时用的
+`microchip_ai`），就退回静态图。
+
+## 静态兜底表情来源
 
 映射来自本仓库 `xiaozhi-p4c5` 分支（本地引用 `d32596f`）的
 `main/display/lvgl_display/emoji_collection.cc`，对应依赖 `78/xiaozhi-fonts ~1.6.0`。
