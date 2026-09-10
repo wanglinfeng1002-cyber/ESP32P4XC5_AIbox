@@ -1016,87 +1016,135 @@ static void popup_apply_theme(const flip_theme_t *th) {
         lv_obj_set_style_text_color(s_theme_buttons[i], lv_color_hex(i == s_theme_idx ? CLK_BG_HEX : th->text), 0);
     }
 }
-// 📅 黄历弹窗：宜/忌两张卡片 + 值神/建除/冲煞/吉神/节气/彭祖
-//    数据来自 HTTP 黄历接口（见 weather_service.c 的 fetch_almanac），
+// 📅 黄历弹窗：铺满 1280x452 横屏。上面一行日期，中间宜/忌两张分色卡片，
+//    下面按「四格速览 → 星宿/节气 → 吉神 → 凶煞 → 彭祖」分区排开。
+//    宜/忌与下面这些明细都来自 HTTP 黄历接口（见 weather_service.c 的 fetch_almanac），
 //    MQTT 的 "time" 报文只有公历/农历/干支，不含这些。
+#define ALM_CARD_W   1180
+#define ALM_CARD_H   424
+#define ALM_BODY_X   20
+#define ALM_BODY_Y   60
+#define ALM_BODY_W   1140
+#define ALM_BODY_H   350
+#define ALM_ROW_H    40      /* 明细行间距，25px 字体行高 30，留 10 的呼吸 */
+#define ALM_NAME_W   62      /* 「值神」两个汉字约 50px，再留点间距 */
+
+// 一行「名称 + 值」：名称用次要色，值用正文色，靠颜色分层次（本工程只有一号中文字体）
 static void almanac_add_field(lv_obj_t *parent, int32_t x, int32_t y,
                               int32_t w, const char *name, const char *value,
                               const flip_theme_t *th) {
-    if (!value || !*value) return;
-    lv_obj_t *lbl = lv_label_create(parent);
-    lv_obj_set_width(lbl, w);
-    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(th->subtext), 0);
-    lv_label_set_text_fmt(lbl, "%s  %s", name, value);
-    lv_obj_set_pos(lbl, x, y);
+    if (!value || !*value) return;      /* 没数据就整行不画，不留占位横杠 */
+    lv_obj_t *key = lv_label_create(parent);
+    lv_obj_set_style_text_color(key, lv_color_hex(th->subtext), 0);
+    lv_label_set_text(key, name);
+    lv_obj_set_pos(key, x, y);
+
+    lv_obj_t *val = lv_label_create(parent);
+    lv_obj_set_width(val, w - ALM_NAME_W);
+    lv_label_set_long_mode(val, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(val, lv_color_hex(th->text), 0);
+    lv_label_set_text(val, value);
+    lv_obj_set_pos(val, x + ALM_NAME_W, y);
 }
 
-static void almanac_add_card(lv_obj_t *parent, int32_t x, const char *chip,
-                             const char *text, uint32_t chip_color,
-                             const flip_theme_t *th) {
+// 宜/忌卡片：左边一个实心色块写「宜」或「忌」，右边正文自动换行
+static void almanac_add_card(lv_obj_t *parent, int32_t x, int32_t y,
+                             int32_t w, int32_t h, const char *chip,
+                             const char *text, uint32_t chip_bg,
+                             uint32_t chip_fg, const flip_theme_t *th) {
     lv_obj_t *card = lv_obj_create(parent);
     plain_obj_init(card);
-    lv_obj_set_size(card, 282, 116);
-    lv_obj_set_pos(card, x, 0);
-    lv_obj_set_style_radius(card, 12, 0);
+    lv_obj_set_size(card, w, h);
+    lv_obj_set_pos(card, x, y);
+    lv_obj_set_style_radius(card, 14, 0);
     lv_obj_set_style_bg_color(card, lv_color_hex(th->edge_lo), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(card, 10, 0);
+    lv_obj_set_style_pad_all(card, 14, 0);
 
-    lv_obj_t *tag = lv_label_create(card);
-    lv_obj_set_style_text_color(tag, lv_color_hex(chip_color), 0);
-    lv_label_set_text(tag, chip);
+    lv_obj_t *tag = lv_obj_create(card);
+    plain_obj_init(tag);
+    lv_obj_set_size(tag, 46, 46);
     lv_obj_align(tag, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_style_radius(tag, 10, 0);
+    lv_obj_set_style_bg_color(tag, lv_color_hex(chip_bg), 0);
+    lv_obj_set_style_bg_opa(tag, LV_OPA_COVER, 0);
+    lv_obj_t *tag_label = lv_label_create(tag);
+    lv_obj_set_style_text_color(tag_label, lv_color_hex(chip_fg), 0);
+    lv_label_set_text(tag_label, chip);
+    lv_obj_center(tag_label);
 
     lv_obj_t *body = lv_label_create(card);
-    lv_obj_set_width(body, 262 - 34);
+    lv_obj_set_width(body, w - 28 - 60);
     lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_line_space(body, 8, 0);
     lv_obj_set_style_text_color(body, lv_color_hex(th->text), 0);
-    lv_label_set_text(body, (text && *text) ? text : "—");
-    lv_obj_align(body, LV_ALIGN_TOP_LEFT, 34, 0);
+    lv_label_set_text(body, (text && *text) ? text : "暂无数据");
+    lv_obj_align(body, LV_ALIGN_TOP_LEFT, 60, 6);
 }
 
 static void popup_base(const char *title);
 
 static void popup_almanac(void) {
     const calendar_info_t *cal = &s_last_calendar;
-    // 精度限定必须写死：date_str[32] + lunar_str[64] 合起来会超过标题缓冲，
-    // 不写 -Werror=format-truncation 会直接拦下来。
-    char title[128];
-    snprintf(title, sizeof(title), "黄历  %.31s %.63s",
-             cal->date_str[0] ? cal->date_str : "",
-             cal->lunar_str[0] ? cal->lunar_str : "");
-    popup_base(title);
+    popup_base("黄历");
     if (!s_popup_card) return;
 
-    // 这个弹窗内容比音量条高，单独放大卡片
-    lv_obj_set_size(s_popup_card, 640, 392);
+    /* 这个弹窗内容远多于音量条，单独铺满横屏 */
+    lv_obj_set_size(s_popup_card, ALM_CARD_W, ALM_CARD_H);
     lv_obj_center(s_popup_card);
 
     const flip_theme_t *th = theme_at(s_theme_idx);
+
+    /* 标题右边跟一行公历+星期+农历+干支，别都塞进标题里挤成一坨 */
+    /* 31+2+31+2+6(农历)+63+2+63+1 = 201，缓冲小于这个数 -Werror=format-truncation 会直接拦下 */
+    char date_line[256];
+    snprintf(date_line, sizeof(date_line), "%.31s  %.31s  农历%.63s  %.63s",
+             cal->date_str, cal->weekday_str, cal->lunar_str, cal->chinese_year);
+    lv_obj_t *sub = lv_label_create(s_popup_card);
+    lv_obj_set_width(sub, ALM_CARD_W - 100 - 90);
+    lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(sub, lv_color_hex(th->subtext), 0);
+    lv_label_set_text(sub, date_line);
+    lv_obj_align(sub, LV_ALIGN_TOP_LEFT, 100, 10);
+
     lv_obj_t *body = lv_obj_create(s_popup_card);
     plain_obj_init(body);
-    lv_obj_set_size(body, 604, 300);
-    lv_obj_align(body, LV_ALIGN_TOP_LEFT, 8, 56);
+    lv_obj_set_size(body, ALM_BODY_W, ALM_BODY_H);
+    lv_obj_align(body, LV_ALIGN_TOP_LEFT, ALM_BODY_X, ALM_BODY_Y);
     lv_obj_set_style_bg_opa(body, LV_OPA_TRANSP, 0);
 
-    almanac_add_card(body, 0,   "宜", cal->suitable, th->accent, th);
-    almanac_add_card(body, 300, "忌", cal->taboo,    th->subtext, th);
+    if (!cal->valid) {
+        lv_obj_t *hint = lv_label_create(body);
+        lv_obj_set_style_text_color(hint, lv_color_hex(th->subtext), 0);
+        lv_label_set_text(hint, "黄历数据还没取到，联网后会自动更新");
+        lv_obj_center(hint);
+        return;
+    }
 
-    const int32_t col_w = 292, col2_x = 300;
-    int32_t y = 128;
-    almanac_add_field(body, 0,      y, col_w, "值神", cal->zhishen, th);
-    almanac_add_field(body, col2_x, y, col_w, "建除", cal->jianchu, th);
-    y += 30;
-    almanac_add_field(body, 0,      y, col_w, "冲煞", cal->chongsha, th);
-    almanac_add_field(body, col2_x, y, col_w, "五行", cal->wuxing, th);
-    y += 30;
-    almanac_add_field(body, 0,      y, col_w, "吉神", cal->jishen, th);
-    almanac_add_field(body, col2_x, y, col_w, "星宿", cal->xingxiu, th);
-    y += 30;
-    almanac_add_field(body, 0,      y, 604,   "节气", cal->jieqi, th);
-    y += 30;
-    almanac_add_field(body, 0,      y, 604,   "彭祖", cal->pengzu, th);
+    /* 宜用强调色，忌用次要色压下去，一眼能分清 */
+    almanac_add_card(body,   0, 0, 560, 132, "宜", cal->suitable,
+                     th->accent, CLK_BG_HEX, th);
+    almanac_add_card(body, 580, 0, 560, 132, "忌", cal->taboo,
+                     th->subtext, CLK_BG_HEX, th);
+
+    /* 四格速览：短字段并排，一行看完 */
+    const int32_t quad_w = 285;
+    int32_t y = 146;
+    almanac_add_field(body, quad_w * 0, y, quad_w, "值神", cal->zhishen, th);
+    almanac_add_field(body, quad_w * 1, y, quad_w, "建除", cal->jianchu, th);
+    almanac_add_field(body, quad_w * 2, y, quad_w, "冲煞", cal->chongsha, th);
+    almanac_add_field(body, quad_w * 3, y, quad_w, "五行", cal->wuxing, th);
+
+    /* 长字段各占一整行，宁可空着也别用省略号把内容截掉 */
+    y += ALM_ROW_H;
+    almanac_add_field(body,   0, y, 380,  "星宿", cal->xingxiu, th);
+    almanac_add_field(body, 380, y, 760,  "节气", cal->jieqi,   th);
+    y += ALM_ROW_H;
+    almanac_add_field(body,   0, y, ALM_BODY_W, "吉神", cal->jishen,   th);
+    y += ALM_ROW_H;
+    almanac_add_field(body,   0, y, ALM_BODY_W, "凶煞", cal->xiongsha, th);
+    y += ALM_ROW_H;
+    almanac_add_field(body,   0, y, ALM_BODY_W, "彭祖", cal->pengzu,   th);
 }
 
 static void cal_panel_click_cb(lv_event_t *e) {
@@ -1955,26 +2003,4 @@ void flip_clock_set_calendar(flip_clock_t *clock,
     }
     lv_label_set_text(c->date_lbl, buf);
     c->cal_valid = 1;
-}
-static void set_first_line(lv_obj_t *lbl, const char *prefix, const char *text)
-{
-    if (!lbl) {
-        return;
-    }
-    if (!text || !text[0]) {
-        lv_label_set_text(lbl, "");
-        return;
-    }
-    char buf[96];
-    size_t k = 0;
-    while (prefix[k] && k < sizeof(buf) - 1) {
-        buf[k] = prefix[k];
-        k++;
-    }
-    const char *p = text;
-    while (*p && *p != '\n' && k < sizeof(buf) - 1) {
-        buf[k++] = *p++;
-    }
-    buf[k] = '\0';
-    lv_label_set_text(lbl, buf);
 }
