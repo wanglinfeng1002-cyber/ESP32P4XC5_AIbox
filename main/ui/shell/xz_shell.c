@@ -23,6 +23,28 @@ static xz_shell_state_t s_state;
 static xz_shell_wake_cb_t s_wake_cb;
 static xz_shell_wake_cb_t s_home_cb;
 
+/* 表情区目标显示边长。历史上 64x64 的静态表情就是按 4 倍放到这个尺寸的，
+   现在换成 240x240 的动态表情后不能再写死倍数，得按素材实际尺寸反算。 */
+#define XZ_EMOJI_VIEW_PX 256
+
+static void emoji_apply_scale(const lv_image_dsc_t *dsc) {
+    static int32_t s_last_src_w = -1;
+    if (!s_emo_image || !dsc) return;
+    const int32_t src_w = (int32_t)dsc->header.w;
+    if (src_w <= 0 || src_w == s_last_src_w) return;   /* 同尺寸不用每帧重算 */
+    s_last_src_w = src_w;
+
+    /* ⚠️ lv_image_set_scale 的单位是 LV_SCALE_NONE(256)=1:1，不是 1024。
+       原来写死的 1024 是 4 倍，专门给 64x64 静态表情用的；240x240 的动态表情
+       照这个倍数会被放到 960x960，远超 460x396 的表情区，而且每帧都要缩放。 */
+    int32_t scale = LV_SCALE_NONE * XZ_EMOJI_VIEW_PX / src_w;
+    /* 差一成以内就别缩了：缩放是逐帧开销，240 和 256 肉眼分不出来 */
+    if (scale > LV_SCALE_NONE * 9 / 10 && scale < LV_SCALE_NONE * 11 / 10) {
+        scale = LV_SCALE_NONE;
+    }
+    lv_image_set_scale(s_emo_image, scale);
+}
+
 static void paint_bubble(lv_obj_t *bubble, const flip_theme_colors_t *tc) {
     xz_shell_role_t role = (xz_shell_role_t)(intptr_t)lv_obj_get_user_data(bubble);
     lv_obj_t *label = lv_obj_get_child(bubble, 0);
@@ -103,8 +125,8 @@ esp_err_t xz_shell_create(void) {
     bind_touch(s_emo_panel);
     s_emo_image = lv_image_create(s_emo_panel);
     lv_image_set_src(s_emo_image, xz_emoji_get("neutral"));
-    lv_image_set_scale(s_emo_image, 1024);
     lv_image_set_antialias(s_emo_image, true);
+    emoji_apply_scale(xz_emoji_get("neutral"));
     lv_obj_center(s_emo_image);
     s_chat_panel = lv_obj_create(scr);
     lv_obj_remove_style_all(s_chat_panel);
@@ -158,11 +180,16 @@ void xz_shell_set_status(xz_shell_state_t state, const char *text) {
 }
 
 void xz_shell_set_emotion(const char *emotion) {
-    if (s_emo_image) lv_image_set_src(s_emo_image, xz_emoji_get(emotion));
+    if (!s_emo_image) return;
+    const lv_image_dsc_t *dsc = xz_emoji_get(emotion);
+    lv_image_set_src(s_emo_image, dsc);
+    emoji_apply_scale(dsc);
 }
 
 void xz_shell_set_emotion_image(const lv_image_dsc_t *dsc) {
-    if (s_emo_image && dsc) lv_image_set_src(s_emo_image, dsc);
+    if (!s_emo_image || !dsc) return;
+    lv_image_set_src(s_emo_image, dsc);
+    emoji_apply_scale(dsc);
 }
 
 void xz_shell_end_bot_turn(void) { s_bot_row = s_bot_label = NULL; }
