@@ -49,6 +49,15 @@ CONFIG_USE_DEVICE_AEC=y
 
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 
+# 🔒 WakeNet/AFE 的 P4 汇编优化内核不能访问 RTC FAST heap。
+#    实测（2.4.2 升级后）唤醒模型的某块缓冲被分到 0x5010xxxx，
+#    afe_wn_run_single_mic -> wakenet9_model_run_step1 -> dl_layer_liglu_i16
+#    -> dl_esp32p4_sr_pointwise_conv1d_qacc_i16o16k8b16_loop_t
+#    在那里取数直接 Load access fault（MCAUSE=5, MTVAL=0x5010cea0），开机就重启。
+#    把 RTC FAST 排除出 heap，音频缓冲就不会落进这个区间。
+#    这条是 6.2in-desk-setup 旧固件就有的结论，换框架重建配置时漏了。
+# CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP is not set
+
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
 CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
