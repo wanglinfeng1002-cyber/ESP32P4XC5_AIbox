@@ -1027,10 +1027,10 @@ static void popup_apply_theme(const flip_theme_t *th) {
 #define ALM_BODY_X   20
 #define ALM_BODY_W   1200
 #define ALM_BODY_H   (ALM_CARD_H - ALM_HEAD_H - 10)
-#define ALM_TIP_H    148     /* 宜/忌卡片高度：够放三行正文 */
+#define ALM_TIP_H    136     /* 宜/忌卡片高度：够放三行正文 */
 #define ALM_LINE_H   30      /* 25px 中文字体的行高，开机自检打过 line_height=30 */
-#define ALM_LINE_SP  8
-#define ALM_ROW_H    40      /* 明细行间距 */
+#define ALM_LINE_SP  6
+#define ALM_ROW_H    36      /* 明细行间距 */
 #define ALM_NAME_W   62      /* 「值神」两个汉字约 50px，再留点间距 */
 
 // 一行「名称 + 值」：名称用次要色，值用正文色，靠颜色分层次（本工程只有一号中文字体）
@@ -1091,8 +1091,13 @@ static void almanac_add_card(lv_obj_t *parent, int32_t x, int32_t y,
 
 static void popup_base(const char *title);
 
-static void popup_almanac(void) {
-    const calendar_info_t *cal = &s_last_calendar;
+/* 当前弹窗对应哪一天（y*10000+m*100+d），0 表示不是黄历弹窗。
+   异步取数回来时用它判断用户是不是已经切到别的日期/关掉弹窗了。 */
+static uint32_t s_almanac_key;
+#define ALM_KEY(y, m, d) ((uint32_t)(y) * 10000u + (uint32_t)(m) * 100u + (uint32_t)(d))
+
+/* cal 为 NULL 表示「正在取」，valid=false 表示「取不到」 */
+static void almanac_render(const calendar_info_t *cal) {
     popup_base("黄历");
     if (!s_popup_card) return;
 
@@ -1101,6 +1106,14 @@ static void popup_almanac(void) {
     lv_obj_center(s_popup_card);
 
     const flip_theme_t *th = theme_at(s_theme_idx);
+
+    if (!cal) {
+        lv_obj_t *hint = lv_label_create(s_popup_card);
+        lv_obj_set_style_text_color(hint, lv_color_hex(th->subtext), 0);
+        lv_label_set_text(hint, "正在获取黄历…");
+        lv_obj_center(hint);
+        return;
+    }
 
     /* 标题右边跟一行公历+星期+农历+干支，别都塞进标题里挤成一坨 */
     /* 31+2+31+2+6(农历)+63+2+63+1 = 201，缓冲小于这个数 -Werror=format-truncation 会直接拦 */
@@ -1123,7 +1136,7 @@ static void popup_almanac(void) {
     if (!cal->valid) {
         lv_obj_t *hint = lv_label_create(body);
         lv_obj_set_style_text_color(hint, lv_color_hex(th->subtext), 0);
-        lv_label_set_text(hint, "黄历数据还没取到，联网后会自动更新");
+        lv_label_set_text(hint, "这一天的黄历没取到，检查网络后重新点一次");
         lv_obj_center(hint);
         return;
     }
@@ -1137,7 +1150,7 @@ static void popup_almanac(void) {
 
     /* 四格速览：短字段并排，一行看完 */
     const int32_t quad_w = ALM_BODY_W / 4;
-    int32_t y = ALM_TIP_H + 14;
+    int32_t y = ALM_TIP_H + 12;
     almanac_add_field(body, quad_w * 0, y, quad_w, "值神", cal->zhishen, th);
     almanac_add_field(body, quad_w * 1, y, quad_w, "建除", cal->jianchu, th);
     almanac_add_field(body, quad_w * 2, y, quad_w, "冲煞", cal->chongsha, th);
@@ -1146,22 +1159,75 @@ static void popup_almanac(void) {
     /* 长字段各占一整行（1200px 约 45 个汉字，而这些字段缓冲最多 96 字节 = 32 个汉字，
        所以实际不会被省略号截掉） */
     y += ALM_ROW_H;
-    almanac_add_field(body,   0, y, 400,  "星宿", cal->xingxiu, th);
-    almanac_add_field(body, 400, y, 800,  "节气", cal->jieqi,   th);
+    almanac_add_field(body,   0, y, 300,  "星宿", cal->xingxiu, th);
+    almanac_add_field(body, 300, y, 900,  "节气", cal->jieqi,   th);
+    y += ALM_ROW_H;
+    almanac_add_field(body,   0, y, ALM_BODY_W, "神位", cal->shenwei,  th);
     y += ALM_ROW_H;
     almanac_add_field(body,   0, y, ALM_BODY_W, "吉神", cal->jishen,   th);
     y += ALM_ROW_H;
     almanac_add_field(body,   0, y, ALM_BODY_W, "凶煞", cal->xiongsha, th);
     y += ALM_ROW_H;
     almanac_add_field(body,   0, y, ALM_BODY_W, "彭祖", cal->pengzu,   th);
-    /* 最后一行底边 = 148+14+40*4+30 = 352，body 高 366，正好装得下，不会溢出 */
+    /* 最后一行底边 = 136+12+36*5+30 = 358，body 高 366，装得下不会溢出 */
+}
+
+/* 异步取数回来后回到 LVGL 线程重画。参数是 malloc 出来的一份拷贝，用完释放。 */
+typedef struct {
+    uint32_t key;
+    calendar_info_t info;
+} almanac_async_result_t;
+
+static void almanac_async_apply(void *param) {
+    almanac_async_result_t *res = (almanac_async_result_t *)param;
+    /* 用户可能已经关掉弹窗或换了日期，那就别覆盖现在屏幕上的内容 */
+    if (s_popup && s_almanac_key == res->key) {
+        almanac_render(&res->info);
+    }
+    free(res);
+}
+
+static void almanac_async_done(bool ok, const calendar_info_t *info, void *ctx) {
+    almanac_async_result_t *res = malloc(sizeof(*res));
+    if (!res) return;
+    res->key = (uint32_t)(uintptr_t)ctx;
+    res->info = *info;
+    res->info.valid = ok;
+    /* ⚠️ 这里跑在 weather_service 的工作任务上，不能直接动 LVGL，
+       lv_async_call 会把回调挪到 LVGL 任务里执行 */
+    lv_async_call(almanac_async_apply, res);
+}
+
+/* 打开某一天的黄历：今天直接用缓存，其它日期现取 */
+static void almanac_open(int year, int month, int day) {
+    struct clock_time now;
+    const bool is_today = !clock_read_rtc(&now) && now.year == (uint32_t)year &&
+                          now.month == (uint32_t)month && now.day == (uint32_t)day;
+
+    s_almanac_key = ALM_KEY(year, month, day);
+    if (is_today && s_last_calendar.valid) {
+        almanac_render(&s_last_calendar);
+        return;
+    }
+
+    almanac_render(NULL);   /* 先显示「正在获取黄历…」 */
+    if (weather_service_fetch_almanac_async(year, month, day, almanac_async_done,
+                                            (void *)(uintptr_t)s_almanac_key) != ESP_OK) {
+        calendar_info_t empty = {0};
+        almanac_render(&empty);
+    }
 }
 
 static void cal_panel_click_cb(lv_event_t *e) {
     (void)e;
-    ESP_LOGI("FLIP", "📅 点击日历 -> 打开黄历弹窗 (宜=%d 字节, 忌=%d 字节)",
+    struct clock_time now;
+    if (clock_read_rtc(&now) || !now.year) {
+        ESP_LOGW("FLIP", "📅 系统时间未校准，无法确定今天是哪天");
+        return;
+    }
+    ESP_LOGI("FLIP", "📅 点击日历 -> 今天的黄历 (宜=%d 字节, 忌=%d 字节)",
              (int)strlen(s_last_calendar.suitable), (int)strlen(s_last_calendar.taboo));
-    popup_almanac();
+    almanac_open((int)now.year, (int)now.month, (int)now.day);
 }
 
 static void popup_base(const char *title) {
@@ -1365,7 +1431,7 @@ static void build_date_bar(struct flip_clock *c, int32_t w)
     lv_label_set_text(c->date_lbl, "--");
     lv_obj_align(c->date_lbl, LV_ALIGN_BOTTOM_LEFT, BOTTOM_TEXT_X, -4);
 
-    // 📅 黄历不再贴在时钟区左下角，改为点右侧日历弹窗显示（popup_almanac）
+    // 📅 黄历不再贴在时钟区左下角，改为点右侧日历弹窗显示（almanac_open）
     (void)w;
 }
 static lv_obj_t *create_colon(struct flip_clock *c, lv_obj_t *parent)
@@ -1574,17 +1640,11 @@ static uint8_t s_cal_month;
 static void cal_cell_click_cb(lv_event_t *e) {
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
     if (idx < 0 || idx >= CAL_ROWS * 7 || !s_cal_day[idx]) return;
-    char title[80];
-    snprintf(title, sizeof(title), "%u年%u月%u日", s_cal_year, s_cal_month, s_cal_day[idx]);
-    popup_base(title);
-    lv_obj_t *label = lv_label_create(s_popup_card);
-    lv_obj_set_width(label, 530); lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
-    lv_obj_align(label, LV_ALIGN_TOP_LEFT, 8, 85);
-    struct clock_time now;
-    if (!clock_read_rtc(&now) && now.year == s_cal_year && now.month == s_cal_month && now.day == s_cal_day[idx] && s_last_calendar.valid) {
-        lv_label_set_text_fmt(label, "%s  %s\n%s\n宜 %s\n忌 %s", s_last_calendar.weekday_str,
-            s_last_calendar.lunar_str, s_last_calendar.chinese_year, s_last_calendar.suitable, s_last_calendar.taboo);
-    } else lv_label_set_text(label, "暂无该日期的黄历数据");
+    /* 黄历接口本身带 date 参数，任意一天都能取到完整数据，
+       不该像以前那样非今天就回一句「暂无该日期的黄历数据」 */
+    ESP_LOGI("FLIP", "📅 点击 %u年%u月%u日 -> 取该日黄历",
+             s_cal_year, s_cal_month, s_cal_day[idx]);
+    almanac_open(s_cal_year, s_cal_month, s_cal_day[idx]);
 }
 static void cal_render_month(struct flip_clock *c, const struct clock_time *st)
 {
