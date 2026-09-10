@@ -11,8 +11,11 @@
 
 #include <wifi_manager.h>
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <ctime>
 #include <cstring>
 #include <cstdio>
@@ -35,6 +38,80 @@ namespace {
 int s_volume = 70;
 int s_brightness = 75;
 int s_theme = 0;
+
+// ── 界面更新一律排队，绝不在调用方的任务上直接动 LVGL ──────────────────────
+// ⚠️ 血的教训：SetStatus / ShowNotification / SetChatMessage 这些是被 xiaozhi 从
+//    「谁触发就在谁的任务上」调的。Wi-Fi 事件那条路径是
+//        WifiManager::NotifyEvent → WifiBoard::OnNetworkEvent
+//        → Application 的网络事件回调 → display->ShowNotification()
+//    跑在 esp_event 的 sys_evt 任务上，栈只有 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE
+//    （默认 2304 字节）。上游 LvglDisplay 那几个函数只是 lv_label_set_text，撑得住；
+//    本板的 xz_shell_add_message 要建控件 + 跑一次完整 lv_obj_update_layout，
+//    LVGL 的布局是递归的，直接把 sys_evt 栈打穿 →「Stack protection fault」连续重启
+//    （实测在连上 Wi-Fi、报 NetworkEvent::Connecting 的那一刻必崩）。
+//    所以这里改成：任何任务都只往队列里塞一份拷贝，真正的界面操作统一由 LVGL 任务
+//    （16KB 栈）在 UiTick 里做。这也是换框架前 main.c 用的同一套办法。
+enum class UiKind { kStatus, kEmotion, kMessage, kClear };
+
+struct UiMsg {
+    UiKind kind;
+    xz_shell_role_t role;
+    xz_shell_state_t state;
+    char text[];        // 柔性数组，字符串跟在结构体后面
+};
+
+QueueHandle_t s_ui_queue = nullptr;
+
+void PostUi(UiKind kind, xz_shell_role_t role, xz_shell_state_t state, const char* text) {
+    if (s_ui_queue == nullptr) {
+        return;             // 界面还没建好，早期消息直接丢
+    }
+    const size_t len = text != nullptr ? strlen(text) : 0;
+    auto* msg = static_cast<UiMsg*>(
+        heap_caps_malloc(sizeof(UiMsg) + len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (msg == nullptr) {
+        return;
+    }
+    msg->kind = kind;
+    msg->role = role;
+    msg->state = state;
+    if (len != 0) {
+        memcpy(msg->text, text, len);
+    }
+    msg->text[len] = '\0';
+    if (xQueueSend(s_ui_queue, &msg, 0) != pdPASS) {
+        ESP_LOGW(TAG, "界面消息队列已满，丢弃一条（kind=%d）", static_cast<int>(kind));
+        free(msg);
+    }
+}
+
+// 只在 LVGL 任务里调用
+void DrainUiQueue() {
+    UiMsg* msg = nullptr;
+    // 单次最多处理 8 条，别让一波长回复把这一帧渲染拖死
+    for (int i = 0; i < 8 && xQueueReceive(s_ui_queue, &msg, 0) == pdPASS; ++i) {
+        switch (msg->kind) {
+        case UiKind::kStatus:
+            xz_shell_set_status(msg->state, msg->text);
+            break;
+        case UiKind::kEmotion:
+            xz_shell_set_emotion(msg->text);
+            break;
+        case UiKind::kMessage:
+            if (msg->text[0] == '\0') {
+                // xiaozhi 用空串表示「这条到此为止」，对气泡列表就是结束本轮合并
+                xz_shell_end_bot_turn();
+            } else {
+                xz_shell_add_message(msg->role, msg->text);
+            }
+            break;
+        case UiKind::kClear:
+            xz_shell_clear_messages();
+            break;
+        }
+        free(msg);
+    }
+}
 
 // 首页按钮全部在 LVGL 任务里回调；音量/亮度/网络这些会阻塞的动作交给主任务执行，
 // 绝不在 LVGL 回调里直接做，否则渲染会被 I2C/NVS 拖住。
@@ -88,6 +165,16 @@ void OnHomeAction(flip_action_t action, int value) {
 void UiTick(lv_timer_t* timer) {
     (void)timer;
 
+    // 界面消息每 50ms 排一次，聊天字幕才跟得上语音
+    DrainUiQueue();
+
+    // 时钟/信号/配网这些每 500ms 看一次就够，不必每帧都查
+    static int slow_div = 0;
+    if (++slow_div < 10) {
+        return;
+    }
+    slow_div = 0;
+
     time_t now = time(nullptr);
     struct tm tm_now;
     char hhmm[8] = "--:--";
@@ -110,7 +197,7 @@ void UiTick(lv_timer_t* timer) {
                 weather_service_start() == ESP_OK) {
                 ESP_LOGI(TAG, "天气与万年历服务已启动");
             }
-            s_weather_started = true;   // 失败也不重试，避免每 500ms 反复建任务
+            s_weather_started = true;   // 失败也不重试，避免反复建任务
         }
     }
     if (level != s_last_level) {
@@ -262,8 +349,13 @@ void Axs15260Display::SetupUI() {
         });
     });
 
+    s_ui_queue = xQueueCreate(32, sizeof(UiMsg*));
+    if (s_ui_queue == nullptr) {
+        ESP_LOGE(TAG, "创建界面消息队列失败");
+        return;
+    }
     XlProvisionStart();
-    tick_timer_ = lv_timer_create(UiTick, 500, nullptr);
+    tick_timer_ = lv_timer_create(UiTick, 50, nullptr);
 
     auto codec = Board::GetInstance().GetAudioCodec();
     if (codec != nullptr) {
@@ -272,29 +364,23 @@ void Axs15260Display::SetupUI() {
     ESP_LOGI(TAG, "XL 桌搭界面已就绪：翻页时钟月历首页 + 三区对话页");
 }
 
+// 下面几个入口都可能被小栈任务（如 sys_evt，2.3KB）调到，
+// 只能投队列，不能当场动 LVGL——原因见文件上方 UiMsg 处的注释。
 void Axs15260Display::SetStatus(const char* status) {
-    DisplayLockGuard lock(this);
-    xz_shell_set_status(ShellStateFromDevice(), status);
+    PostUi(UiKind::kStatus, XZ_ROLE_SYSTEM, ShellStateFromDevice(), status);
 }
 
 void Axs15260Display::SetEmotion(const char* emotion) {
-    DisplayLockGuard lock(this);
-    xz_shell_set_emotion(emotion != nullptr ? emotion : "neutral");
+    PostUi(UiKind::kEmotion, XZ_ROLE_SYSTEM, XZ_SHELL_IDLE,
+           emotion != nullptr ? emotion : "neutral");
 }
 
 void Axs15260Display::SetChatMessage(const char* role, const char* content) {
-    DisplayLockGuard lock(this);
-    if (content == nullptr || *content == '\0') {
-        // xiaozhi 用空串表示「清掉当前这条」，对气泡列表来说就是结束本轮合并
-        xz_shell_end_bot_turn();
-        return;
-    }
-    xz_shell_add_message(RoleFromString(role), content);
+    PostUi(UiKind::kMessage, RoleFromString(role), XZ_SHELL_IDLE, content);
 }
 
 void Axs15260Display::ClearChatMessages() {
-    DisplayLockGuard lock(this);
-    xz_shell_clear_messages();
+    PostUi(UiKind::kClear, XZ_ROLE_SYSTEM, XZ_SHELL_IDLE, nullptr);
 }
 
 void Axs15260Display::ShowNotification(const char* notification, int duration_ms) {
@@ -303,8 +389,7 @@ void Axs15260Display::ShowNotification(const char* notification, int duration_ms
         return;
     }
     // XL 界面没有独立通知条，统一走对话区的系统气泡
-    DisplayLockGuard lock(this);
-    xz_shell_add_message(XZ_ROLE_SYSTEM, notification);
+    PostUi(UiKind::kMessage, XZ_ROLE_SYSTEM, XZ_SHELL_IDLE, notification);
 }
 
 void Axs15260Display::ShowNotification(const std::string& notification, int duration_ms) {

@@ -4,6 +4,7 @@
 #include "xl_provision_backend.h"
 
 #include <cJSON.h>
+#include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
@@ -85,10 +86,38 @@ bool HttpRequest(const char* path, esp_http_client_method_t method,
 }
 
 // ── 结果回投到 LVGL 线程 ──────────────────────────────────────────────────
+// ⚠️ 不能在本任务里直接调 xz_provision_update()：扫描完成那一下要建最多 24 个按钮
+//    并跑一次布局，LVGL 布局是递归的，很容易把工作任务的栈打穿（同样的坑已经在
+//    sys_evt 上炸过一次，见 axs15260_display.cc 里 UiMsg 处的注释）。
+//    lv_async_call 会让回调在 LVGL 自己的任务（16KB 栈）里执行。
+struct ProvisionUiEvent {
+    wifi_scanner_event_t event;
+    bool has_scan;
+    wifi_scanner_scan_result_t scan;
+};
+
+void ProvisionUiCb(void* param) {
+    auto* ev = static_cast<ProvisionUiEvent*>(param);
+    xz_provision_update(ev->event, ev->has_scan ? &ev->scan : nullptr);
+    heap_caps_free(ev);
+}
+
 void PostToUi(wifi_scanner_event_t event, const wifi_scanner_scan_result_t* scan) {
+    auto* ev = static_cast<ProvisionUiEvent*>(
+        heap_caps_malloc(sizeof(ProvisionUiEvent), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (ev == nullptr) {
+        return;
+    }
+    ev->event = event;
+    ev->has_scan = scan != nullptr;
+    if (scan != nullptr) {
+        ev->scan = *scan;
+    }
     if (lvgl_port_lock(0)) {
-        xz_provision_update(event, scan);
+        lv_async_call(ProvisionUiCb, ev);
         lvgl_port_unlock();
+    } else {
+        heap_caps_free(ev);
     }
 }
 
