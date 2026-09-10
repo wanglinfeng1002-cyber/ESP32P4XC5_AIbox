@@ -1020,13 +1020,17 @@ static void popup_apply_theme(const flip_theme_t *th) {
 //    下面按「四格速览 → 星宿/节气 → 吉神 → 凶煞 → 彭祖」分区排开。
 //    宜/忌与下面这些明细都来自 HTTP 黄历接口（见 weather_service.c 的 fetch_almanac），
 //    MQTT 的 "time" 报文只有公历/农历/干支，不含这些。
-#define ALM_CARD_W   1180
-#define ALM_CARD_H   424
+/* 屏幕 1280x452，弹窗按一屏排满：左右各留 20，上下各留 10 */
+#define ALM_CARD_W   1240
+#define ALM_CARD_H   432
+#define ALM_HEAD_H   56      /* 标题 + 日期行 + 关闭按钮那一条 */
 #define ALM_BODY_X   20
-#define ALM_BODY_Y   60
-#define ALM_BODY_W   1140
-#define ALM_BODY_H   350
-#define ALM_ROW_H    40      /* 明细行间距，25px 字体行高 30，留 10 的呼吸 */
+#define ALM_BODY_W   1200
+#define ALM_BODY_H   (ALM_CARD_H - ALM_HEAD_H - 10)
+#define ALM_TIP_H    148     /* 宜/忌卡片高度：够放三行正文 */
+#define ALM_LINE_H   30      /* 25px 中文字体的行高，开机自检打过 line_height=30 */
+#define ALM_LINE_SP  8
+#define ALM_ROW_H    40      /* 明细行间距 */
 #define ALM_NAME_W   62      /* 「值神」两个汉字约 50px，再留点间距 */
 
 // 一行「名称 + 值」：名称用次要色，值用正文色，靠颜色分层次（本工程只有一号中文字体）
@@ -1040,14 +1044,15 @@ static void almanac_add_field(lv_obj_t *parent, int32_t x, int32_t y,
     lv_obj_set_pos(key, x, y);
 
     lv_obj_t *val = lv_label_create(parent);
-    lv_obj_set_width(val, w - ALM_NAME_W);
+    /* 固定一行高 + LONG_DOT：值再长也只占一行，绝不会把下面的行顶出卡片 */
+    lv_obj_set_size(val, w - ALM_NAME_W, ALM_LINE_H);
     lv_label_set_long_mode(val, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(val, lv_color_hex(th->text), 0);
     lv_label_set_text(val, value);
     lv_obj_set_pos(val, x + ALM_NAME_W, y);
 }
 
-// 宜/忌卡片：左边一个实心色块写「宜」或「忌」，右边正文自动换行
+// 宜/忌卡片：左边一个实心色块写「宜」或「忌」，右边正文自动换行，最多三行
 static void almanac_add_card(lv_obj_t *parent, int32_t x, int32_t y,
                              int32_t w, int32_t h, const char *chip,
                              const char *text, uint32_t chip_bg,
@@ -1073,13 +1078,15 @@ static void almanac_add_card(lv_obj_t *parent, int32_t x, int32_t y,
     lv_label_set_text(tag_label, chip);
     lv_obj_center(tag_label);
 
+    /* 宜/忌 缓冲各 192 字节（最多 64 个汉字），不限高的话能排到四五行冲出卡片；
+       这里把高度写死成三行 + LONG_DOT，超出部分自动收成省略号。 */
     lv_obj_t *body = lv_label_create(card);
-    lv_obj_set_width(body, w - 28 - 60);
-    lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_line_space(body, 8, 0);
+    lv_obj_set_size(body, w - 28 - 60, ALM_LINE_H * 3 + ALM_LINE_SP * 2);
+    lv_label_set_long_mode(body, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_line_space(body, ALM_LINE_SP, 0);
     lv_obj_set_style_text_color(body, lv_color_hex(th->text), 0);
     lv_label_set_text(body, (text && *text) ? text : "暂无数据");
-    lv_obj_align(body, LV_ALIGN_TOP_LEFT, 60, 6);
+    lv_obj_align(body, LV_ALIGN_TOP_LEFT, 60, 4);
 }
 
 static void popup_base(const char *title);
@@ -1096,12 +1103,12 @@ static void popup_almanac(void) {
     const flip_theme_t *th = theme_at(s_theme_idx);
 
     /* 标题右边跟一行公历+星期+农历+干支，别都塞进标题里挤成一坨 */
-    /* 31+2+31+2+6(农历)+63+2+63+1 = 201，缓冲小于这个数 -Werror=format-truncation 会直接拦下 */
+    /* 31+2+31+2+6(农历)+63+2+63+1 = 201，缓冲小于这个数 -Werror=format-truncation 会直接拦 */
     char date_line[256];
     snprintf(date_line, sizeof(date_line), "%.31s  %.31s  农历%.63s  %.63s",
              cal->date_str, cal->weekday_str, cal->lunar_str, cal->chinese_year);
     lv_obj_t *sub = lv_label_create(s_popup_card);
-    lv_obj_set_width(sub, ALM_CARD_W - 100 - 90);
+    lv_obj_set_size(sub, ALM_CARD_W - 100 - 110, ALM_LINE_H);
     lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(sub, lv_color_hex(th->subtext), 0);
     lv_label_set_text(sub, date_line);
@@ -1110,7 +1117,7 @@ static void popup_almanac(void) {
     lv_obj_t *body = lv_obj_create(s_popup_card);
     plain_obj_init(body);
     lv_obj_set_size(body, ALM_BODY_W, ALM_BODY_H);
-    lv_obj_align(body, LV_ALIGN_TOP_LEFT, ALM_BODY_X, ALM_BODY_Y);
+    lv_obj_align(body, LV_ALIGN_TOP_LEFT, ALM_BODY_X, ALM_HEAD_H);
     lv_obj_set_style_bg_opa(body, LV_OPA_TRANSP, 0);
 
     if (!cal->valid) {
@@ -1121,30 +1128,33 @@ static void popup_almanac(void) {
         return;
     }
 
-    /* 宜用强调色，忌用次要色压下去，一眼能分清 */
-    almanac_add_card(body,   0, 0, 560, 132, "宜", cal->suitable,
+    /* 宜用强调色，忌用次要色压下去，一眼能分清；两张各占一半宽 */
+    const int32_t tip_w = (ALM_BODY_W - 20) / 2;
+    almanac_add_card(body, 0, 0, tip_w, ALM_TIP_H, "宜", cal->suitable,
                      th->accent, CLK_BG_HEX, th);
-    almanac_add_card(body, 580, 0, 560, 132, "忌", cal->taboo,
+    almanac_add_card(body, tip_w + 20, 0, tip_w, ALM_TIP_H, "忌", cal->taboo,
                      th->subtext, CLK_BG_HEX, th);
 
     /* 四格速览：短字段并排，一行看完 */
-    const int32_t quad_w = 285;
-    int32_t y = 146;
+    const int32_t quad_w = ALM_BODY_W / 4;
+    int32_t y = ALM_TIP_H + 14;
     almanac_add_field(body, quad_w * 0, y, quad_w, "值神", cal->zhishen, th);
     almanac_add_field(body, quad_w * 1, y, quad_w, "建除", cal->jianchu, th);
     almanac_add_field(body, quad_w * 2, y, quad_w, "冲煞", cal->chongsha, th);
     almanac_add_field(body, quad_w * 3, y, quad_w, "五行", cal->wuxing, th);
 
-    /* 长字段各占一整行，宁可空着也别用省略号把内容截掉 */
+    /* 长字段各占一整行（1200px 约 45 个汉字，而这些字段缓冲最多 96 字节 = 32 个汉字，
+       所以实际不会被省略号截掉） */
     y += ALM_ROW_H;
-    almanac_add_field(body,   0, y, 380,  "星宿", cal->xingxiu, th);
-    almanac_add_field(body, 380, y, 760,  "节气", cal->jieqi,   th);
+    almanac_add_field(body,   0, y, 400,  "星宿", cal->xingxiu, th);
+    almanac_add_field(body, 400, y, 800,  "节气", cal->jieqi,   th);
     y += ALM_ROW_H;
     almanac_add_field(body,   0, y, ALM_BODY_W, "吉神", cal->jishen,   th);
     y += ALM_ROW_H;
     almanac_add_field(body,   0, y, ALM_BODY_W, "凶煞", cal->xiongsha, th);
     y += ALM_ROW_H;
     almanac_add_field(body,   0, y, ALM_BODY_W, "彭祖", cal->pengzu,   th);
+    /* 最后一行底边 = 148+14+40*4+30 = 352，body 高 366，正好装得下，不会溢出 */
 }
 
 static void cal_panel_click_cb(lv_event_t *e) {
@@ -1159,6 +1169,11 @@ static void popup_base(const char *title) {
     s_popup = lv_obj_create(lv_screen_active());
     lv_obj_remove_style_all(s_popup);
     lv_obj_set_size(s_popup, LV_PCT(100), LV_PCT(100));
+    /* ⚠️ lv_obj_create 默认带 LV_OBJ_FLAG_SCROLLABLE，遮罩层和卡片都得显式关掉。
+       不关的话内容一超出卡片就能用手指把整块拖走——「有的弹窗能滑有的不能」
+       就是这么来的（能滑的那几个只是内容刚好溢出了）。弹窗一律一屏排满，不滚动。 */
+    lv_obj_clear_flag(s_popup, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(s_popup, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_bg_color(s_popup, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_popup, LV_OPA_70, 0);
     lv_obj_add_flag(s_popup, LV_OBJ_FLAG_CLICKABLE);
@@ -1166,6 +1181,8 @@ static void popup_base(const char *title) {
     s_popup_card = lv_obj_create(s_popup);
     lv_obj_set_size(s_popup_card, 620, 330);
     lv_obj_center(s_popup_card);
+    lv_obj_clear_flag(s_popup_card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(s_popup_card, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_border_width(s_popup_card, 0, 0);
     lv_obj_set_style_radius(s_popup_card, 24, 0);
     lv_obj_set_style_text_font(s_popup_card, small_font(), 0);

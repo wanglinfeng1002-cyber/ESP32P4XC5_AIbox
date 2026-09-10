@@ -80,6 +80,9 @@ void xz_provision_open(void) {
     s_list = lv_obj_create(s_panel);
     lv_obj_set_pos(s_list, 16, 64); lv_obj_set_size(s_list, 380, 372);
     lv_obj_set_flex_flow(s_list, LV_FLEX_FLOW_COLUMN);
+    /* 网络可能超过一屏，这一块是页面上唯一需要滚的，且只允许竖向 */
+    lv_obj_set_scroll_dir(s_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_list, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_style_bg_color(s_list, lv_color_hex(tc.surface), 0);
     lv_obj_set_style_border_color(s_list, lv_color_hex(tc.surface2), 0);
     s_ssid = lv_label_create(s_panel);

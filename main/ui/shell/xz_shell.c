@@ -73,6 +73,9 @@ esp_err_t xz_shell_create(void) {
     s_status_bar = lv_obj_create(scr);
     lv_obj_remove_style_all(s_status_bar);
     lv_obj_set_size(s_status_bar, w, XZ_STATUS_H);
+    /* ⚠️ lv_obj_remove_style_all 不会清 LV_OBJ_FLAG_SCROLLABLE，
+       不显式关掉这块条也能被手指拖动。除了聊天记录，其余区域一律不滚。 */
+    lv_obj_remove_flag(s_status_bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_opa(s_status_bar, LV_OPA_COVER, 0);
     bind_touch(s_status_bar);
     s_status_label = lv_label_create(s_status_bar);
@@ -94,6 +97,7 @@ esp_err_t xz_shell_create(void) {
     s_emo_panel = lv_obj_create(scr);
     lv_obj_remove_style_all(s_emo_panel);
     lv_obj_set_size(s_emo_panel, emo_w, h - XZ_STATUS_H);
+    lv_obj_remove_flag(s_emo_panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_pos(s_emo_panel, 0, XZ_STATUS_H);
     lv_obj_set_style_bg_opa(s_emo_panel, LV_OPA_COVER, 0);
     bind_touch(s_emo_panel);
