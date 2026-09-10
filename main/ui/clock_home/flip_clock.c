@@ -7,6 +7,7 @@
 #include "weather_service.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 // LVGL 9.5 的图像缓存接口；升级 LVGL 时需复核此头文件路径。
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include <stdio.h>
@@ -1098,12 +1099,17 @@ static uint32_t s_almanac_key;
 
 /* cal 为 NULL 表示「正在取」，valid=false 表示「取不到」 */
 static void almanac_render(const calendar_info_t *cal) {
+    const int64_t build_start_us = esp_timer_get_time();
     popup_base("黄历");
     if (!s_popup_card) return;
 
     /* 这个弹窗内容远多于音量条，单独铺满横屏 */
     lv_obj_set_size(s_popup_card, ALM_CARD_W, ALM_CARD_H);
     lv_obj_center(s_popup_card);
+    /* 1240x432 的卡片已经盖住 1280x452 的 96%，遮罩只剩 20px 的边框还看得见。
+       半透明遮罩要对整屏 578K 个 RGB888 像素做 alpha 混合，是这个弹窗弹出来
+       最慢的一步；这里换成不透明，观感几乎没差别，省掉一整轮全屏混合。 */
+    lv_obj_set_style_bg_opa(s_popup, LV_OPA_COVER, 0);
 
     const flip_theme_t *th = theme_at(s_theme_idx);
 
@@ -1170,6 +1176,8 @@ static void almanac_render(const calendar_info_t *cal) {
     y += ALM_ROW_H;
     almanac_add_field(body,   0, y, ALM_BODY_W, "彭祖", cal->pengzu,   th);
     /* 最后一行底边 = 136+12+36*5+30 = 358，body 高 366，装得下不会溢出 */
+    ESP_LOGI("FLIP", "📅 黄历弹窗建控件耗时 %lld ms",
+             (long long)((esp_timer_get_time() - build_start_us) / 1000));
 }
 
 /* 异步取数回来后回到 LVGL 线程重画。参数是 malloc 出来的一份拷贝，用完释放。 */
@@ -1251,15 +1259,22 @@ static void popup_base(const char *title) {
     lv_obj_set_scrollbar_mode(s_popup_card, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_border_width(s_popup_card, 0, 0);
     lv_obj_set_style_radius(s_popup_card, 24, 0);
+    /* ⚠️ lv_obj_create 会带上默认主题的内边距，而子控件的 set_pos/align 都是相对
+       「内容区」而不是卡片边框算的。不清零的话我写的 x/y 全部被整体推一段：
+       黄历里 body 宽 1200 放在 x=20，右边就被挤出内容区（忌那张卡贴到最右、
+       宜这边左侧空一大块），就是这么来的。顺手把阴影也关掉——1240x432 的
+       大面积阴影模糊很费时间，弹窗又不需要它。 */
+    lv_obj_set_style_pad_all(s_popup_card, 0, 0);
+    lv_obj_set_style_shadow_width(s_popup_card, 0, 0);
     lv_obj_set_style_text_font(s_popup_card, small_font(), 0);
     s_popup_title = lv_label_create(s_popup_card);
     lv_label_set_text(s_popup_title, title);
-    lv_obj_align(s_popup_title, LV_ALIGN_TOP_LEFT, 8, 8);
+    lv_obj_align(s_popup_title, LV_ALIGN_TOP_LEFT, 20, 14);
     lv_obj_t *close = lv_button_create(s_popup_card);
     s_popup_close = close;
     lv_obj_set_style_shadow_width(close, 0, 0);
     lv_obj_set_size(close, 86, 42);
-    lv_obj_align(close, LV_ALIGN_TOP_RIGHT, -4, 0);
+    lv_obj_align(close, LV_ALIGN_TOP_RIGHT, -16, 12);
     lv_obj_add_event_cb(close, popup_close_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *label = lv_label_create(close);
     lv_label_set_text(label, "关闭"); lv_obj_center(label);
@@ -1292,7 +1307,7 @@ static void popup_open(flip_action_t kind) {
         lv_obj_set_style_shadow_width(btn, 0, 0);
         s_theme_buttons[i] = btn;
         lv_obj_set_size(btn, 160, 52);
-        lv_obj_align(btn, LV_ALIGN_BOTTOM_LEFT, 8 + 180 * i, -10);
+        lv_obj_align(btn, LV_ALIGN_BOTTOM_LEFT, 20 + 180 * i, -20);
         lv_obj_add_event_cb(btn, theme_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         lv_obj_t *label = lv_label_create(btn);
         lv_label_set_text(label, s_themes[i].name); lv_obj_center(label);
