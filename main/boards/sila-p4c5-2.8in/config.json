@@ -1,0 +1,19 @@
+{
+    "target": "esp32p4",
+    "builds": [
+        {
+            "name": "sila-p4c5-2.8in",
+            "sdkconfig_append": [
+                "CONFIG_BOARD_TYPE_SILA_P4C5_2_8IN=y",
+                "CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=19",
+                "CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=18",
+                "CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=14",
+                "CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=15",
+                "CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=16",
+                "CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=17",
+                "CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54",
+                "CONFIG_USE_DEVICE_AEC=y"
+            ]
+        }
+    ]
+}

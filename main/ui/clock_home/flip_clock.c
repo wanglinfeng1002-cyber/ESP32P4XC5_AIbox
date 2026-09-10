@@ -1202,7 +1202,9 @@ static void refresh_status_icons(struct flip_clock *c) {
     for (int i = 0; i < 4; ++i)
         lv_obj_set_style_bg_color(c->wifi_bar[i], lv_color_hex(i < s_wifi_level ? th->accent : th->face_bot), 0);
     lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(th->subtext), 0);
-    lv_label_set_text(s_wifi_status, s_wifi_level ? "" : "点击配网");
+    // 未联网时不再在右上角写“点击配网”：未配网会自动弹配网框
+    // （见 axs15260_display.cc 的 ShowProvisionPopup），这里只留信号格。
+    lv_label_set_text(s_wifi_status, "");
     c->st_wifi_level = s_wifi_level; c->st_theme = s_theme_idx;
 }
 static void build_top_bar(struct flip_clock *c, int32_t w)

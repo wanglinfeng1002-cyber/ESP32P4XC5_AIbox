@@ -96,10 +96,13 @@ void xz_provision_open(void) {
     lv_obj_set_style_border_color(s_password, lv_color_hex(tc.subtext), 0);
     button(s_panel, "连接", 1090, 109, 160, connect_cb);
     s_keyboard = lv_keyboard_create(s_panel);
-    lv_obj_set_size(s_keyboard, 840, 255);
-    lv_obj_align(s_keyboard, LV_ALIGN_TOP_LEFT, 420, 180);
+    // 键盘占满右侧剩余高度（1280x452 的屏，从 y=176 到底部留 8px 边）
+    lv_obj_set_size(s_keyboard, 840, 268);
+    lv_obj_align(s_keyboard, LV_ALIGN_TOP_LEFT, 420, 176);
     lv_keyboard_set_textarea(s_keyboard, s_password);
-    lv_obj_set_style_text_font(s_keyboard, LV_FONT_DEFAULT, LV_PART_ITEMS);
+    // LV_FONT_DEFAULT 是 Montserrat 14，在这块 6.2 寸屏上的键帽里小得看不清；
+    // 换 Montserrat 24（LVGL 内置字体自带 LV_SYMBOL_* 图标，退格/换行键不会变方块）。
+    lv_obj_set_style_text_font(s_keyboard, app_assets_font_number_24(), LV_PART_ITEMS);
     lv_obj_set_style_bg_color(s_keyboard, lv_color_hex(tc.bg), 0);
     lv_obj_set_style_bg_color(s_keyboard, lv_color_hex(tc.surface), LV_PART_ITEMS);
     lv_obj_set_style_text_color(s_keyboard, lv_color_hex(tc.text), LV_PART_ITEMS);

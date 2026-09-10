@@ -210,6 +210,12 @@ void xz_shell_add_message(xz_shell_role_t role, const char *text) {
     lv_obj_scroll_to_view(row, LV_ANIM_ON);
 }
 
+void xz_shell_clear_messages(void) {
+    if (!s_chat_panel) return;
+    xz_shell_end_bot_turn();
+    lv_obj_clean(s_chat_panel);
+}
+
 void xz_shell_set_clock(const char *hhmm) {
     if (s_clock_label && hhmm && strcmp(lv_label_get_text(s_clock_label), hhmm))
         lv_label_set_text(s_clock_label, hhmm);

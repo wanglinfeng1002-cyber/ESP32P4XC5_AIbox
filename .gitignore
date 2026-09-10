@@ -1,25 +1,27 @@
+tmp/
+components/*
+!components/slia_audio_es8389/
+!components/slia_audio_es8389/**
+!components/XPowersLib/
+!components/XPowersLib/**
 managed_components/
 build/
-.vscode/
-dependencies.lock
-releases/
-.cache
-*.bin
-# 桌搭字体素材要跟踪（会打包进 app_assets 分区）
-!assets/*.bin
-/*.exe
-.clangd
-.agents/
-
-# IDF 生成的配置备份（idf.py menuconfig 每次都会重写）
-sdkconfig.old
-
-# 宿主端 Python 工具链的本地产物（tools/ 下的源码照常跟踪）
-.host_venv/
 dist/
-__pycache__/
-*.py[cod]
+.vscode/
+.devcontainer/
+sdkconfig.old
+sdkconfig
+dependencies.lock
+.env
+releases/
+main/assets/lang_config.h
+main/mmap_generate_emoji.h
+.DS_Store
+.cache
+*.pyc
+*.bin
+mmap_generate_*.h
+.clangd
 
-# PyInstaller 临时 spec；CodexPetHost.spec 是正式打包配方，例外放行
-/*.spec
-!/CodexPetHost.spec
+# 旧框架宿主离线测试留下的 Python 虚拟环境（80MB，不入库）
+.host_venv/

@@ -1,15 +1,49 @@
 # XL 主界面与 AI 对话移植
 
-本轮来源为 `D:/Embedded/AC792/AC792N-XiaoZhi-XL` 的实际工作区，应用目录为
-`sdk/apps/AC7923AF_XiaoZhi_AXS15260D_6_2in`。参考分支 HEAD 为 `51d0200`，
-其中 `components/flip_clock/flip_clock.c` 存在来源工程已有改动；本轮按实际文件移植，未修改来源工程。
+界面源码本身来自 `D:/Embedded/AC792/AC792N-XiaoZhi-XL`（应用目录
+`sdk/apps/AC7923AF_XiaoZhi_AXS15260D_6_2in`，参考分支 HEAD `51d0200`）。
+
+⚠️ 2026-09-10 起，本工程的框架已整体换成 xiaozhi-esp32（`xiaozhi-p4c5` 分支那套
+`Application` / `Board` / `Display`），原来的 `main.c` + `app_page_registry` +
+`xiaozhi_chat_component` 全部废弃。这套界面现在由
+`main/boards/sila-p4c5-6.2in/axs15260_display.cc` 驱动：
+
+| 原来（自研框架） | 现在（xiaozhi 框架） |
+| --- | --- |
+| `main.c` 的 ui_queue / command_queue | `Axs15260Display` 重写 `SetStatus`/`SetChatMessage`/`SetEmotion` + `Application::Schedule` |
+| `xiaozhi_chat_component_*` | `Application::GetInstance()` |
+| `wifi_scanner` / `wifi_config_store` | 配网 AP 自己的 `/scan`、`/submit`、`/exit`（见下） |
+| `sntp_helper` | xiaozhi 自带校时 |
+| `board_display_backlight_set` | `Board::GetBacklight()->SetBrightness()` |
+| `services/weather` | 原样保留，由界面定时器在联网后启动 |
+
+### 触摸屏配网（`ui/provision/` + `boards/sila-p4c5-6.2in/xl_provision_backend.cc`）
+
+未配网时**自动弹出**屏上配网页：左边是附近网络列表，右边是密码输入框和虚拟键盘，
+选网络、打密码、点连接即可，不需要手机连热点（右上角也不再显示「点击配网」）。
+
+后端没有自己去调 `esp_wifi` 扫描，而是走配网 AP 自己的 HTTP 接口（回环到
+`192.168.4.1`，不出设备）：
+
+- `GET /scan` 取它缓存的 AP 列表
+- `POST /submit` 用它自己的连接+重试+保存逻辑校验密码（和手机网页配网完全一致）
+- `POST /exit` 退出配网模式，之后由 `WifiBoard::TryWifiConnect()` 正式连接
+
+原因：未配网时框架一定在配网 AP 模式，AP 每 10 秒自己扫一次；而 esp_wifi 的扫描结果
+是「读一次就清空」，谁的 `WIFI_EVENT_SCAN_DONE` 先跑谁拿到，我们再起一次扫描会和它抢，
+两边都可能拿到空表。`WifiConfigurationAp` 实例又被 `WifiManager` 私有持有，拿不到。
+走它的 HTTP 接口既没有竞争，也不用改 `managed_components/`（该目录在 .gitignore 里，
+改了会被依赖更新冲掉）。
+
+⚠️ 开机约 6 秒进配网模式时 AP 的首次扫描还没回来，第一次取到的一定是空表，
+所以 `DoScan()` 会按 2.5 秒间隔重试最多 6 轮，实测约第 9 秒拿到列表。
 
 ## 界面与操作
 
 - 开机直接创建时钟月历首页，首帧完成后点亮背光，不加载开机动画。
 - 首页左侧 700 像素：天气、四张 150×236 的时分翻页卡、日期与宜忌；右侧 580 像素：Wi-Fi 状态、当月月历、音量、亮度和 AI 按钮。
 - 首页背景不触发对话；点击 AI 图标或说“你好小智”进入聊天。点击 Wi-Fi 区域可扫描、输入密码并连接网络，获取 IP 后保存凭据。
-- 右上角联网后仅保留 Wi-Fi 信号图标，未联网时显示“点击配网”。
+- 右上角只保留 Wi-Fi 信号图标；未联网时不写「点击配网」，而是直接弹出配网页。
 - 亮度菜单包含暖琥珀、浅灰、午夜蓝三个主题；音量控制本机 ES8389。音量、亮度与主题在停止操作 1.5 秒后写入 NVS。
 - 对话页状态栏高 56，表情区宽 460，聊天区宽 820。用户气泡右对齐，小智左对齐，系统提示居中。
 - 同一轮 TTS 的分句合并为一条回复，TTS 结束或新用户消息结束合并；单泡合并上限 4096 字节，超过后另起一泡。历史最多 40 条。
@@ -25,8 +59,7 @@
 | `clock_home/flip_clock_weather_icons.c` | XL 原有天气图标像素 |
 | `shell/xz_shell.c` | 三区对话页、表情切换、分句合并与首页切换 |
 | `emoji/` | 历史分支的 21 种 Twemoji64 表情 |
-| `provision/xz_provision.c` | P4 原生配网叠加层 |
-| `../main.c` | 网络/音频回调到 UI 的消息队列，以及 UI 到工作任务的操作队列 |
+| `../boards/sila-p4c5-6.2in/axs15260_display.cc` | 面板/LVGL 初始化，以及本界面与 xiaozhi 框架之间的全部适配 |
 
 `clock_home` 使用 LVGL 9.5 的画布与图像 API，数字缓存约 691 KiB 放在 PSRAM。
 卡片素材为 RGB565，屏幕、LVGL 显示设备、DSI 链路继续使用本工程已有 RGB888。

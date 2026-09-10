@@ -1,0 +1,12 @@
+# 6.2 寸 XL 桌搭界面专用 16MB 分区表。
+# 与 partitions/v2/16m.csv 的差别只有一处：XL 界面把整套中文字体（DingTalk 20/40）、
+# 翻页时钟大字体（Bebas 320 / SegoeUI 260）、天气与首页图标全部编进固件，
+# 应用镜像约 5.7MB，装不进 16m.csv 的 4MB 槽，这里把两个 OTA 槽各扩到 6MB，
+# 余下空间给 assets（唤醒词模型 + 表情包 + 音效，当前镜像约 2.8MB）。
+# Name,   Type, SubType, Offset,    Size,     Flags
+nvs,      data, nvs,     0x9000,    0x4000,
+otadata,  data, ota,     0xd000,    0x2000,
+phy_init, data, phy,     0xf000,    0x1000,
+ota_0,    app,  ota_0,   0x20000,   0x600000,
+ota_1,    app,  ota_1,   0x620000,  0x600000,
+assets,   data, spiffs,  0xC20000,  0x3E0000,

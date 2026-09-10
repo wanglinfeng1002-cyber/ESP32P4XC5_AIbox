@@ -16,6 +16,7 @@ void xz_shell_set_status(xz_shell_state_t state, const char *text);
 xz_shell_state_t xz_shell_state_from_status(const char *text);
 void xz_shell_set_emotion(const char *emotion);
 void xz_shell_add_message(xz_shell_role_t role, const char *text);
+void xz_shell_clear_messages(void);
 void xz_shell_end_bot_turn(void);
 void xz_shell_set_clock(const char *hhmm);
 void xz_shell_enter_standby(void);

@@ -7,7 +7,6 @@
 
 #include "app_static_images.h"
 #include "esp_log.h"
-#include "esp_spiffs.h"
 #include "esp_timer.h"
 
 static const char *TAG = "app_assets";
@@ -20,35 +19,6 @@ LV_FONT_DECLARE(lv_font_montserrat_24);
 LV_FONT_DECLARE(lv_font_montserrat_40);
 
 static bool s_init_done = false;
-
-static esp_err_t mount_app_assets_fs(void) {
-  esp_vfs_spiffs_conf_t conf = {
-      .base_path = "/app_assets",
-      .partition_label = "app_assets",
-      .max_files = 4,
-      .format_if_mount_failed = false,
-  };
-
-  esp_err_t err = esp_vfs_spiffs_register(&conf);
-  if (err == ESP_ERR_INVALID_STATE) {
-    return ESP_OK;
-  }
-  if (err != ESP_OK) {
-    ESP_LOGW(TAG, "⚠️ app_assets 分区挂载失败: %s", esp_err_to_name(err));
-    return err;
-  }
-
-  size_t total = 0;
-  size_t used = 0;
-  err = esp_spiffs_info("app_assets", &total, &used);
-  if (err == ESP_OK) {
-    ESP_LOGI(TAG, "💾 app_assets 已挂载: used=%u total=%u",
-             (unsigned)used, (unsigned)total);
-  } else {
-    ESP_LOGW(TAG, "⚠️ app_assets 信息读取失败: %s", esp_err_to_name(err));
-  }
-  return ESP_OK;
-}
 
 #if LVGL_VERSION_MAJOR >= 9
 // ⚠️ LVGL9 的 lv_font_get_glyph_bitmap() 会把 A8 位图写进调用方提供的 draw_buf，
@@ -119,10 +89,7 @@ esp_err_t app_assets_init(void) {
   }
 
   const int64_t start_us = esp_timer_get_time();
-  esp_err_t mount_err = mount_app_assets_fs();
-  if (mount_err == ESP_OK) {
-    ESP_LOGI(TAG, "✅ 25px 字体使用 C 数组，素材分区 bin 仅保留为资源文件");
-  }
+  // 字体已全部编进固件（generated_assets/*.c），不再挂载素材分区。
   verify_home_font_glyphs();
   s_init_done = true;
   ESP_LOGI(TAG,
