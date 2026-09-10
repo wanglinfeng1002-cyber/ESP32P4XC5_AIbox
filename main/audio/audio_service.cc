@@ -1,6 +1,7 @@
 #include "audio_service.h"
 #include "board.h"
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <cstring>
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)        \
@@ -92,6 +93,15 @@ void AudioService::Initialize(AudioCodec* codec) {
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
+#if XZ_AUDIO_INPUT_PROBE
+        {
+            int32_t peak = PeakOfChannel(data, 1, 0);
+            if (peak > g_audio_probe.afe_peak) {
+                g_audio_probe.afe_peak = peak;
+            }
+            g_audio_probe.afe_frames++;
+        }
+#endif
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
     audio_engine_->OnVadStateChange([this](bool speaking) {
@@ -188,6 +198,47 @@ void AudioService::Stop() {
     }
 }
 
+// ── 音频输入能量探针（诊断「AI 说完第一句后就识别不到说话」用）────────────
+// 每 2 秒打一行，同时给出三个峰值：
+//   mic  = 采集到的麦克风通道（AEC 之前）
+//   ref  = AEC 参考通道（ES8389 的 DAC2->ADC2 电回采）
+//   afe  = AFE 处理完、准备送去编码上行的信号
+// 读法：
+//   mic 有、afe 没有  → AEC 把近端一起消掉了（参考电平/对齐有问题）
+//   mic 也没有        → 采集链路本身停了（codec / I2S）
+//   两个都正常        → 音频出去了，问题在协议或网络那一侧
+// 定位完把 XZ_AUDIO_INPUT_PROBE 改回 0。
+#define XZ_AUDIO_INPUT_PROBE 1
+
+#if XZ_AUDIO_INPUT_PROBE
+namespace {
+
+constexpr int64_t kAudioProbeIntervalUs = 2 * 1000 * 1000;
+
+int16_t PeakOfChannel(const std::vector<int16_t>& data, int channels, int channel) {
+    int32_t peak = 0;
+    for (size_t i = channel; i < data.size(); i += channels) {
+        int32_t v = data[i] < 0 ? -data[i] : data[i];
+        if (v > peak) {
+            peak = v;
+        }
+    }
+    return (int16_t)(peak > 32767 ? 32767 : peak);
+}
+
+struct AudioProbe {
+    int64_t last_log_us = 0;
+    int32_t mic_peak = 0;
+    int32_t ref_peak = 0;
+    int32_t afe_peak = 0;
+    int32_t afe_frames = 0;
+};
+
+AudioProbe g_audio_probe;
+
+}  // namespace
+#endif
+
 bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
@@ -222,6 +273,35 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     /* Update the last input time */
     last_input_time_ = std::chrono::steady_clock::now();
     debug_statistics_.input_count++;
+
+#if XZ_AUDIO_INPUT_PROBE
+    {
+        const int ch = codec_->input_channels();
+        int32_t mic = PeakOfChannel(data, ch, 0);
+        if (mic > g_audio_probe.mic_peak) {
+            g_audio_probe.mic_peak = mic;
+        }
+        if (ch > 1) {
+            int32_t ref = PeakOfChannel(data, ch, 1);
+            if (ref > g_audio_probe.ref_peak) {
+                g_audio_probe.ref_peak = ref;
+            }
+        }
+        const int64_t now = esp_timer_get_time();
+        if (g_audio_probe.last_log_us == 0) {
+            g_audio_probe.last_log_us = now;
+        } else if (now - g_audio_probe.last_log_us >= kAudioProbeIntervalUs) {
+            ESP_LOGI(TAG, "音频探针：mic峰值=%d ref峰值=%d afe峰值=%d afe帧数=%d",
+                     (int)g_audio_probe.mic_peak, (int)g_audio_probe.ref_peak,
+                     (int)g_audio_probe.afe_peak, (int)g_audio_probe.afe_frames);
+            g_audio_probe.last_log_us = now;
+            g_audio_probe.mic_peak = 0;
+            g_audio_probe.ref_peak = 0;
+            g_audio_probe.afe_peak = 0;
+            g_audio_probe.afe_frames = 0;
+        }
+    }
+#endif
 
 #if CONFIG_USE_AUDIO_DEBUGGER
     // 音频调试：发送原始音频数据
