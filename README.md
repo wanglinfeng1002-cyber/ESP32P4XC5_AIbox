@@ -36,6 +36,15 @@
 - Windows 打开串口前预设 DTR/RTS 为关闭，清理缓冲后再拉高；板端按 TinyUSB 的 DTR 连接语义划分会话，避免 RTS 保持开启时漏发重连握手。音频适配 `esp_codec_dev 1.5.11` 重新配置前关闭 I2S 的行为，在重新开启输出前恢复通道，避免重复关闭错误；升级组件时需复核此顺序。
 - Windows Desktop 选择器识别兼容 `GPT-6 Astra 高` 按钮和中英混用的 `Select effort` 菜单，避免把选择器名称变化误判为窗口不可访问。
 
+2026-09-11 补充（已编译，未烧录实机）：
+
+- 低额度提示音改为跨阈值触发：上位机每 30 秒强制重发 `token_count`，原先按当前值判断会在周额度 ≤20% 期间每分钟响一声直到额度重置；现在只在从 >20% 跌到 ≤20% 时响一次，回升后再跌才重新提醒。
+- 触摸回调栈：`control_request` / `set_dictation` 的行缓冲从 1 KB 缩到 192 字节，TX 队列项改为临时堆分配，`codex_touch` 任务栈提到 6144。此前点按强度/闪电/logo 时该 4 KB 栈上要叠 2 KB 缓冲加 newlib 格式化路径，余量不足。
+- 驱动 U 盘挂载失败不再 `ESP_ERROR_CHECK` 重启整机，改为告警后以纯 CDC 继续运行；esp_tinyusb 2.2.1 在没有存储时按“无介质”应答 MSC。
+- 握手补救：Windows 上位机进程被 PM2 强杀后，板端收不到 DTR 下降沿，仍把线路当作已连接，之后每次重新打开串口都不再发 `hello`（但 JSON 查询照常应答）；COM3 实测复现，不依赖固件版本。上位机 `open_codex_serial` 现在等不到 hello 时依次：显式发 `{"type":"hello"}`（新固件原样重发）、用 `avatar_status` 探测线路是否在线、在线则把 DTR/RTS 拉低 0.5 秒再拉高重新握手，10 秒内仍失败才放弃；实测 4/4 冷启动均在 3.5 秒内恢复。固件同步新增 `hello` 请求处理。
+- Windows 安装脚本：`tools/install_windows.ps1` 的 `Invoke-BasePython` 参数原来叫 `$Args`，会被 PowerShell 自动变量遮蔽，首次安装（还没有 `.host_venv`）时 `py -3` 不带参数进入交互式 REPL 卡死；已改名并检查退出码。三个 `.ps1` 补上 UTF-8 BOM：Windows PowerShell 5.1 把无 BOM 文件按 GBK 解码，行尾为“。”的中文注释会吞掉下一行（`monitor_host.ps1` 的 `$env:PATH` 设置就是这样被注释掉的）。PM2 空日志路径改为 `\\.\NUL`，裸写 `NUL` 会在仓库根目录生成真实文件。
+- 未处理、待后续决定的项：任务看门狗仍整体关闭；提示音开输出后立即拉高 PA 可能爆音；CDC RX 512 字节与每 256 字节一次 Flash 写限制素材上传速度；`main/usb_screen/`、`main/app_video.c`、`main/assets/` 是本分支不编译的遗留文件。
+
 回归命令：
 
 ```powershell
