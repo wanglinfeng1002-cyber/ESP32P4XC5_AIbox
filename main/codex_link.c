@@ -7,6 +7,7 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cJSON.h"
@@ -36,6 +37,8 @@
 
 extern void codex_demo_stop(void);
 
+static void request_hello(void);
+
 static const char *TAG = "codex_link";
 
 #define LINE_BUF_SIZE 32768
@@ -44,6 +47,7 @@ static const char *TAG = "codex_link";
 #define CODEX_USB_TOTAL_LEN \
     (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_MSC_DESC_LEN)
 #define TX_LINE_MAX_LEN 1024  // 允许跨 CDC FIFO 分段发送完整状态 JSON
+#define CONTROL_LINE_MAX_LEN 192  // 触摸回调发出的短控制行 (control_request/set_dictation)
 #define TX_QUEUE_DEPTH 8
 
 /* 反向 TX 队列项: 一行 JSON 字符串 (含末尾 '\n'). 不超过 TX_LINE_MAX_LEN. */
@@ -214,14 +218,21 @@ static char *dup_lv_text(const char *text) {
     return out;
 }
 
-/* 把一行 JSON 入 TX 队列, 由 rx_task 负责实际 USB 发送. 不阻塞调用方. */
+/* 把一行 JSON 入 TX 队列, 由 rx_task 负责实际 USB 发送. 不阻塞调用方.
+ * 队列项 1 KB 临时放堆上: 触摸回调在 4 KB 的 codex_touch 任务栈里执行, 不能再叠一个整项。 */
 static bool enqueue_tx_line(const char *line, size_t len) {
     if (!s_tx_queue || !line || len == 0 || len >= TX_LINE_MAX_LEN) return false;
-    tx_item_t item;
-    memcpy(item.line, line, len);
-    item.line[len] = '\0';
-    item.len = len;
-    if (xQueueSend(s_tx_queue, &item, 0) != pdTRUE) {
+    tx_item_t *item = malloc(sizeof(*item));
+    if (!item) {
+        ESP_LOGW(TAG, "⚠️ TX 队列项内存分配失败, 丢弃: %.40s", line);
+        return false;
+    }
+    memcpy(item->line, line, len);
+    item->line[len] = '\0';
+    item->len = len;
+    BaseType_t queued = xQueueSend(s_tx_queue, item, 0);
+    free(item);
+    if (queued != pdTRUE) {
         ESP_LOGW(TAG, "⚠️ TX 队列满, 丢弃: %.40s", line);
         return false;
     }
@@ -970,14 +981,24 @@ static const char *json_string_or(const cJSON *root, const char *name,
     return cJSON_IsString(item) ? item->valuestring : fallback;
 }
 
+#define LOW_QUOTA_ALERT_PERCENT 20
+
+/* 低额度提示只在跨过阈值时响一次。上位机每 30 秒会强制重发 token_count,
+ * 若按当前值判断, 额度低于阈值期间会每分钟响一声直到周额度重置。
+ * 只在 rx_task 调用; 额度回升到阈值以上后再次跌落才会重新提醒。 */
+static bool s_low_quota_alerted;
+
 static void play_quota_alert_if_needed(int primary_percent,
                                        int secondary_percent) {
-    /* 0% (彻底耗尽) 也要提醒; 未知用负值表示, 不会误触发 */
+    /* 0% (彻底耗尽) 也要提醒; 未知用负值表示, 不改变状态 */
     int weekly_percent = weekly_percent_from_raw(primary_percent,
                                                   secondary_percent);
-    if (weekly_percent >= 0 && weekly_percent <= 20) {
+    if (weekly_percent < 0) return;
+    bool low = weekly_percent <= LOW_QUOTA_ALERT_PERCENT;
+    if (low && !s_low_quota_alerted) {
         codex_sound_play(CODEX_SOUND_LOW_QUOTA);
     }
+    s_low_quota_alerted = low;
 }
 
 static void handle_line(const char *line) {
@@ -1186,6 +1207,10 @@ static void handle_line(const char *line) {
         // 伪打字机增量帧: 只更新气泡, 不动其他 UI / 宠物状态
         const char *role = json_string_or(root, "role", "thinking");
         if (msg) post_bubble_event(role, msg);
+    } else if (strcmp(t, "hello") == 0) {
+        /* 上位机被强杀后 Windows 不一定把 DTR 拉低, 板端看不到重新连接的边沿就
+         * 不会再发 hello; 上位机因此可以显式索要一次, 不必依赖线路重握手。 */
+        request_hello();
     } else {
         ESP_LOGD(TAG, "🔍 忽略未知事件 type=%s", t);
     }
@@ -1468,7 +1493,14 @@ void codex_link_start(const codex_link_ui_t *ui) {
     lvgl_port_unlock();
     set_link_ui(ui, false);
 
-    ESP_ERROR_CHECK(driver_disk_init());
+    /* 驱动 U 盘不是宠物功能的前提: assets 分区缺失或损坏时只降级, 不能让整机
+     * 反复重启。esp_tinyusb 在没有存储时会按"无介质"应答 MSC, 主机端只是看到
+     * 一个空盘符, CDC 链路不受影响。 */
+    esp_err_t disk_err = driver_disk_init();
+    if (disk_err != ESP_OK) {
+        ESP_LOGW(TAG, "⚠️ 驱动 U 盘不可用 (%s)，以纯 CDC 方式继续运行",
+                 esp_err_to_name(disk_err));
+    }
 
     const tinyusb_config_t tusb_cfg = {
 #if (SOC_USB_OTG_PERIPH_NUM > 1)
@@ -1563,7 +1595,8 @@ static void request_control(bool fast) {
         return;
     }
     if (++s_control_request_id == 0) ++s_control_request_id;
-    char line[TX_LINE_MAX_LEN];
+    /* 控制请求约 110 字节; 这里运行在 codex_touch 任务栈上, 缓冲按需分配。 */
+    char line[CONTROL_LINE_MAX_LEN];
     int n = snprintf(line, sizeof(line),
                      "{\"type\":\"control_request\",\"request_id\":%u,\"context\":\"%s\",\"action\":\"%s\"}\n",
                      (unsigned)s_control_request_id, s_control_context,
@@ -1597,7 +1630,7 @@ void codex_link_toggle_dictation(void) {
         now - s_dictation_pending_at_us < CONTROL_PENDING_TIMEOUT_US) {
         return;
     }
-    char line[TX_LINE_MAX_LEN];
+    char line[CONTROL_LINE_MAX_LEN];
     int n = snprintf(line, sizeof(line),
                      "{\"type\":\"set_dictation\",\"action\":\"toggle\"}\n");
     if (n <= 0 || (size_t)n >= sizeof(line) ||

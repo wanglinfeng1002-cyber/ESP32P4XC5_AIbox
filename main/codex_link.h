@@ -55,6 +55,9 @@
  *     pet_avatar       { type, avatar }
  *                       avatar = "codex|dewey|fireball|rocky|seedy|stacky|bsod|null-signal"
  *
+ *   握手补救:
+ *     hello            { type }   // 上位机没等到 hello 时显式索要一次, 板端原样重发 hello
+ *
  * == 板 -> PC ==
  *     hello            { type, v, fw_ver, name, boot_id, ... }
  *                      DTR/RTS 翻起时主动发; boot_id 每次上电随机生成,

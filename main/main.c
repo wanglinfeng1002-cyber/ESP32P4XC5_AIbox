@@ -48,7 +48,9 @@ static const char *TAG = "CodexPet";
 // ============================================================================
 
 #define TOUCH_I2C_PORT I2C_NUM_1
-#define TOUCH_TASK_STACK_SIZE 4096
+/* LVGL 点击回调 (强度/闪电/logo) 在这个任务里同步执行, 会经过 snprintf 与
+ * ESP_LOGI 的 newlib 格式化路径 (各约 1.2~1.5 KB), 4 KB 余量不足。 */
+#define TOUCH_TASK_STACK_SIZE 6144
 #define TOUCH_TASK_PRIORITY 5
 #define LVGL_TASK_STACK_SIZE (16 * 1024)
 
