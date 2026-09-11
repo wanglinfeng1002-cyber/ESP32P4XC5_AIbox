@@ -1445,7 +1445,9 @@ def write_pm2_ecosystem(exe_override: Path | None = None,
     args = extra_args + ["--headless"]
     args_json = ", ".join(json.dumps(a) for a in args)
     root = cwd_override or tool_root()
-    null_log = "NUL" if sys.platform.startswith("win") else "/dev/null"
+    # PM2 只把 'NULL' / '/dev/null' / '\\.\NUL' 三种写法当空设备 (Utility.checkPathIsNull);
+    # 裸写 "NUL" 会被当成相对 cwd 的普通文件, 在仓库根目录生成一个真实的 NUL 文件并持续写入。
+    null_log = r"\\.\NUL" if sys.platform.startswith("win") else "/dev/null"
     # autorestart 保留为 true 让进程异常退出时自动拉起;
     # min_uptime=10000 + max_restarts=10: 10s 内连续退出超过 10 次就停止重启, 避免端口/锁冲突时的风暴;
     # exp_backoff_restart_delay: 失败时退避到 10s, 给 OS 释放端口/锁的时间.

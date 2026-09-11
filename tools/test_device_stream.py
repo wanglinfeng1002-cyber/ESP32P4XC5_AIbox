@@ -1,4 +1,5 @@
 """串口分段、乱序应答、超长输入及短写的回归验证。"""
+import itertools
 import unittest
 import threading
 from unittest import mock
@@ -71,11 +72,75 @@ class DeviceStreamTest(unittest.TestCase):
     def test_failed_handshake_closes_port(self):
         ser = mock.Mock()
         with mock.patch.object(codex_tail.serial, 'Serial', return_value=ser), \
-             mock.patch.object(codex_tail, 'read_hello', side_effect=codex_tail.serial.SerialException('超时')), \
+             mock.patch.object(codex_tail, 'negotiate_hello', side_effect=codex_tail.serial.SerialException('超时')), \
              mock.patch.object(codex_tail.time, 'sleep'):
             with self.assertRaises(codex_tail.serial.SerialException):
                 codex_tail.open_codex_serial('测试串口', 115200)
         ser.close.assert_called_once()
+
+    def test_negotiate_hello_relinks_when_device_still_thinks_online(self):
+        """板端没收到 DTR 下降沿时不发 hello 但会应答查询: 探测到在线后拉低再拉高应恢复。"""
+        class RelinkSerial(FragmentSerial):
+            def __init__(self):
+                super().__init__(write_size=64)
+                self.line_log = []
+                self.pending = []
+                self.dtr = True
+                self.rts = True
+
+            def __setattr__(self, name, value):
+                if name in ('dtr', 'rts') and 'line_log' in self.__dict__:
+                    self.line_log.append((name, value))
+                    # 只有先看到 DTR 拉低、再拉高, 板端才重新握手
+                    if name == 'dtr' and value and ('dtr', False) in self.line_log:
+                        self.pending.append(b'{"type":"hello","v":5}\n')
+                object.__setattr__(self, name, value)
+
+            def write(self, data):
+                if b'"avatar_status"' in data:
+                    self.pending.append(b'{"type":"avatar_status","active":0}\n')
+                return super().write(data)
+
+            def flush(self):
+                pass
+
+            def readline(self):
+                return self.pending.pop(0) if self.pending else b""
+
+        ser = RelinkSerial()
+        with mock.patch.object(codex_tail.time, 'sleep'):
+            hello = codex_tail.negotiate_hello(ser)
+        self.assertEqual(hello['v'], 5)
+        self.assertIn(('dtr', False), ser.line_log)
+        self.assertEqual(ser.line_log[-1], ('rts', True))
+        # 探测用的 avatar_status 应答不能残留给后续素材同步
+        self.assertIsNone(codex_tail.read_device_event(ser, 'avatar_status', 0))
+
+    def test_negotiate_hello_gives_up_when_device_never_answers(self):
+        """板端完全不应答 (离线卡住或未刷固件) 时不能盲目拉低 DTR, 到期后抛出原始超时。"""
+        class SilentSerial(FragmentSerial):
+            def __init__(self):
+                super().__init__(write_size=64)
+                self.line_log = []
+                self.dtr = True
+                self.rts = True
+
+            def __setattr__(self, name, value):
+                if name in ('dtr', 'rts') and 'line_log' in self.__dict__:
+                    self.line_log.append((name, value))
+                object.__setattr__(self, name, value)
+
+            def flush(self):
+                pass
+
+        ser = SilentSerial()
+        clock = itertools.count(0.0, 3.0)
+        with mock.patch.object(codex_tail.time, 'sleep'), \
+             mock.patch.object(codex_tail.time, 'monotonic', side_effect=lambda: next(clock)):
+            with self.assertRaises(codex_tail.serial.SerialException) as ctx:
+                codex_tail.negotiate_hello(ser)
+        self.assertIn('hello', str(ctx.exception))
+        self.assertNotIn(('dtr', False), ser.line_log)
 
     def test_open_does_not_discard_early_hello(self):
         class HandshakeSerial:

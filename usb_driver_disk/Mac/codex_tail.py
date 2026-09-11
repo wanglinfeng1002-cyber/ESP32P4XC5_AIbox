@@ -2246,6 +2246,62 @@ def read_hello(ser: serial.Serial, timeout_seconds: float = 2.0) -> dict:
     raise serial.SerialException("等待设备 hello 超时")
 
 
+HELLO_FIRST_WAIT_SECONDS = 2.0
+HELLO_RECOVERY_DEADLINE_SECONDS = 10.0
+HELLO_RELINK_LOW_SECONDS = 0.5
+
+
+def negotiate_hello(ser: serial.Serial) -> dict:
+    """DTR 拉高后等 hello; 没等到就做线路重握手, 而不是直接放弃。
+
+    上位机进程被 PM2/任务管理器强杀后, 板端可能没有收到 DTR 下降沿, 仍把线路当作
+    "已连接"; 之后每次重新打开串口都只是 DTR 保持为高, 板端不会再发 hello, 但 JSON
+    命令照常应答。2026-09-11 在 COM3 实测: 设备能应答 avatar_status 时, 把 DTR/RTS
+    拉低 0.5 秒再拉高, 板端按"断开 -> 连接"重新握手, hello 在 0.2 秒内到达。
+    顺序: 1) 显式 hello 请求 (新固件直接重发); 2) avatar_status 探测线路是否在线,
+    在线则拉低再拉高; 3) 探测没有应答就保持 DTR 高继续探测, 等板端迟到进入在线。
+    协议版本不匹配不重试, 直接抛出。"""
+    deadline = time.monotonic() + HELLO_RECOVERY_DEADLINE_SECONDS
+    first_error: Exception
+    try:
+        return read_hello(ser, HELLO_FIRST_WAIT_SECONDS)
+    except serial.SerialException as exc:
+        if "协议版本不匹配" in str(exc):
+            raise
+        first_error = exc
+    attempt = 0
+    while time.monotonic() < deadline:
+        attempt += 1
+        write_control_event(ser, {"type": "hello"})
+        hello = read_device_event(ser, wanted_type="hello", timeout_seconds=0.8)
+        if hello is None:
+            write_control_event(ser, {"type": "avatar_status"})
+            probe = read_device_event(ser, wanted_type="avatar_status",
+                                      timeout_seconds=1.5)
+            if probe is None:
+                # 板端当前把线路当作离线, DTR 已是高电平, 只能等它迟到地进入在线
+                time.sleep(0.5)
+                continue
+            ser.dtr = False
+            ser.rts = False
+            time.sleep(HELLO_RELINK_LOW_SECONDS)
+            ser.dtr = True
+            ser.rts = True
+            hello = read_device_event(ser, wanted_type="hello", timeout_seconds=2.0)
+        if hello is None:
+            continue
+        # 探测期间的 avatar_status 应答不能留给后面的素材同步当作新鲜结果
+        while read_device_event(ser, wanted_type="avatar_status", timeout_seconds=0):
+            pass
+        if int(hello.get("v") or 0) != PROTOCOL_VERSION:
+            raise serial.SerialException(
+                f"协议版本不匹配: PC={PROTOCOL_VERSION}, 设备={hello.get('v')}"
+            )
+        LOG.warning("打开串口时未收到设备 hello, 已通过线路重握手恢复 (第 %d 次尝试)", attempt)
+        return hello
+    raise first_error
+
+
 def write_serial_all(ser, data: bytes) -> None:
     """保留短写的偏移，绝不把剩余字节交给下一条命令。"""
     sent = 0
@@ -2345,7 +2401,7 @@ def open_codex_serial(port: str, baud: int, *, require_hello: bool = True,
         time.sleep(0.05)
         ser.dtr = True
         ser.rts = True
-        hello = read_hello(ser) if require_hello else None
+        hello = negotiate_hello(ser) if require_hello else None
     except Exception:
         ser.close()
         raise
