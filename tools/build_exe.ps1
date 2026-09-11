@@ -1,4 +1,4 @@
-# 把 tools/codex_host_ui.py 打包成 dist/CodexPetHost.exe (PyInstaller --onefile --windowed)
+﻿# 把 tools/codex_host_ui.py 打包成 dist/CodexPetHost.exe (PyInstaller --onefile --windowed)
 # 用法:
 #   .\tools\build_exe.ps1           # 在 .host_venv 里跑 (无需先 activate)
 #   .\tools\build_exe.ps1 -Clean    # 先清 build/dist 缓存
