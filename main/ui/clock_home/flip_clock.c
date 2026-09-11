@@ -5,6 +5,7 @@
 #include "flip_clock_weather_icons.h"
 #include "app_assets.h"
 #include "weather_service.h"
+#include "xz_reminder.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -29,6 +30,9 @@ static void (*s_action_cb)(flip_action_t, int);
 static int s_volume = 70, s_brightness = 100;
 static int s_wifi_level;
 static lv_obj_t *s_wifi_status;
+static lv_obj_t *s_notice_bar, *s_notice_title, *s_notice_detail;
+static char s_notice_title_text[128], s_notice_detail_text[512];
+static bool s_notice_popup;
 void flip_clock_set_action_cb(void (*cb)(flip_action_t, int)) { s_action_cb = cb; }
 void flip_clock_set_control_values(int volume, int brightness) {
     s_volume = volume; s_brightness = brightness;
@@ -997,7 +1001,17 @@ static lv_obj_t *s_last_btn_ico;
 static flip_action_t s_popup_kind;
 static weather_info_t s_last_weather;
 static calendar_info_t s_last_calendar;
+static lv_obj_t *s_rem_list;
+static lv_timer_t *s_rem_poll;
+static uint32_t s_rem_sig = UINT32_MAX;
+static char s_rem_shown[8][XZ_REM_TEXT_MAX];
+static bool s_rem_alert;
 static void popup_close(void) {
+    s_notice_popup = false;
+    if (s_rem_poll) { lv_timer_delete(s_rem_poll); s_rem_poll = NULL; }
+    s_rem_list = NULL;
+    s_rem_sig = UINT32_MAX;
+    if (s_rem_alert) { s_rem_alert = false; xiaozhi_reminder_alarm_stop(); }
     s_almanac_sub = NULL;
     s_almanac_body = NULL;
     s_almanac_key = 0;
@@ -1305,6 +1319,8 @@ static void popup_base(const char *title) {
     lv_label_set_text(label, "关闭"); lv_obj_center(label);
     popup_apply_theme(theme_at(s_theme_idx));
 }
+#include "reminder_ui.inc"
+
 static void slider_cb(lv_event_t *e) {
     int value = lv_slider_get_value(lv_event_get_target(e));
     if (s_popup_kind == FLIP_ACTION_VOLUME) s_volume = value;
@@ -1317,15 +1333,23 @@ static void theme_cb(lv_event_t *e) {
 }
 static void popup_open(flip_action_t kind) {
     s_popup_kind = kind;
-    popup_base(kind == FLIP_ACTION_VOLUME ? "音量" : "亮度与主题");
+    const bool is_volume = kind == FLIP_ACTION_VOLUME;
+    popup_base(is_volume ? "音量" : "亮度与主题");
+    if (is_volume) {
+        /* 宽度和亮度框保持一致（620），只收高：
+           音量框底部没有亮度框那排主题按钮，
+           内容到滑杆底边 y=140 就结束了，再留 30 边距。 */
+        lv_obj_set_height(s_popup_card, 170);
+        lv_obj_center(s_popup_card);
+    }
     s_popup_value = lv_label_create(s_popup_card);
-    lv_label_set_text_fmt(s_popup_value, "%d%%", kind == FLIP_ACTION_VOLUME ? s_volume : s_brightness);
+    lv_label_set_text_fmt(s_popup_value, "%d%%", is_volume ? s_volume : s_brightness);
     lv_obj_align(s_popup_value, LV_ALIGN_TOP_MID, 0, 70);
     s_popup_slider = lv_slider_create(s_popup_card);
     lv_obj_set_size(s_popup_slider, 500, 12);
     lv_obj_align(s_popup_slider, LV_ALIGN_TOP_MID, 0, 128);
-    lv_slider_set_range(s_popup_slider, kind == FLIP_ACTION_VOLUME ? 0 : 10, 100);
-    lv_slider_set_value(s_popup_slider, kind == FLIP_ACTION_VOLUME ? s_volume : s_brightness, LV_ANIM_OFF);
+    lv_slider_set_range(s_popup_slider, is_volume ? 0 : 10, 100);
+    lv_slider_set_value(s_popup_slider, is_volume ? s_volume : s_brightness, LV_ANIM_OFF);
     lv_obj_add_event_cb(s_popup_slider, slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
     if (kind == FLIP_ACTION_BRIGHTNESS) for (int i = 0; i < 3; ++i) {
         lv_obj_t *btn = lv_button_create(s_popup_card);
@@ -1344,6 +1368,62 @@ static void btn_bright_cb(lv_event_t *e) { (void)e; popup_open(FLIP_ACTION_BRIGH
 static void btn_mic_cb(lv_event_t *e) {
     (void)e; if (s_action_cb) s_action_cb(FLIP_ACTION_CHAT, 0);
 }
+void flip_clock_show_notice_details(void) {
+    if (!s_notice_title_text[0]) return;
+    popup_base(s_notice_title_text);
+    s_notice_popup = true;
+    lv_obj_set_size(s_popup_card, 620, 300);
+    lv_obj_center(s_popup_card);
+    lv_obj_t *content = lv_obj_create(s_popup_card);
+    lv_obj_remove_style_all(content);
+    lv_obj_set_size(content, 580, 204);
+    lv_obj_set_pos(content, 20, 76);
+    lv_obj_set_scroll_dir(content, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(content, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_t *body = lv_label_create(content);
+    lv_obj_set_width(body, 560);
+    lv_obj_set_style_text_font(body, small_font(), 0);
+    lv_obj_set_style_text_color(body, lv_color_hex(theme_at(s_theme_idx)->text), 0);
+    lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(body, s_notice_detail_text);
+    lv_obj_set_pos(body, 10, 0);
+}
+
+static void notice_icon_cb(lv_event_t *e) {
+    (void)e;
+    flip_clock_show_notice_details();
+}
+
+static void copy_notice_text(char *dst, size_t capacity, const char *src) {
+    size_t len = strlen(src);
+    if (len >= capacity) {
+        len = capacity - 1;
+        while (len && ((unsigned char)src[len] & 0xc0) == 0x80) --len;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+void flip_clock_set_notice(const char *title, const char *detail) {
+    title = title ? title : "";
+    detail = detail ? detail : "";
+    char next_title[sizeof(s_notice_title_text)], next_detail[sizeof(s_notice_detail_text)];
+    copy_notice_text(next_title, sizeof(next_title), title);
+    copy_notice_text(next_detail, sizeof(next_detail), detail);
+    if (strcmp(s_notice_title_text, next_title) == 0 && strcmp(s_notice_detail_text, next_detail) == 0) return;
+    if (s_notice_popup) popup_close();
+    strcpy(s_notice_title_text, next_title);
+    strcpy(s_notice_detail_text, next_detail);
+    if (!s_notice_bar) return;
+    lv_label_set_text(s_notice_title, s_notice_title_text);
+    char line[sizeof(s_notice_detail_text)];
+    memcpy(line, s_notice_detail_text, sizeof(line));
+    for (char *p = line; *p; ++p) if (*p == '\r' || *p == '\n') *p = ' ';
+    lv_label_set_text(s_notice_detail, line);
+    if (s_notice_title_text[0]) lv_obj_remove_flag(s_notice_bar, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_notice_bar, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void wifi_icon_cb(lv_event_t *e) {
     (void)e; if (s_action_cb) s_action_cb(FLIP_ACTION_WIFI, 0);
 }
@@ -1361,10 +1441,31 @@ static void build_status_icons(struct flip_clock *c) {
     lv_obj_align(s_wifi_status, LV_ALIGN_TOP_RIGHT, -92, 15);
     c->wifi_hit = lv_obj_create(c->cal_panel);
     plain_obj_init(c->wifi_hit);
-    lv_obj_set_size(c->wifi_hit, 240, 54);
+    lv_obj_set_size(c->wifi_hit, 96, 54);
     lv_obj_align(c->wifi_hit, LV_ALIGN_TOP_RIGHT, 0, 0);
     lv_obj_add_flag(c->wifi_hit, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(c->wifi_hit, wifi_icon_cb, LV_EVENT_CLICKED, NULL);
+    s_notice_bar = lv_obj_create(c->root);
+    plain_obj_init(s_notice_bar);
+    lv_obj_set_size(s_notice_bar, 440, 60);
+    lv_obj_align(s_notice_bar, LV_ALIGN_TOP_RIGHT, -116, 4);
+    lv_obj_set_style_bg_opa(s_notice_bar, LV_OPA_50, 0);
+    lv_obj_set_style_radius(s_notice_bar, 10, 0);
+    lv_obj_add_flag(s_notice_bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(s_notice_bar, notice_icon_cb, LV_EVENT_CLICKED, NULL);
+    s_notice_title = lv_label_create(s_notice_bar);
+    s_notice_detail = lv_label_create(s_notice_bar);
+    lv_obj_set_style_text_font(s_notice_title, small_font(), 0);
+    lv_obj_set_style_text_font(s_notice_detail, small_font(), 0);
+    lv_obj_set_width(s_notice_title, 416);
+    lv_obj_set_width(s_notice_detail, 416);
+    lv_label_set_long_mode(s_notice_title, LV_LABEL_LONG_DOT);
+    lv_label_set_long_mode(s_notice_detail, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(s_notice_title, 12, 1);
+    lv_obj_set_pos(s_notice_detail, 12, 29);
+    s_notice_title_text[0] = s_notice_detail_text[0] = '\0';
+    lv_label_set_text(s_notice_title, "");
+    lv_label_set_text(s_notice_detail, "");
 }
 void flip_clock_set_wifi_level(int level) { s_wifi_level = level; }
 static void refresh_status_icons(struct flip_clock *c) {
@@ -1373,6 +1474,9 @@ static void refresh_status_icons(struct flip_clock *c) {
     for (int i = 0; i < 4; ++i)
         lv_obj_set_style_bg_color(c->wifi_bar[i], lv_color_hex(i < s_wifi_level ? th->accent : th->face_bot), 0);
     lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(th->subtext), 0);
+    lv_obj_set_style_bg_color(s_notice_bar, lv_color_hex(th->face_top), 0);
+    lv_obj_set_style_text_color(s_notice_title, lv_color_hex(th->accent), 0);
+    lv_obj_set_style_text_color(s_notice_detail, lv_color_hex(th->subtext), 0);
     // 未联网时不再在右上角写“点击配网”：未配网会自动弹配网框
     // （见 axs15260_display.cc 的 ShowProvisionPopup），这里只留信号格。
     lv_label_set_text(s_wifi_status, "");
@@ -1837,6 +1941,7 @@ static void clock_tick_cb(lv_timer_t *t) {
     struct flip_clock *c = lv_timer_get_user_data(t);
     if (!c || !c->visible) return;
     refresh_status_icons(c);
+    refresh_reminder_icons(c);
     weather_info_t weather = {0};
     calendar_info_t calendar = {0};
     weather_service_copy_weather(&weather);
@@ -1921,6 +2026,8 @@ flip_clock_t *flip_clock_create(lv_obj_t *parent)
     build_calendar_panel(c, scr_w, scr_h);
     build_top_bar(c, scr_w);
     build_status_icons(c);
+    build_reminder_icon(c);
+    c->st_rem_cnt = -1;
     build_ctrl_buttons(c);
 
     c->digit_row = lv_obj_create(c->root);
@@ -1971,6 +2078,8 @@ void flip_clock_delete(flip_clock_t *clock)
     if (!c) {
         return;
     }
+    s_notice_bar = s_notice_title = s_notice_detail = NULL;
+    s_notice_title_text[0] = s_notice_detail_text[0] = '\0';
     if (c->tick_timer) {
         lv_timer_delete(c->tick_timer);
         c->tick_timer = NULL;

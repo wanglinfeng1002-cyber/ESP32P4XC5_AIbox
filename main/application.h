@@ -33,6 +33,7 @@
 #define MAIN_EVENT_STOP_LISTENING       (1 << 11)
 #define MAIN_EVENT_STATE_CHANGED        (1 << 12)
 #define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
+#define MAIN_EVENT_REMINDER             (1 << 14)
 
 
 enum AecMode {
@@ -124,6 +125,7 @@ public:
     void ResetProtocol();
 
 private:
+    friend class ReminderController;
     Application();
     ~Application();
 

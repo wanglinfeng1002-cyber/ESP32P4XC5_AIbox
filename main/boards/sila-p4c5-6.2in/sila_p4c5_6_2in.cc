@@ -7,6 +7,7 @@
 #include "slia_audio_es8389/es8389_audio_codec.h"
 #include "wifi_board.h"
 #include "application.h"
+#include "services/reminder/reminder_controller.h"
 #include "config.h"
 #include "axs15260_display.h"
 
@@ -245,6 +246,7 @@ public:
         InitializeDisplay();
         InitializeTouch();
         GetBacklight()->RestoreBrightness();
+        ReminderController::GetInstance().RegisterTools();
         ESP_LOGI(TAG, "SilaP4C5 6.2 寸板级初始化完成");
     }
 
@@ -256,7 +258,11 @@ public:
             AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
             AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8389_ADDR,
             false,   // 本板 MCLK 未连线，ES8389 从 BCLK/LRCK 派生内部时钟
+#ifdef CONFIG_TOUCH_ONLY_INTERRUPTION
+            false);  // 触摸打断模式只采集麦克风，不建立 AEC 参考通道。
+#else
             true);   // 打开 DAC 回放参考通道，供设备端 AEC 使用
+#endif
         return &audio_codec;
     }
 

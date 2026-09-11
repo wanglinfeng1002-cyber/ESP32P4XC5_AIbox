@@ -211,6 +211,8 @@ private:
     std::string description_;
     PropertyList properties_;
     std::function<ReturnValue(const PropertyList&)> callback_;
+    std::string raw_schema_;
+    std::function<ReturnValue(const cJSON*)> raw_callback_;
     bool user_only_ = false;
 
 public:
@@ -222,6 +224,13 @@ public:
         description_(description), 
         properties_(properties), 
         callback_(callback) {}
+
+    // 保留移植工具的原始 JSON 参数，支持可选字段和小数分钟，避免整型截断。
+    McpTool(const std::string& name, const std::string& description,
+            const std::string& schema, std::function<ReturnValue(const cJSON*)> callback)
+        : name_(name), description_(description), raw_schema_(schema), raw_callback_(callback) {}
+    bool uses_raw_arguments() const { return static_cast<bool>(raw_callback_); }
+    std::string CallRaw(const cJSON* arguments) { return SerializeResult(raw_callback_(arguments)); }
 
     void set_user_only(bool user_only) { user_only_ = user_only; }
     inline const std::string& name() const { return name_; }
@@ -250,6 +259,10 @@ public:
             cJSON_AddItemToObject(input_schema, "required", required_array);
         }
         
+        if (uses_raw_arguments()) {
+            cJSON_Delete(input_schema);
+            input_schema = cJSON_Parse(raw_schema_.c_str());
+        }
         cJSON_AddItemToObject(json, "inputSchema", input_schema);
 
         // Add audience annotation if the tool is user only (invisible to AI)
@@ -270,7 +283,10 @@ public:
     }
 
     std::string Call(const PropertyList& properties) {
-        ReturnValue return_value = callback_(properties);
+        return SerializeResult(callback_(properties));
+    }
+
+    std::string SerializeResult(ReturnValue return_value) {
         // 返回结果
         cJSON* result = cJSON_CreateObject();
         cJSON* content = cJSON_CreateArray();

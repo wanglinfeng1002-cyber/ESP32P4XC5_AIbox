@@ -203,15 +203,15 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
 //   fetch       = fetch_with_delay() 取回的帧数
 //   wn          = 交给 WakeNet 判断的帧数
 //   out峰值     = AFE 输出（AEC/NS 之后）的峰值，WakeNet 看到的就是这个
-// 定位完把 XZ_AFE_PROBE 改回 0。
-#define XZ_AFE_PROBE 1
+// 与输入探针共用诊断配置，正常固件不采集这些统计。
+#define XZ_AFE_PROBE CONFIG_XZ_AUDIO_DIAGNOSTICS
 
 #if XZ_AFE_PROBE
 namespace {
 struct AfeProbe {
     int64_t last_us = 0;
-    int drop = 0;
-    int fed = 0;
+    std::atomic<int> drop{0};
+    std::atomic<int> fed{0};
     int fetch = 0;
     int wn = 0;
     int32_t out_peak = 0;
@@ -286,6 +286,16 @@ void AfeAudioEngine::EnableDeviceAec(bool enable) {
     UpdateAecState();
 }
 
+void AfeAudioEngine::SetPlaybackActive(bool active) {
+    const int64_t now = esp_timer_get_time();
+    // 留 300 ms 覆盖 I2S 排空和扬声器尾音；此值是待实机调校的保守软件窗口。
+    if (active) playback_tail_until_us_ = now + 300000;
+    const bool reference_active = active || now < playback_tail_until_us_;
+    if (playback_reference_active_.exchange(reference_active) != reference_active) {
+        UpdateAecState();
+    }
+}
+
 bool AfeAudioEngine::HasWakeWord() const {
     return wake_detector_ != WakeDetector::kNone;
 }
@@ -351,22 +361,35 @@ void AfeAudioEngine::UpdateAecState() {
 
 void AfeAudioEngine::ApplyAfeControls() {
     EventBits_t bits = xEventGroupGetBits(event_group_);
-    if (wake_detector_ == WakeDetector::kWakeNet) {
-        if (bits & kWakeWordEnabled) {
-            afe_iface_->enable_wakenet(afe_data_);
+    const bool wake = wake_detector_ == WakeDetector::kWakeNet && (bits & kWakeWordEnabled);
+    if (wake_detector_ == WakeDetector::kWakeNet && wake != applied_wakenet_) {
+        int ret = wake ? afe_iface_->enable_wakenet(afe_data_) : afe_iface_->disable_wakenet(afe_data_);
+        if (ret < 0) {
+            ESP_LOGE(TAG, "切换 WakeNet 失败：目标=%d 返回=%d", wake, ret);
+            afe_control_dirty_ = true;
         } else {
-            afe_iface_->disable_wakenet(afe_data_);
+            applied_wakenet_ = ret == 1;
+            if (applied_wakenet_ != wake) afe_control_dirty_ = true;
         }
     }
     if (codec_->input_reference()) {
-        const bool enable_aec = (bits & kWakeWordEnabled) ||
-            (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
-        if (enable_aec) {
-            afe_iface_->enable_aec(afe_data_);
-        } else {
-            afe_iface_->disable_aec(afe_data_);
+        // ES8389 待机参考通道可能包含近端串扰；没有播放时不应仅因开启唤醒就开启 AEC。
+        const bool enable_aec = playback_reference_active_.load() &&
+            ((bits & kWakeWordEnabled) ||
+             (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled)));
+        if (enable_aec != applied_aec_) {
+            int ret = enable_aec ? afe_iface_->enable_aec(afe_data_) : afe_iface_->disable_aec(afe_data_);
+            if (ret < 0) {
+                ESP_LOGE(TAG, "切换回声消除失败：目标=%d 返回=%d", enable_aec, ret);
+                afe_control_dirty_ = true;
+            } else {
+                applied_aec_ = ret == 1;
+                if (applied_aec_ != enable_aec) afe_control_dirty_ = true;
+            }
         }
     }
+    ESP_LOGD(TAG, "音频控制：唤醒=%d AEC=%d 播放参考=%d", applied_wakenet_, applied_aec_,
+             playback_reference_active_.load());
 }
 
 void AfeAudioEngine::ApplyPendingReset() {
@@ -429,11 +452,10 @@ void AfeAudioEngine::ProcessingTask() {
             } else if (now - g_afe_probe.last_us >= 2000000) {
                 ESP_LOGI(TAG, "AFE探针：active=%d wake=%d drop=%d fed=%d fetch=%d wn=%d out峰值=%d",
                          (bits & kAfeActive) ? 1 : 0, (bits & kWakeWordEnabled) ? 1 : 0,
-                         g_afe_probe.drop, g_afe_probe.fed, g_afe_probe.fetch,
+                         g_afe_probe.drop.exchange(0, std::memory_order_relaxed),
+                         g_afe_probe.fed.exchange(0, std::memory_order_relaxed), g_afe_probe.fetch,
                          g_afe_probe.wn, (int)g_afe_probe.out_peak);
                 g_afe_probe.last_us = now;
-                g_afe_probe.drop = 0;
-                g_afe_probe.fed = 0;
                 g_afe_probe.fetch = 0;
                 g_afe_probe.wn = 0;
                 g_afe_probe.out_peak = 0;

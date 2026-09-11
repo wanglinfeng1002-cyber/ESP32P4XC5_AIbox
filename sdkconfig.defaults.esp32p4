@@ -1,9 +1,9 @@
 CONFIG_IDF_TARGET="esp32p4"
-# 本板 P4 为 v1.3 芯片（xiaozhi 默认按 v3.x，必须切回 v1.x）
+# This board uses P4 revision 1.3 instead of the upstream 3.x default.
 CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
 CONFIG_ESP32P4_REV_MIN_100=y
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-# XL 界面的字体/图标全编进固件，镜像约 5.7MB，装不进默认 16m.csv 的 4MB 槽
+# The XL application exceeds the 4MB app slot in the default 16m.csv.
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/v2/16m_xl.csv"
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 
@@ -23,11 +23,11 @@ CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 
 CONFIG_SLAVE_IDF_TARGET_ESP32C5=y
 
-# ===== 本板 Sila P4+C5 6.2 寸（AXS15260D 452x1280）=====
+# Sila P4+C5 6.2-inch board with AXS15260D 452x1280.
 CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN=y
-# 本板 P4 模组 PSRAM 为 HEX 模式（与已验证的屏幕分支一致）
+# HEX PSRAM mode matches the validated display configuration.
 CONFIG_SPIRAM_MODE_HEX=y
-# ESP-Hosted SDIO（C5 协处理器）引脚
+# ESP-Hosted SDIO pins for the C5 coprocessor.
 CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
 CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
 CONFIG_ESP_HOSTED_SDIO_4_BIT_BUS=y
@@ -39,23 +39,24 @@ CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=16
 CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=17
 CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
 CONFIG_ESP_HOSTED_SLAVE_RESET_ON_EVERY_HOST_BOOTUP=y
-# 关闭 SDIO 内存池：xiaozhi 占用大量内部 DMA RAM，内存池一次性大块 DMA 预分配会失败
-# (assert buf_mp_g @ sdio_drv.c:255)。关掉后改用按需分配，绕开该断言。
+# Allocate SDIO buffers on demand to avoid a large internal DMA pool allocation
+# failing at assert buf_mp_g in sdio_drv.c:255.
 # CONFIG_ESP_HOSTED_USE_MEMPOOL is not set
 
 CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=y
-CONFIG_USE_DEVICE_AEC=y
+CONFIG_TOUCH_ONLY_INTERRUPTION=y
+# CONFIG_USE_DEVICE_AEC is not set
 # CONFIG_USE_SERVER_AEC is not set
 
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 
-# 🔒 WakeNet/AFE 的 P4 汇编优化内核不能访问 RTC FAST heap。
-#    实测（2.4.2 升级后）唤醒模型的某块缓冲被分到 0x5010xxxx，
+# P4 optimized WakeNet/AFE assembly cannot access RTC FAST heap.
+#    After upgrading to 2.4.2, a model buffer was allocated at 0x5010xxxx:
 #    afe_wn_run_single_mic -> wakenet9_model_run_step1 -> dl_layer_liglu_i16
 #    -> dl_esp32p4_sr_pointwise_conv1d_qacc_i16o16k8b16_loop_t
-#    在那里取数直接 Load access fault（MCAUSE=5, MTVAL=0x5010cea0），开机就重启。
-#    把 RTC FAST 排除出 heap，音频缓冲就不会落进这个区间。
-#    这条是 6.2in-desk-setup 旧固件就有的结论，换框架重建配置时漏了。
+#    This caused a boot-time Load access fault (MCAUSE=5, MTVAL=0x5010cea0).
+#    Exclude RTC FAST from heap to keep audio buffers out of this region.
+#    Preserve this setting from the validated 6.2in-desk-setup firmware.
 # CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP is not set
 
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
@@ -67,27 +68,33 @@ CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=1024
 CONFIG_LV_USE_SNAPSHOT=y
 
 # ============================================================================
-# 🖥️ 6.2 寸 AXS15260D 专用（下列每项都来自 6.2in-desk-setup 分支的实测结论）
+# AXS15260D settings validated on the 6.2in-desk-setup branch.
 # ============================================================================
-# PPA 硬件旋转：esp_lvgl_port 在 sw_rotate 且旋转角>0 时改用 P4 的 PPA 外设做
-# 旋转，替代 CPU 逐像素软旋转。本屏固定横屏 90°，受益明显。
+# Use PPA instead of per-pixel CPU rotation in esp_lvgl_port.
+# This display uses a fixed 90-degree landscape rotation.
 CONFIG_LVGL_PORT_ENABLE_PPA=y
-# 注意：多个软件绘制单元需要 CONFIG_LV_OS_FREERTOS，而 xiaozhi 框架固定用
-# LV_OS_NONE（lvgl_port 自己持锁），因此这里保持单绘制单元。
+# LVGL workers require the FreeRTOS backend; the board CMake adapts stack units.
+# CONFIG_LV_OS_NONE is not set
+CONFIG_LV_OS_FREERTOS=y
+CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2
+CONFIG_LV_DRAW_THREAD_STACK_SIZE=8192
 CONFIG_LV_DEF_REFR_PERIOD=15
 CONFIG_LV_OBJ_STYLE_CACHE=y
-# 1280x452 RGB888 整屏搬运，DSI 中断放 IRAM 才不掉帧
+# Place DSI interrupts in IRAM for full-screen 1280x452 RGB888 transfers.
 CONFIG_LCD_DSI_ISR_HANDLER_IN_IRAM=y
-# 200MHz HEX PSRAM 时序（缺 L2 cache 配置会悄悄损坏 framebuffer 导致花屏）
+# 200MHz HEX PSRAM requires these L2 cache settings to avoid frame corruption.
 CONFIG_CACHE_L2_CACHE_256KB=y
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
 CONFIG_ESP_LDO_RESERVE_PSRAM=y
 CONFIG_ESP_LDO_CHAN_PSRAM_DOMAIN=2
 CONFIG_ESP_LDO_VOLTAGE_PSRAM_1800_MV=y
-# 首帧渲染 1280x452 会占住 CPU0 超过默认看门狗超时，饿死 IDLE0 触发 panic
+# Initial 1280x452 rendering can starve IDLE0 beyond the default WDT timeout.
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
-# XL 界面的数字字体（app_assets.c 直接引用 LVGL 内置的这两号）
+# XL UI uses the built-in 24px numeric font.
 CONFIG_LV_FONT_MONTSERRAT_24=y
-CONFIG_LV_FONT_MONTSERRAT_40=y
-# 触摸屏配网页需要虚拟键盘（xiaozhi 默认把 KEYBOARD 关了省 flash）
+# CONFIG_LV_FONT_MONTSERRAT_40 is not set
+# The touch provisioning page requires the virtual keyboard.
 CONFIG_LV_USE_KEYBOARD=y
+
+# CONFIG_XZ_AUDIO_DIAGNOSTICS is not set
+# CONFIG_XZ_DISPLAY_DIAGNOSTICS is not set

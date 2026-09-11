@@ -75,13 +75,15 @@ static void home_cb(lv_event_t *e) { (void)e; if (s_home_cb) s_home_cb(); }
 
 static void touch_cb(lv_event_t *e) {
     (void)e;
-    // 聆听/回答期间的点击不重复建链；拖动聊天记录也不触发新的会话。
-    if (!s_home && (s_state == XZ_SHELL_IDLE || s_state == XZ_SHELL_ERROR) && s_wake_cb) s_wake_cb();
+    // 回答时点击打断，聆听和连接期间忽略点击，避免重复建链或关闭录音。
+    if (!s_home && (s_state == XZ_SHELL_IDLE || s_state == XZ_SHELL_ERROR ||
+                    s_state == XZ_SHELL_SPEAKING) && s_wake_cb) s_wake_cb();
 }
 
 static void bind_touch(lv_obj_t *obj) {
     lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(obj, touch_cb, LV_EVENT_CLICKED, NULL);
+    // 使用短点击，拖动聊天记录或长按不会误触发打断。
+    lv_obj_add_event_cb(obj, touch_cb, LV_EVENT_SHORT_CLICKED, NULL);
 }
 
 esp_err_t xz_shell_create(void) {

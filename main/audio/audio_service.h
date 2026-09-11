@@ -119,6 +119,10 @@ public:
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
     bool IsPlaybackIdle();
+    struct PlaybackCounters { uint32_t received, decoded, played, nonzero; };
+    PlaybackCounters GetPlaybackCounters() const {
+        return {received_packets_.load(), decoded_frames_.load(), played_frames_.load(), nonzero_frames_.load()};
+    }
     bool IsWakeWordRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING; }
     bool IsAudioProcessorRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING; }
     bool IsAfeWakeWord();
@@ -139,6 +143,7 @@ public:
 
 private:
     AudioCodec* codec_ = nullptr;
+    std::atomic<uint32_t> received_packets_{0}, decoded_frames_{0}, played_frames_{0}, nonzero_frames_{0};
     AudioServiceCallbacks callbacks_;
     std::unique_ptr<AudioEngine> audio_engine_;
     std::unique_ptr<AudioDebugger> audio_debugger_;

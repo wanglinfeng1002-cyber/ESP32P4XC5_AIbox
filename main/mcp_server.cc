@@ -517,6 +517,26 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
         return;
     }
 
+    if ((*tool_iter)->uses_raw_arguments()) {
+        // 网络回调返回后原 JSON 会释放，主任务必须持有自己的参数副本。
+        auto arguments = std::shared_ptr<cJSON>(tool_arguments ? cJSON_Duplicate(tool_arguments, true)
+                                                              : cJSON_CreateObject(), cJSON_Delete);
+        if (!arguments) {
+            ReplyError(id, "工具参数复制失败：内存不足");
+            return;
+        }
+        auto tool = *tool_iter;
+        Application::GetInstance().Schedule([this, id, tool, arguments]() {
+            try {
+                ReplyResult(id, tool->CallRaw(arguments.get()));
+            } catch (const std::exception& e) {
+                ESP_LOGE(TAG, "工具执行失败：%s", e.what());
+                ReplyError(id, e.what());
+            }
+        });
+        return;
+    }
+
     PropertyList arguments = (*tool_iter)->properties();
     try {
         for (auto& argument : arguments) {

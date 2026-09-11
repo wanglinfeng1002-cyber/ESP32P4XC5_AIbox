@@ -904,6 +904,29 @@ config WAKE_WORD_DETECTION_IN_LISTENING
         which allows interrupting the current conversation.
         When disabled (default), wake word detection is turned off during listening.
 
+config XZ_DISPLAY_DIAGNOSTICS
+    bool "输出界面绘制耗时统计"
+    depends on BOARD_TYPE_SILA_P4C5_6_2IN
+    default n
+    help
+        每五秒输出实际渲染次数、平均和最大耗时及内部堆余量。
+        用于比较单绘制单元与双绘制单元，正常固件默认关闭。
+
+config XZ_AUDIO_DIAGNOSTICS
+    bool "启用麦克风和 AFE 周期诊断探针"
+    default n
+    help
+        启用后每两秒输出输入峰值和 AFE 帧统计，用于现场唤醒排查。
+        默认关闭以减少音频热路径统计；唤醒事件、错误和提醒播放计数仍保留。
+
+config TOUCH_ONLY_INTERRUPTION
+    bool "回答期间仅允许触摸或按键打断"
+    default y if BOARD_TYPE_SILA_P4C5_6_2IN
+    default n
+    help
+        关闭设备端和服务端 AEC，回答期间关闭录音上传及唤醒词检测。
+        待机仍可通过唤醒词进入对话，回答期间通过触摸或按键打断。
+
 config USE_AUDIO_PROCESSOR
     bool "Enable AFE Audio Processing"
     default y
@@ -916,6 +939,7 @@ config USE_AUDIO_PROCESSOR
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"
     default n
+    depends on !TOUCH_ONLY_INTERRUPTION
         depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_ESP32_S3_BOX_3 || BOARD_TYPE_ESP32_S3_BOX || BOARD_TYPE_ESP32_S3_BOX_LITE \
         || BOARD_TYPE_LICHUANG_DEV_S3 || BOARD_TYPE_RYMCU_BIGSMART || BOARD_TYPE_ESP32_S3_KORVO_2_V3 || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75|| BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_1_83\
         || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_06 || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_4B || BOARD_TYPE_WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_4B || BOARD_TYPE_WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_4_3 || BOARD_TYPE_WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_5 \
@@ -932,6 +956,7 @@ config USE_SERVER_AEC
     bool "Enable Server-Side AEC (Unstable)"
     default n
     depends on USE_AUDIO_PROCESSOR
+    depends on !TOUCH_ONLY_INTERRUPTION
     help
         To work perperly, server-side AEC requires server support
 

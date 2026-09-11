@@ -10,6 +10,9 @@
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+#include "services/reminder/reminder_controller.h"
+#endif
 
 #include <driver/gpio.h>
 #include <esp_log.h>
@@ -97,6 +100,9 @@ void Application::Initialize() {
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
     mcp_server.AddUserOnlyTools();
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+    ReminderController::GetInstance().Initialize();
+#endif
 
     // Set network event callback for UI updates and network state handling
     board.SetNetworkEventCallback([this](NetworkEvent event, const std::string& data) {
@@ -174,7 +180,7 @@ void Application::Run() {
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED;
+        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_REMINDER;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -257,6 +263,9 @@ void Application::Run() {
             }
         }
 
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+        if (bits & MAIN_EVENT_REMINDER) ReminderController::GetInstance().Tick();
+#endif
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
@@ -273,6 +282,9 @@ void Application::Run() {
 }
 
 void Application::HandleNetworkConnectedEvent() {
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+    ReminderController::GetInstance().SetOnline(true);
+#endif
     ESP_LOGI(TAG, "Network connected");
     auto state = GetDeviceState();
 
@@ -300,6 +312,9 @@ void Application::HandleNetworkConnectedEvent() {
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+    ReminderController::GetInstance().SetOnline(false);
+#endif
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
@@ -534,6 +549,9 @@ void Application::InitializeProtocol() {
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+            ReminderController::GetInstance().OnDisconnected();
+#endif
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
@@ -554,11 +572,17 @@ void Application::InitializeProtocol() {
             }
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+                    ReminderController::GetInstance().OnTtsStart();
+#endif
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+                    if (ReminderController::GetInstance().OnTtsStop()) return;
+#endif
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -594,6 +618,9 @@ void Application::InitializeProtocol() {
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
                 Schedule([display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+                    if (ReminderController::GetInstance().SuppressStt()) return;
+#endif
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -625,6 +652,14 @@ void Application::InitializeProtocol() {
             auto status = cJSON_GetObjectItem(root, "status");
             auto message = cJSON_GetObjectItem(root, "message");
             auto emotion = cJSON_GetObjectItem(root, "emotion");
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+            if (cJSON_IsString(message) && strstr(message->valuestring, "Detect is only for wake words")) {
+                Schedule([message = std::string(message->valuestring)]() {
+                    ReminderController::GetInstance().OnAlert(message);
+                });
+                return;
+            }
+#endif
             if (cJSON_IsString(status) && cJSON_IsString(message) && cJSON_IsString(emotion)) {
                 Alert(status->valuestring, message->valuestring, emotion->valuestring,
                       Lang::Sounds::OGG_VIBRATION);
@@ -705,6 +740,9 @@ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_
 
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+    ReminderController::GetInstance().OnUserInterrupt();
+#endif
 
     if (state == kDeviceStateActivating) {
         SetDeviceState(kDeviceStateIdle);
@@ -735,6 +773,12 @@ void Application::HandleToggleChatEvent() {
         SetListeningMode(mode);
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
+#ifdef CONFIG_TOUCH_ONLY_INTERRUPTION
+        // 清除本地排队音频后立即转入聆听，不等待服务端返回 tts.stop。
+        audio_service_.ResetDecoder();
+        SetListeningMode(GetDefaultListeningMode());
+        ESP_LOGI(TAG, "触摸或按键打断：已清除剩余播报，转入聆听");
+#endif
     } else if (state == kDeviceStateListening) {
         protocol_->CloseAudioChannel();
     }
@@ -815,6 +859,13 @@ void Application::HandleWakeWordDetectedEvent() {
 
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
+#ifdef CONFIG_TOUCH_ONLY_INTERRUPTION
+    // 状态切换前已投递的检测事件也不能打断正在进行的会话。
+    if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
+        ESP_LOGI(TAG, "触摸打断模式：忽略会话期间的唤醒事件");
+        return;
+    }
+#endif
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
     if (state == kDeviceStateIdle) {
@@ -951,11 +1002,17 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
 
+#ifdef CONFIG_TOUCH_ONLY_INTERRUPTION
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(false);
+            ESP_LOGI(TAG, "回答期间已关闭语音检测，请触摸屏幕打断");
+#else
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }
+#endif
             audio_service_.ResetDecoder();
             break;
         case kDeviceStateWifiConfiguring:
@@ -969,6 +1026,9 @@ void Application::HandleStateChangedEvent() {
 }
 
 void Application::StartListeningAudio() {
+#ifdef CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN
+    if (ReminderController::GetInstance().BlockListening()) return;
+#endif
     // Runs in the main loop, either directly from HandleStateChangedEvent or
     // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
     if (GetDeviceState() != kDeviceStateListening) {
@@ -989,7 +1049,7 @@ void Application::StartListeningAudio() {
 }
 
 void Application::ConfigureWakeWordForListening() {
-#ifdef CONFIG_WAKE_WORD_DETECTION_IN_LISTENING
+#if defined(CONFIG_WAKE_WORD_DETECTION_IN_LISTENING) && !defined(CONFIG_TOUCH_ONLY_INTERRUPTION)
     // Enable wake word detection in listening mode (configured via Kconfig)
     audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
 #else
@@ -1151,6 +1211,10 @@ void Application::SendMcpMessage(const std::string& payload) {
 }
 
 void Application::SetAecMode(AecMode mode) {
+#ifdef CONFIG_TOUCH_ONLY_INTERRUPTION
+    // 防止运行时设置重新切换为实时录音和语音自动打断。
+    mode = kAecOff;
+#endif
     aec_mode_ = mode;
     Schedule([this]() {
         auto& board = Board::GetInstance();

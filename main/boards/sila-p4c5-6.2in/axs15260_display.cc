@@ -3,6 +3,7 @@
 
 #include "axs15260_display.h"
 #include "xl_provision_backend.h"
+#include "home_notice.h"
 
 #include "application.h"
 #include "board.h"
@@ -16,6 +17,7 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <ctime>
@@ -27,6 +29,7 @@ extern "C" {
 #include "flip_clock.h"
 #include "weather_service.h"
 #include "xz_shell.h"
+#include "xz_reminder.h"
 }
 
 #define TAG "Axs15260Display"
@@ -36,6 +39,37 @@ extern "C" {
 #define XL_PREFS_NS "xl_ui"
 
 namespace {
+
+#if CONFIG_XZ_DISPLAY_DIAGNOSTICS
+// 回调和统计定时器均在持有 port 锁的 LVGL 任务执行。
+struct RenderStatistics {
+    int64_t start_us = 0;
+    int64_t total_us = 0;
+    int64_t max_us = 0;
+    uint32_t frames = 0;
+};
+RenderStatistics s_render_stats;
+
+void OnRenderEvent(lv_event_t* event) {
+    if (lv_event_get_code(event) == LV_EVENT_RENDER_START) {
+        s_render_stats.start_us = esp_timer_get_time();
+    } else if (lv_event_get_code(event) == LV_EVENT_RENDER_READY) {
+        const auto elapsed = esp_timer_get_time() - s_render_stats.start_us;
+        s_render_stats.total_us += elapsed;
+        if (elapsed > s_render_stats.max_us) s_render_stats.max_us = elapsed;
+        ++s_render_stats.frames;
+    }
+}
+
+void PrintRenderStatistics(lv_timer_t*) {
+    ESP_LOGI(TAG, "界面绘制统计：单元=%d 帧数=%" PRIu32 " 平均=%lldus 最大=%lldus 内部堆=%u LVGL栈余量=%u",
+             LV_DRAW_SW_DRAW_UNIT_CNT, s_render_stats.frames,
+             s_render_stats.frames ? s_render_stats.total_us / s_render_stats.frames : 0LL,
+             s_render_stats.max_us, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+    s_render_stats = {};
+}
+#endif
 
 int s_volume = 70;
 int s_brightness = 75;
@@ -53,12 +87,14 @@ int s_theme = 0;
 //    （实测在连上 Wi-Fi、报 NetworkEvent::Connecting 的那一刻必崩）。
 //    所以这里改成：任何任务都只往队列里塞一份拷贝，真正的界面操作统一由 LVGL 任务
 //    （16KB 栈）在 UiTick 里做。这也是换框架前 main.c 用的同一套办法。
-enum class UiKind { kStatus, kEmotion, kMessage, kClear };
+enum class UiKind { kStatus, kEmotion, kMessage, kClear, kReminderAlert, kNotification };
 
 struct UiMsg {
     UiKind kind;
     xz_shell_role_t role;
     xz_shell_state_t state;
+    DeviceState device_state;
+    int duration_ms;
     char text[];        // 柔性数组，字符串跟在结构体后面
 };
 
@@ -66,8 +102,10 @@ QueueHandle_t s_ui_queue = nullptr;
 /* DrainUiQueue 是自由函数，切表情要拿到 current_theme_ 和 gif_controller_，
    这里存一份实例指针；本板只会有一个显示对象。 */
 Axs15260Display* s_display = nullptr;
+HomeNotice s_home_notice;
 
-void PostUi(UiKind kind, xz_shell_role_t role, xz_shell_state_t state, const char* text) {
+void PostUi(UiKind kind, xz_shell_role_t role, xz_shell_state_t state, const char* text,
+            int duration_ms = 3000) {
     if (s_ui_queue == nullptr) {
         return;             // 界面还没建好，早期消息直接丢
     }
@@ -80,6 +118,8 @@ void PostUi(UiKind kind, xz_shell_role_t role, xz_shell_state_t state, const cha
     msg->kind = kind;
     msg->role = role;
     msg->state = state;
+    msg->device_state = Application::GetInstance().GetDeviceState();
+    msg->duration_ms = duration_ms;
     if (len != 0) {
         memcpy(msg->text, text, len);
     }
@@ -96,8 +136,16 @@ void DrainUiQueue() {
     // 单次最多处理 8 条，别让一波长回复把这一帧渲染拖死
     for (int i = 0; i < 8 && xQueueReceive(s_ui_queue, &msg, 0) == pdPASS; ++i) {
         switch (msg->kind) {
+        case UiKind::kReminderAlert:
+            flip_clock_show_reminder_alert(msg->text);
+            break;
         case UiKind::kStatus:
+            s_home_notice.SetStatus(msg->device_state, msg->text);
             xz_shell_set_status(msg->state, msg->text);
+            break;
+        case UiKind::kNotification:
+            s_home_notice.SetState(msg->device_state);
+            s_home_notice.Notify(msg->text, msg->duration_ms, esp_timer_get_time() / 1000);
             break;
         case UiKind::kEmotion:
             if (s_display != nullptr) {
@@ -105,6 +153,10 @@ void DrainUiQueue() {
             }
             break;
         case UiKind::kMessage:
+            if (msg->role == XZ_ROLE_SYSTEM) {
+                s_home_notice.SetState(msg->device_state);
+                s_home_notice.SetMessage(msg->text, esp_timer_get_time() / 1000);
+            }
             if (msg->text[0] == '\0') {
                 // xiaozhi 用空串表示「这条到此为止」，对气泡列表就是结束本轮合并
                 xz_shell_end_bot_turn();
@@ -129,6 +181,12 @@ void OnHomeAction(flip_action_t action, int value) {
         app.Schedule([]() { Application::GetInstance().ToggleChatState(); });
         break;
     case FLIP_ACTION_WIFI:
+        if (app.GetDeviceState() == kDeviceStateActivating ||
+            app.GetDeviceState() == kDeviceStateUpgrading) {
+            // 当前状态不允许切换网络，展示已有激活信息，避免打开必然扫描失败的列表。
+            flip_clock_show_notice_details();
+            break;
+        }
         // 直接在屏上配网（网络列表 + 虚拟键盘），不需要手机连热点。
         // 已联网时先回到配网模式，否则 AP 的网页服务器没开，拿不到网络列表。
         if (!WifiManager::GetInstance().IsConfigMode()) {
@@ -192,6 +250,10 @@ void UiTick(lv_timer_t* timer) {
     xz_shell_set_clock(hhmm);
 
     auto& wifi = WifiManager::GetInstance();
+    s_home_notice.SetState(Application::GetInstance().GetDeviceState());
+    const auto notice = s_home_notice.Get(wifi.IsConnected(), wifi.IsConfigMode(),
+                                          esp_timer_get_time() / 1000);
+    flip_clock_set_notice(notice.title.c_str(), notice.detail.c_str());
     static bool s_weather_started = false;
     static int s_last_level = -1;
 
@@ -250,6 +312,10 @@ xz_shell_state_t ShellStateFromDevice() {
 
 }  // namespace
 
+extern "C" void xz_reminder_show_alert(const char* text) {
+    PostUi(UiKind::kReminderAlert, XZ_ROLE_SYSTEM, XZ_SHELL_IDLE, text);
+}
+
 Axs15260Display::Axs15260Display(esp_lcd_panel_io_handle_t panel_io,
                                  esp_lcd_panel_handle_t dpi_panel,
                                  esp_lcd_panel_handle_t control_panel,
@@ -306,8 +372,17 @@ Axs15260Display::Axs15260Display(esp_lcd_panel_io_handle_t panel_io,
     //    lv_inv_area 的 rendering_in_progress 断言导致死锁
     if (lvgl_port_lock(0)) {
         lv_display_set_rotation(display_, LV_DISPLAY_ROTATION_90);
+#if CONFIG_XZ_DISPLAY_DIAGNOSTICS
+        lv_display_add_event_cb(display_, OnRenderEvent, LV_EVENT_RENDER_START, nullptr);
+        lv_display_add_event_cb(display_, OnRenderEvent, LV_EVENT_RENDER_READY, nullptr);
+        lv_timer_create(PrintRenderStatistics, 5000, nullptr);
+#endif
         lvgl_port_unlock();
     }
+
+    // 当前板只通过 port 锁访问 UI；timer_handler 在其内部获取 LVGL 锁，
+    // 业务任务不先获取 lv_lock，避免与 LVGL 回调中的递归 port 锁形成反序等待。
+    ESP_LOGI(TAG, "界面调度配置：操作系统=%d 软件绘制单元=%d", LV_USE_OS, LV_DRAW_SW_DRAW_UNIT_CNT);
 
     ESP_LOGI(TAG, "LVGL 逻辑分辨率 %" PRIu32 "x%" PRIu32,
              lv_display_get_horizontal_resolution(display_),
@@ -349,10 +424,14 @@ void Axs15260Display::SetupUI() {
         });
         xz_shell_enter_standby();
     });
-    // 对话页点击空白处重新唤醒
+    // 对话页短点击：待机进入对话，回答期间打断；主任务再次检查状态。
     xz_shell_set_wake_cb([]() {
         Application::GetInstance().Schedule([]() {
-            Application::GetInstance().ToggleChatState();
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateIdle ||
+                app.GetDeviceState() == kDeviceStateSpeaking) {
+                app.ToggleChatState();
+            }
         });
     });
 
@@ -392,12 +471,10 @@ void Axs15260Display::ClearChatMessages() {
 }
 
 void Axs15260Display::ShowNotification(const char* notification, int duration_ms) {
-    (void)duration_ms;
     if (notification == nullptr || *notification == '\0') {
         return;
     }
-    // XL 界面没有独立通知条，统一走对话区的系统气泡
-    PostUi(UiKind::kMessage, XZ_ROLE_SYSTEM, XZ_SHELL_IDLE, notification);
+    PostUi(UiKind::kNotification, XZ_ROLE_SYSTEM, XZ_SHELL_IDLE, notification, duration_ms);
 }
 
 void Axs15260Display::ShowNotification(const std::string& notification, int duration_ms) {

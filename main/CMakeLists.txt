@@ -241,20 +241,26 @@ elseif(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN)
     # 三区对话页（main/ui/），由 boards/sila-p4c5-6.2in/axs15260_display.cc 接管。
     file(GLOB XL_UI_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/clock_home/*.c
-        ${CMAKE_CURRENT_SOURCE_DIR}/ui/flip_clock/fonts/*.c
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/emoji/*.c
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/shell/*.c
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/provision/*.c
-        ${CMAKE_CURRENT_SOURCE_DIR}/app/generated_assets/*.c
     )
     list(APPEND SOURCES ${XL_UI_SOURCES}
+        "ui/flip_clock/fonts/lv_font_segoeui_260.c"
+        "app/generated_assets/app_font_dingtalk_20.c"
+        "app/generated_assets/app_static_images.c"
         "app/app_assets.c"
         "services/weather/weather_service.c"
+        "services/reminder/xz_reminder.c"
+        "services/reminder/reminder_platform.c"
+        "services/reminder/reminder_tools.c"
+        "services/reminder/reminder_controller.cc"
     )
     list(APPEND INCLUDE_DIRS
         ${CMAKE_CURRENT_SOURCE_DIR}/app
         ${CMAKE_CURRENT_SOURCE_DIR}/app/generated_assets
         ${CMAKE_CURRENT_SOURCE_DIR}/services/weather
+        ${CMAKE_CURRENT_SOURCE_DIR}/services/reminder
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/clock_home
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/emoji
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/shell
@@ -1130,6 +1136,10 @@ idf_component_register(SRCS ${SOURCES}
                         xiaozhi-fonts
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
+
+if(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN AND CONFIG_LV_OS_FREERTOS)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/boards/sila-p4c5-6.2in/lvgl_freertos_compat.cmake)
+endif()
 
 # Use target_compile_definitions to define the reported board identity
 # If BOARD_NAME is empty, use BOARD_TYPE

@@ -21,6 +21,8 @@ public:
     virtual void EnableWakeWordDetection(bool enable) = 0;
     virtual void EnableVoiceProcessing(bool enable) = 0;
     virtual void EnableDeviceAec(bool enable) = 0;
+    // 输入任务报告真实播放队列状态；没有 AEC 的引擎无需处理。
+    virtual void SetPlaybackActive(bool active) {}
 
     virtual bool HasWakeWord() const = 0;
     virtual bool IsWakeWordDetectionEnabled() const = 0;

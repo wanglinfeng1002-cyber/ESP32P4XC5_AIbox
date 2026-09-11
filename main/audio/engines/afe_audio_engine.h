@@ -31,6 +31,7 @@ public:
     void EnableWakeWordDetection(bool enable) override;
     void EnableVoiceProcessing(bool enable) override;
     void EnableDeviceAec(bool enable) override;
+    void SetPlaybackActive(bool active) override;
 
     bool HasWakeWord() const override;
     bool IsWakeWordDetectionEnabled() const override;
@@ -67,6 +68,11 @@ private:
     int frame_samples_ = 0;
     bool is_speaking_ = false;
     std::atomic<bool> device_aec_enabled_{false};
+    std::atomic<bool> playback_reference_active_{false};
+    // 输入任务独占尾音期限，控制开关由 AFE fetch 任务独占。
+    int64_t playback_tail_until_us_ = 0;
+    bool applied_wakenet_ = false;
+    bool applied_aec_ = false;
     // Deferred AFE buffer reset, performed by ProcessingTask (see UpdateActiveState)
     std::atomic<bool> reset_pending_{false};
     // Deferred WakeNet/AEC toggles, applied by ProcessingTask (see ApplyAfeControls)
