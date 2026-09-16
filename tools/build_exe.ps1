@@ -45,6 +45,9 @@ if (-not (Test-Path $VenvPython)) {
 
 Write-Host "Installing build dependencies (pyinstaller + host requirements)..."
 & $VenvPython -m pip install --disable-pip-version-check --timeout 60 -r $BuildReq
+if ($LASTEXITCODE -ne 0) {
+    throw "构建依赖安装失败，停止打包。"
+}
 
 if ($Clean) {
     Write-Host "Clean: removing dist/ and .cache/pyinstaller/"
@@ -71,6 +74,11 @@ $Args = @(
     "--collect-all", "pywinauto",
     "--collect-all", "comtypes",
     "--hidden-import", "tomllib",
+    "--hidden-import", "tkinter",
+    "--hidden-import", "_tkinter",
+    "--hidden-import", "tkinter.ttk",
+    "--hidden-import", "tkinter.messagebox",
+    "--hidden-import", "tkinter.filedialog",
     "--hidden-import", "codex_desktop_ui",
     "--hidden-import", "codex_control",
     "--hidden-import", "codex_desktop_mac",

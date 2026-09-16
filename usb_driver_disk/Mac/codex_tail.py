@@ -2100,7 +2100,14 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
     avatar = available_avatar_or_codex(avatar_id)
     package = pet_package_info(avatar)
     if package is None or package["source"] == "builtin":
-        write_control_event(ser, pet_avatar_event(avatar, source="builtin"))
+        write_control_event(ser, {"type": "avatar_status"})
+        status = require_device_event(ser, "avatar_status", 3.0)
+        selected = pet_avatar_event(avatar, source="builtin")
+        if status.get("apply_ack"):
+            selected["ack"] = True
+        write_control_event(ser, selected)
+        if selected.get("ack"):
+            require_device_event(ser, "avatar_selected", 5.0)
         return avatar, pet_asset_key(avatar, package), False
 
     write_control_event(ser, {"type": "avatar_status"})
@@ -2169,7 +2176,9 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
                     f"{activated.get('error') or 'unknown'}"
                 )
             time.sleep(0.05)
-        write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
+        # 支持执行确认的固件已在激活应答前完成显示，不重复切换和播放音效。
+        if not status.get("apply_ack"):
+            write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
         return avatar, package["asset_key"], False
 
     begin_event = {
@@ -2220,7 +2229,9 @@ def sync_pet_avatar_asset(ser: serial.Serial, avatar_id: str | None,
             pass
         raise
 
-    write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
+    # 新固件提交成功即表示显示已应用；旧协议仍补发选择命令。
+    if not status.get("apply_ack"):
+        write_control_event(ser, pet_avatar_event(avatar, source="dynamic"))
     return avatar, package["asset_key"], True
 
 

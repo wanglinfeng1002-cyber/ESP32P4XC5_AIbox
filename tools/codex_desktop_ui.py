@@ -7,8 +7,8 @@ Desktop 启动后只读一次 config.toml, 不监视外部改动; 屏幕上的�
 - Chromium 默认不开无障碍树 (UIA 只看到 7 个 Pane); 对根 IAccessible 做一次
   IServiceProvider/IAccessible2 查询后, 才升到完整模式, 之后整个进程生命周期内
   保持开启。
-- 输入框右下角按钮 "选择强度" (可访问名也可能是 "5.6 Sol 极高" 这类), 点开后
-  是 Menu "选择强度": CheckBox "启用快速模式" (闪电)、MenuItem "选择模型"、
+- 输入框右下角按钮 "选择强度" / "选择模型" (也可能是 "5.6 Sol 极高" 这类), 点开后
+  是同名 Menu: CheckBox 或 MenuItem "启用快速模式" (闪电)、MenuItem "选择模型"、
   MenuItem "强度" (用左右方向键调, 旁边 Text "5.6 Sol 极高，第 4 项，共 5 项")。
 - 档位数量和当前位置从实际菜单读取，显示文案从关闭后的选择器按钮回读，
   不按下标推断运行时强度名称；控制前后核对当前任务及模型。
@@ -29,10 +29,10 @@ LOG = logging.getLogger("codex_desktop_ui")
 
 # 按钮可访问名要么是 "选择强度"，要么以版本号开头、档位文案结尾；模型名
 # 可能由多个单词组成（例如 "5.3 Codex Spark 极高"），不能按固定三段解析。
-PICKER_NAME_RE = re.compile(r"^(?:选择强度|Select effort|(?:GPT-)?\d+(?:\.\d+)?(?:\s+\S+)+\s+(?:轻度|标准|深度|极高|Ultra|最低|低|中|高))$")
+PICKER_NAME_RE = re.compile(r"^(?:选择强度|Select effort|选择模型|Select model|(?:GPT-)?\d+(?:\.\d+)?(?:\s+\S+)+\s+(?:轻度|标准|深度|极高|Ultra|最低|低|中|高))$")
 POSITION_RE = re.compile(r"(.+?)，第 (\d+) 项，共 (\d+) 项")
 # 当前 Desktop 会混用英文菜单名与中文条目，兼容两种无障碍名称。
-MENU_NAMES = ("选择强度", "Select effort")
+MENU_NAMES = ("选择强度", "Select effort", "选择模型", "Select model")
 STRENGTH_ITEM = "强度"
 # 闪电勾选框的名字随状态翻转: 关闭时 "启用快速模式"(toggle=0), 开启时 "启用标准模式"(toggle=1)
 FAST_CHECKBOX_RE = re.compile(r"^启用(快速|标准)模式$")
@@ -308,9 +308,12 @@ class DesktopPicker:
 
     def _fast_checkbox(self):
         menu = self._menu()
-        for c in menu.descendants(control_type="CheckBox") if menu is not None else []:
-            if FAST_CHECKBOX_RE.match(c.element_info.name or ""):
-                return c
+        if menu is not None:
+            # Chromium 可能将菜单复选框暴露为 MenuItem，而非 CheckBox。
+            for control_type in ("CheckBox", "MenuItem"):
+                for c in menu.descendants(control_type=control_type):
+                    if FAST_CHECKBOX_RE.match(c.element_info.name or ""):
+                        return c
         return None
 
     @staticmethod
