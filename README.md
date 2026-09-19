@@ -107,8 +107,20 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 
 ```powershell
 cd E:\ESP32P4\ESP32P4C5_AIbox
-cmd /c "call `"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat`" && idf.py set-target esp32p4 && idf.py -p <串口> flash monitor"
+cmd /c "call `"C:\Espressif\frameworks\esp-idf-v5.5.5\export.bat`" && idf.py set-target esp32p4 && idf.py -p <串口> flash monitor"
 ```
+
+### 主控为 ESP32-P4X（ESP32-P4 芯片 v3.x）
+
+当前板子是 ESP32-P4X（芯片版本 v3.x，需 ESP-IDF ≥ v5.5.3），`sdkconfig.defaults` 已改为
+`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n`、`CONFIG_ESP32P4_REV_MIN_300=y`、`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y`；
+v3.x 与 v1.x 固件互不兼容，旧 v1.x 板改回 `=y / REV_MIN_100 / 360 MHz`。
+
+**P4X 上 DSI 总线创建会 `abort()` 的坑**：旧宏 `MIPI_DSI_PHY_CLK_SRC_DEFAULT` 固定为 `PLL_F20M`，
+而 v3.x 的 DSI PHY PLL 参考源只剩 XTAL/APLL/CPLL/SPLL/MPLL，LL 层碰到 PLL_F20M 直接 abort
+（`esp_lcd_new_dsi_bus → _mipi_dsi_ll_set_phy_pllref_clock_source`）。全部 16 块屏的
+`esp_lcd_dsi_bus_config_t.phy_clk_src` 已改为 `0`，由驱动按编译目标芯片版本自动选
+（v1.x → PLL_F20M，v3.x → XTAL）。各屏在 P4X 上的点亮效果仍需逐块实机验证。
 
 ## 关键配置（血泪坑，缺一不显示）
 

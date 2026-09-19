@@ -31,7 +31,9 @@ extern "C" {
     {                                                          \
         .bus_id = 0,                                           \
         .num_data_lanes = 2,                                   \
-        .phy_clk_src = MIPI_DSI_PHY_CLK_SRC_DEFAULT,           \
+        /* 0 = 按芯片版本选 PHY PLL 参考时钟（v1.x PLL_F20M / P4X v3.x XTAL）； */ \
+        /* 旧宏 MIPI_DSI_PHY_CLK_SRC_DEFAULT 固定 PLL_F20M，在 P4X 上会 abort() */ \
+        .phy_clk_src = 0, \
         .lane_bit_rate_mbps = 750,                             \
     }
 
