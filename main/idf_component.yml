@@ -7,7 +7,8 @@ dependencies:
   waveshare/esp_lcd_st7703: "*"      # 4 寸 720x720 方屏
   espressif/esp_lcd_st7701: "*"      # 2.76 寸 480x480 圆屏
   # OV2710 MIPI CSI 视频流
-  espressif/esp_video: "==1.3.1"
+  # 1.3.1 在 P4 v3.x 上 AWB subwindow 未初始化会启动失败，2.2.0 起修复（changelog）
+  espressif/esp_video: "^2.4.1"
   espressif/esp32-camera: "^2.1.4"
   idf:
     version: ">=5.5.0"

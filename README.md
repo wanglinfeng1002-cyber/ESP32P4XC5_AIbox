@@ -14,8 +14,8 @@ Sila P4+C5 AIbox 的 MIPI-DSI 屏 + MIPI-CSI 摄像头视频直显工程。**两
 
 | 面板 | 分辨率 | 选择方式 |
 | :--- | :--- | :--- |
-| ST7703 4.0 寸方屏 | 720×720 | menuconfig，默认 |
-| ST7701 2.76 寸圆屏 | 480×480 | menuconfig |
+| ST7703 4.0 寸方屏 | 720×720 | menuconfig |
+| ST7701 2.76 寸圆屏 | 480×480 | menuconfig，默认（当前 P4X 板） |
 
 | 摄像头 | SCCB 地址 | 传感器模式 | 选择方式 |
 | :--- | :--- | :--- | :--- |
@@ -148,9 +148,15 @@ DSI PHY 电源用芯片内部 LDO 通道 3，2500mV，由面板驱动申请。
 
 主要在 `sdkconfig.defaults`：
 
-- ESP32-P4 v1.x：`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`
+- ESP32-P4X（芯片 v3.x，需 ESP-IDF ≥ v5.5.3）：`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n`、`CONFIG_ESP32P4_REV_MIN_300=y`、CPU 400 MHz；
+  v3.x 与 v1.x 固件互不兼容，旧 v1.x 板改回 `=y / REV_MIN_100 / 360 MHz`。
+  另外 v3.x 的 DSI PHY PLL 参考源不再有 PLL_F20M，旧宏 `MIPI_DSI_PHY_CLK_SRC_DEFAULT` 会让
+  `esp_lcd_new_dsi_bus` 直接 abort，两块屏的 `phy_clk_src` 已改为 `0`（按芯片版本自动选）
 - PSRAM：HEX / 200MHz，供 DSI framebuffer 和摄像头缓冲
 - Flash 16MB，分区表 `partitions.csv`，factory 8MB
+- `esp_video` 用 `^2.4.1`：1.3.1 在 P4 v3.x 上启动 ISP 时报 `ISP_AWB: subwindow exceeds window range`
+  （AWB 参数结构未清零，v3.x 新增的 subwindow 字段是垃圾值，v1.x 芯片会忽略该字段），
+  上游 2.2.0 修复；2.x 同时带上 esp_ipa 自动算法，应用层 V4L2 调用不用改
 - 摄像头驱动：`CONFIG_CAMERA_SC2336=y` + `CONFIG_CAMERA_OV2710=y`（都编入，靠探测认板）
 - SC2336 模式：`RAW10_1920X1080_30FPS`（index 5）
 - SC2336 增益：`CONFIG_CAMERA_SC2336_ANA_GAIN_PRIORITY=y`
@@ -176,7 +182,7 @@ cd E:\ESP32P4\ESP32P4C5_AIbox
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $env:IDF_TOOLS_PATH = 'C:\Espressif'
 $env:IDF_PYTHON_ENV_PATH = 'C:\Espressif\python_env\idf5.5_py3.11_env'
-cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat" && idf.py build'
+cmd /c '"C:\Espressif\frameworks\esp-idf-v5.5.5\export.bat" && idf.py build'
 ```
 
 成功标志是 `Project build complete.`。烧录用 `idf.py -p <串口> flash monitor`，或 `build/flash_args`。
@@ -209,6 +215,12 @@ I (xxx) AppVideo: 摄像头预览帧率：30.0 fps
 
 - 四色正常切换 → 面板和 DSI 都对，问题在视频通路
 - 全程黑屏 → 屏型选错，或该屏驱动本身不对
+
+### 认到摄像头但 `摄像头视频流启动失败`
+
+日志里紧跟 `ISP_AWB: ... subwindow exceeds window range` / `failed to start ISP pipeline`：
+是 esp_video 1.x 与 P4 v3.x 的兼容 bug，确认 `main/idf_component.yml` 里 `esp_video` ≥ 2.2.0
+并重新 `idf.py build`（组件版本变化会自动重新解析依赖）。
 
 ### 找不到摄像头
 
