@@ -1,8 +1,8 @@
 idf_component_register(
-    SRCS "sd_scanner.c" "main.c" "c5_sdio_flasher.c"
+    SRCS "sd_scanner.c" "main.c" "c5_sdio_flasher.c" "sc7a20.c" "pmu_axp2101.cpp"
     INCLUDE_DIRS "."
     PRIV_REQUIRES esp_wifi esp_wifi_remote esp_hosted esp-serial-flasher
-                  nvs_flash esp_netif esp_event esp_driver_gpio esp_driver_sdmmc sdmmc fatfs
+                  nvs_flash esp_netif esp_event esp_driver_gpio esp_driver_sdmmc sdmmc fatfs esp_driver_i2c XPowersLib
     EMBED_FILES "c5_firmware/bootloader.bin"
                 "c5_firmware/partition_table.bin"
                 "c5_firmware/ota_data_initial.bin"

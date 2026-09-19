@@ -16,6 +16,8 @@
 #include "nvs_flash.h"
 
 #include "c5_sdio_flasher.h"
+#include "pmu_axp2101.h"
+#include "sc7a20.h"
 #include "sd_scanner.h"
 
 static const char *TAG = "P4_HOST_WIFI";
@@ -218,6 +220,19 @@ void app_main(void)
              CONFIG_P4_HOSTED_C5_BOOT_RELEASE_GPIO);
 
     ESP_ERROR_CHECK(init_nvs());
+
+#if CONFIG_P4_SC7A20_TEST_ENABLE
+    // SC7A20 加速度计挂在 I2C0（IO7/IO8），与 SDIO/SD 卡无引脚冲突；失败只报错不阻塞启动
+    sc7a20_test_start((gpio_num_t)CONFIG_P4_SC7A20_I2C_SDA_GPIO,
+                      (gpio_num_t)CONFIG_P4_SC7A20_I2C_SCL_GPIO);
+#endif
+
+#if CONFIG_P4_AXP2101_IRQ_TEST_ENABLE
+    // AXP2101 在 I2C1（IO28/29），只读状态 + 中断测试，不改任何电源轨；失败不阻塞启动
+    axp2101_irq_test_start((gpio_num_t)CONFIG_P4_AXP2101_I2C_SDA_GPIO,
+                           (gpio_num_t)CONFIG_P4_AXP2101_I2C_SCL_GPIO,
+                           (gpio_num_t)CONFIG_P4_AXP2101_IRQ_GPIO);
+#endif
 
     // 方案A：ROM SDIO 首刷在本硬件不可用（C5 GPIO25/MTDI 采样沿 strap 悬空），
     // 默认关闭首刷，c5_sdio_flash_if_needed 只负责把 C5 BOOT/GPIO28 释放为高。

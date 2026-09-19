@@ -211,6 +211,10 @@ v5.5.4 共用 `C:\Espressif`，Python 环境同为 `idf5.5_py3.11_env`）。`exp
 
 ### 构建环境注意（Windows）
 
+- **VS Code 扩展**：扩展把 `C:\Espressif\esp_idf.json` 里的 `version` 字段原样导出为 `ESP_IDF_VERSION`，
+  而 `esp_wifi_remote` 的 Kconfig 按它找 `Kconfig.idf_v$ESP_IDF_VERSION.in`，只认 `5.5` 这种 major.minor。
+  若写成 `5.5.5`，Wi-Fi Remote 配置整段消失（`CONFIG_WIFI_RMT_*` 未定义报错，且 `sdkconfig` 会被重写成
+  SPI/ESP32-H2）。保险做法：`.vscode/settings.json` 的 `idf.customExtraVars` 里加 `"ESP_IDF_VERSION": "5.5"`。
 - **组件仓库镜像**：若 `idf.py build` 报 `Cannot establish a connection to the component registry`
   （`components-file.espressif.com` 不通），在构建前加
   `$env:IDF_COMPONENT_STORAGE_URL = 'https://components-file.espressif.cn'`。
@@ -222,6 +226,43 @@ v5.5.4 共用 `C:\Espressif`，Python 环境同为 `idf5.5_py3.11_env`）。`exp
   临时绕法：把该压缩包去掉所有 `build-*` 目录后解压到
   `managed_components/espressif__esp-serial-flasher/`，并写入 `.component_hash`
   （内容为 `dependencies.lock` 里该组件的 `component_hash`），组件管理器即按已安装处理。
+
+## 板级外设测试：SC7A20 加速度计与 AXP2101 中断
+
+两个测试都在 `app_main()` 里 NVS 之后、Hosted 之前启动，失败只报错不阻塞 WiFi；
+`menuconfig` → `ESP32P4 Hosted WiFi 扫描 Host` 里可关闭或改引脚。
+
+### SC7A20（三轴加速度计，无陀螺仪）
+
+`main/sc7a20.c`：I2C0（SDA=IO7，SCL=IO8，400 kHz）上探测 0x18/0x19（SA0 决定），核对
+`WHO_AM_I=0x11`，配成 100 Hz / ±2g / 高分辨率 / BDU，任务每 500 ms 打印：
+
+```text
+SC7A20: ✅ 在 0x18 找到 SC7A20，WHO_AM_I=0x11
+SC7A20: X=     3 mg  Y=   -12 mg  Z=  1002 mg  |a|=1.00 g
+```
+
+板子平放时 Z≈±1000 mg、|a|≈1.00 g，翻转板子数值随之变化即为正常。寄存器布局与 LIS3DH 兼容。
+
+### AXP2101 中断（`main/pmu_axp2101.cpp` + `components/XPowersLib`）
+
+从 `dual-panel-dual-camera` 分支移植，**去掉了全部 ALDO 设压/使能代码**：本分支对 DCDC/LDO
+一个寄存器都不写，开机只读一遍并打印各路开关/电压、VBUS/电池/充电状态。I2C1（SDA=IO28，
+SCL=IO29），地址 0x34，`AXP_IRQ=IO6`（开漏低有效，上拉 + 下降沿触发）。
+
+开机会先关闭全部中断源并清残留，再只使能：电源键短按/长按/按下/松开、VBUS 插入/拔出、
+电池插入/拔出、充电开始/完成。ISR 只发任务通知，任务里读 INTSTS1~3 解码打印并清除。
+
+怎么测：
+
+1. 看到 `🔔 AXP2101 中断测试就绪：AXP_IRQ=IO6 当前电平=1` 后，**短按一下电源键**（PWRON），应打印
+   `🔔 中断 #1：INTSTS=0x... → 按键按下(下降沿)、按键短按、按键松开(上升沿)` 和 `清除后 AXP_IRQ=1`；
+2. 拔掉/插上 USB 供电线，应打印 `VBUS 拔出` / `VBUS 插入`（若 VBUS 走的不是 AXP 的 VBUS 脚则无此事件）；
+3. 接/拔电池会有 `电池插入/拔出`、`开始充电/充电完成`。
+
+每 5 s 打一条心跳 `⏰ 心跳：无中断，AXP_IRQ(IO6)=1`；若一直只有心跳且按键无反应：IO6 没接到 AXP 的
+IRQ 脚或缺上拉；若心跳报 `AXP_IRQ 仍为低但未收到 GPIO 中断`，说明 IRQ 线被拉住了，任务会兜底读状态。
+**不要长按电源键超过约 6 秒**，AXP2101 默认会直接关机。
 
 ## 正常日志
 
@@ -262,6 +303,8 @@ P4 Hosted WiFi 已启动，C5 已响应 Req_WifiStart
 - `main/main.c`：Hosted 启动、WiFi 扫描、SD 卡挂载总流程。
 - `main/c5_sdio_flasher.c`：C5 SDIO 首刷（1-bit / 10 MHz，NVS 指纹判重）与 BOOT 脚释放。
 - `main/sd_scanner.c`：SD 卡 Slot 0 挂载与文件扫描（与 Slot 1 Hosted 共存）。
+- `main/sc7a20.c`：SC7A20 加速度计探测/配置/打印任务（I2C0）。
+- `main/pmu_axp2101.cpp`：AXP2101 只读状态 + 中断测试（I2C1，`components/XPowersLib`）。
 - `main/c5_firmware/`：内嵌的四段 C5 二进制（也用于 U14 UART 手动烧录）。
 - `main/idf_component.yml`：官方下载器、Hosted 和 WiFi Remote 组件版本。
 - `c5_hosted_slave/`：C5 ESP-Hosted-MCU Slave 2.12.9 完整源码工程。

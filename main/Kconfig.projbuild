@@ -68,4 +68,48 @@ menu "ESP32P4 Hosted WiFi 扫描 Host"
         help
             扫描完成后从 C5 读取的最大 AP 记录数量，过大可能增加内存占用。
 
+    config P4_SC7A20_TEST_ENABLE
+        bool "启动时运行 SC7A20 加速度计测试任务"
+        default y
+        help
+            开机后在 I2C0 上探测 SC7A20（0x18/0x19），配成 100 Hz / ±2g，
+            每 500 ms 打印一次三轴 mg 值。探测失败只报错，不影响 Hosted WiFi。
+
+    config P4_SC7A20_I2C_SDA_GPIO
+        int "SC7A20 I2C SDA 引脚"
+        default 7
+        range 0 54
+        depends on P4_SC7A20_TEST_ENABLE
+
+    config P4_SC7A20_I2C_SCL_GPIO
+        int "SC7A20 I2C SCL 引脚"
+        default 8
+        range 0 54
+        depends on P4_SC7A20_TEST_ENABLE
+
+    config P4_AXP2101_IRQ_TEST_ENABLE
+        bool "启动时运行 AXP2101 中断测试"
+        default y
+        help
+            挂载 AXP2101 只读打印电源状态（不设置、不使能任何 DCDC/LDO），打开按键、
+            VBUS、电池、充电中断，并用 AXP_IRQ 脚的下降沿触发 GPIO 中断解码打印。
+
+    config P4_AXP2101_I2C_SDA_GPIO
+        int "AXP2101 I2C SDA 引脚"
+        default 28
+        range 0 54
+        depends on P4_AXP2101_IRQ_TEST_ENABLE
+
+    config P4_AXP2101_I2C_SCL_GPIO
+        int "AXP2101 I2C SCL 引脚"
+        default 29
+        range 0 54
+        depends on P4_AXP2101_IRQ_TEST_ENABLE
+
+    config P4_AXP2101_IRQ_GPIO
+        int "AXP_IRQ 引脚（低有效）"
+        default 6
+        range 0 54
+        depends on P4_AXP2101_IRQ_TEST_ENABLE
+
 endmenu
