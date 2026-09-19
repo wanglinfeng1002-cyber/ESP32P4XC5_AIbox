@@ -290,7 +290,10 @@ esp_err_t c5_sdio_flash_if_needed(bool *did_flash)
         .max_freq_khz = CONFIG_P4_HOSTED_C5_FLASH_FREQ_KHZ,
         .reset_pin = (gpio_num_t)CONFIG_P4_HOSTED_C5_RESET_GPIO,
         .boot_pin = (gpio_num_t)CONFIG_P4_HOSTED_C5_BOOT_RELEASE_GPIO,
-        .bus_width = SDIO_4BIT,
+        // P4X 板实测：ROM 下载模式下 4-bit 读 CIS 时 D2/D3 位会被置 1（400kHz 与 10MHz 结果相同，
+        // 与时钟无关），厂商/设备 ID 读成 0x00d2/0x101f 而报 INVALID_TARGET；1-bit 只走 D0 则完全正常。
+        // 运行态 ESP-Hosted 同样只能 1-bit（见 sdkconfig.defaults）。
+        .bus_width = SDIO_1BIT,
         .sdio_d0_pin = GPIO_NUM_14,
         .sdio_d1_pin = GPIO_NUM_15,
         .sdio_d2_pin = GPIO_NUM_16,

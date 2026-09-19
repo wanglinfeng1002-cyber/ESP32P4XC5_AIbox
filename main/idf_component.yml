@@ -2,5 +2,6 @@ dependencies:
   espressif/esp_hosted: "2.12.9"
   espressif/esp-serial-flasher: "2.0.0"
   espressif/esp_wifi_remote: "1.6.1"
+  # ESP32-P4X (chip rev v3.x) needs >= v5.5.3; project is built/verified with v5.5.5
   idf:
-    version: ">=5.5"
+    version: ">=5.5.3"

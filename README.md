@@ -1,28 +1,47 @@
-# ESP32-P4 + ESP32-C5 Hosted WiFi（方案A：UART 首刷 + SDIO 运行）
+# ESP32-P4X + ESP32-C5 Hosted WiFi（P4 经 SDIO 首刷 C5 + SDIO 运行）
 
-本工程让 **ESP32-P4 作为 Host**，通过 SDIO 连接运行 ESP-Hosted-MCU Slave 2.12.9
-的 ESP32-C5，启动 `esp_wifi_remote_*` WiFi 扫描测试，并在同一 SDMMC Host 的
-Slot 0 上挂载 SD 卡。
+本工程让 **ESP32-P4X（ESP32-P4 芯片 v3.x）作为 Host**，第一次上电时经 SDIO ROM 下载模式给
+空白 ESP32-C5 烧入 ESP-Hosted-MCU Slave 2.12.9，随后通过同一组 SDIO 引脚运行 ESP-Hosted，
+启动 `esp_wifi_remote_*` WiFi 扫描测试，并在同一 SDMMC Host 的 Slot 0 上挂载 SD 卡。
 
-> **方案A 说明（2026-07-31 定案）**：本板曾计划由 P4 经 SDIO ROM 下载模式给空白
-> C5 首刷固件（基于 esp-serial-flasher 的实验性 SDIO 接口）。实测结论：
-> **runtime SDIO（40 MHz 4-bit）完全正常，但 ROM SDIO 下载模式不通**，
-> 根因是本板 C5 的 **GPIO25/MTDI（SDIO 采样/驱动时钟沿 strap）悬空**——
-> runtime Slave 固件用软件配置时序不受影响，ROM 下载模式却依赖这两个 strap。
-> 因此当前采用方案A：
+> **P4X 板实测结论（2026-09-19）**：
 >
-> - **空白 C5**：经 U14 排针用 UART 烧录底固件（见下文）；
-> - **固件升级**：走 ESP-Hosted 的 Slave OTA（P4 通过 SDIO RPC 推送）；
-> - **SDIO 首刷代码完整保留**，`CONFIG_P4_HOSTED_C5_FIRST_FLASH_ENABLE` 默认
->   关闭；硬件改版把 GPIO25/MTDI 加固定电阻后可重新打开。
+> - **SDIO 首刷可用**：C5 ROM 在 SDIO 下载模式正常应答（旧 v1.x 板因 C5 GPIO25/MTDI
+>   strap 悬空而不通的问题在新板上已不存在）。
+> - **必须用 1-bit 总线**：4-bit 模式下 D2/D3 读回的数据位会被置 1（400 kHz 与 10 MHz 结果
+>   完全相同，与时钟无关）——ROM 模式下 CIS 的厂商/设备 ID 读成 `0x00d2/0x101f`（应为
+>   `0x0092/0x1017`）而报 `INVALID_TARGET`；运行态 ESP-Hosted 则一直 `failed to read registers`。
+>   切到 1-bit（只用 D0，D1 作中断线）后首刷、Hosted、WiFi 扫描全部正常。
+>   **硬件需排查 P4 IO16/IO17 ↔ C5 GPIO14/GPIO13（D2/D3）** 这两根线；修好后可改回 4-bit。
+> - 首刷 10 MHz 1-bit 约 6 s 刷完 1.25 MB 并逐段 MD5 校验；成功后 NVS 记指纹，之后开机跳过。
+> - 旧的 U14 UART 首刷方法保留在下文，作为备用手段。
 
 ## 组件和固件版本
 
-- ESP-IDF：`v5.5.4`
-- `espressif/esp-serial-flasher`：`2.0.0`（首刷路径，默认关闭）
+- ESP-IDF：`v5.5.5`（主控为 **ESP32-P4X**，即 ESP32-P4 芯片 v3.x，最低要求 v5.5.3 / v6.0）
+- `espressif/esp-serial-flasher`：`2.0.0`（SDIO 首刷，1-bit，默认开启）
 - `espressif/esp_hosted`：`2.12.9`
 - `espressif/esp_wifi_remote`：`1.6.1`
 - C5 Slave：ESP-Hosted-MCU `network_adapter` 2.12.9
+
+## 主控芯片：ESP32-P4X（ESP32-P4 芯片版本 v3.x）
+
+ESP32-P4X 就是 ESP32-P4 的 v3.x 芯片版本（2026-05 发布：CPU 400 MHz、新增 Zb 位操作
+扩展与 PIE 优化、ISP/PPA 增强、修复 MSPI 上电唤醒与 DMA 冲突等）。**v3.x 与 v1.x 固件
+互不兼容**（存储架构调整 + 50 余处寄存器变更），把 v1.x 固件烧进 P4X 会下载失败或起不来。
+
+本工程 `sdkconfig.defaults` 已按 P4X 配置：
+
+```text
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n   # n = v3.x（P4X），y = v1.x
+CONFIG_ESP32P4_REV_MIN_300=y           # v3.0/v3.1 都能启动（v3.0 由 IDF 自动加 MSPI 补丁）
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y  # v3.x 才有 400 MHz 档
+```
+
+若要给旧的 v1.x 板子编译，改回 `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`、
+`CONFIG_ESP32P4_REV_MIN_100=y`、`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y` 后重新构建。
+GPIO 编号（含 IO53/IO54、IO14–19、IO39–44）在 v3.x 上不变；用户指南里"封装 Pin 54
+由 NC 改为 VDD_HP_1"指的是封装引脚，不是 GPIO54，P4X 板子需按新参考设计供电。
 
 ## 接线和 Strap
 
@@ -55,7 +74,7 @@ Slot 0 上挂载 SD 卡。
 - **GPIO25/MTDI：悬空 ❌**——ROM SDIO 下载模式的采样/驱动时钟沿由它们决定
   （C5 数据手册 Table 3-4），悬空导致 ROM 下载不通。**硬件改版需加固定电阻。**
 
-## 空白 C5 的首刷（U14 UART）
+## 空白 C5 的首刷（备用：U14 UART）
 
 板上 U14 排针引出 C5 的 3.3V/GND/TXD0/RXD0/EN/BOOT。步骤：
 
@@ -75,10 +94,11 @@ python -m esptool --chip esp32c5 -p COMx -b 460800 write_flash 0x2000 main/c5_fi
 ## 启动流程（当前默认配置）
 
 1. P4 初始化 NVS。
-2. `c5_sdio_flash_if_needed()`：首刷已关闭，仅把 C5 BOOT/GPIO28 释放为高。
-   （若手动打开首刷，失败也只警告并继续，不再堵死启动。）
+2. `c5_sdio_flash_if_needed()`：NVS 无指纹或指纹与内嵌镜像不符时，拉低 C5 GPIO28 并复位
+   C5 进 SDIO 下载模式，以 1-bit / 10 MHz 逐段烧录并 MD5 校验；失败只警告并继续，
+   然后把 GPIO28 释放为高、按正常模式复位 C5。
 3. 显式 `esp_hosted_init()`：复位 C5，在 Slot 1 上建立 SDIO 传输
-   （40 MHz 4-bit），识别 Slave `esp32c5`。
+   （40 MHz **1-bit**，D1=IO15 作中断线），识别 Slave `esp32c5`。
 4. 启动远程 WiFi（STA），创建周期扫描任务。
 5. 在 Slot 0 上挂载 SD 卡（片内 LDO4 供电）并扫描文件；卸载时靠
    `SDMMC_HOST_FLAG_DEINIT_ARG` 只释放 Slot 0，不影响 Slot 1 的 Hosted。
@@ -95,7 +115,7 @@ ESP32-P4 只有 **一个 SDMMC Host 控制器**，但它带 **两个硬件 Slot*
 | | Slot 1（WiFi/C5） | Slot 0（SD 卡） |
 | :--- | :--- | :--- |
 | 引脚 | IO14–19（GPIO 矩阵） | IO39–44（专用 SDMMC 引脚） |
-| 时钟 | 40 MHz 4-bit | 40 MHz 高速（协商可回退） |
+| 时钟 | 40 MHz 1-bit（D2/D3 有信号问题，见文首） | 40 MHz 高速（协商可回退） |
 | IO 供电 | 普通 3.3V IO 域 | **片内 LDO 通道 4**（必须软件使能） |
 | 初始化方 | `esp_hosted` 组件（sdkconfig 配置） | `main/sd_scanner.c` |
 | 卸载策略 | 常驻不卸载 | `DEINIT_ARG`：只释放 Slot 0 |
@@ -106,7 +126,9 @@ Slot 1 完全由 `esp_hosted` 组件按 `sdkconfig.defaults` 初始化：
 
 ```text
 CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=19   # CLK=18 D0=14 D1=15 D2=16 D3=17
+CONFIG_ESP_HOSTED_SDIO_1_BIT_BUS=y              # P4X 板 D2/D3 读数错误，只能 1-bit
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=19   # CLK=18 D0=14；D1=15 在 1-bit 下作中断线
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_1BIT_BUS_SLOT_1=15
 CONFIG_ESP_HOSTED_SDIO_CLOCK_FREQ_KHZ=40000
 CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54      # 开机复位 C5，host/slave 同步启动
 CONFIG_ESP_HOSTED_SLAVE_RESET_ON_EVERY_HOST_BOOTUP=y
@@ -180,8 +202,26 @@ SDIO 链路最先就绪；SD 卡随后加入只动 Slot 0 的资源。运行期�
 $OutputEncoding = [System.Text.Encoding]::UTF8;
 $env:IDF_TOOLS_PATH = 'C:\Espressif';
 $env:IDF_PYTHON_ENV_PATH = 'C:\Espressif\python_env\idf5.5_py3.11_env';
-cmd /c "`"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat`" && idf.py build flash monitor"
+cmd /c "`"C:\Espressif\frameworks\esp-idf-v5.5.5\export.bat`" && idf.py build flash monitor"
 ```
+
+ESP-IDF v5.5.5 装在 `C:\Espressif\frameworks\esp-idf-v5.5.5`（官方发布包解压，工具链与
+v5.5.4 共用 `C:\Espressif`，Python 环境同为 `idf5.5_py3.11_env`）。`export.bat` 会优先拿 PATH
+里的系统 Python，所以上面必须显式给 `IDF_PYTHON_ENV_PATH`。
+
+### 构建环境注意（Windows）
+
+- **组件仓库镜像**：若 `idf.py build` 报 `Cannot establish a connection to the component registry`
+  （`components-file.espressif.com` 不通），在构建前加
+  `$env:IDF_COMPONENT_STORAGE_URL = 'https://components-file.espressif.cn'`。
+- **长路径**：`espressif/esp-serial-flasher` 2.0.0 的注册表压缩包混入了 CI 的 `build-*`
+  产物（约 420 MB，路径最长 207 字符），解压到组件缓存或 `managed_components/` 后超过
+  Windows 的 260 字符上限，会报 `FileNotFoundError ... test/target-example-src/.../*.obj`。
+  正解是以管理员开启长路径后重新构建：
+  `Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1`。
+  临时绕法：把该压缩包去掉所有 `build-*` 目录后解压到
+  `managed_components/espressif__esp-serial-flasher/`，并写入 `.component_hash`
+  （内容为 `dependencies.lock` 里该组件的 `component_hash`），组件管理器即按已安装处理。
 
 ## 正常日志
 
@@ -203,12 +243,15 @@ P4 Hosted WiFi 已启动，C5 已响应 Req_WifiStart
 - `send_op_cond/0x107(超时)`：C5 没有作为 SDIO Slave 启动——确认 C5 里已烧
   Hosted Slave 固件、BOOT/GPIO28 复位时不为低、3.3V 与公共地可靠。
 
-### ROM SDIO 首刷（仅在手动打开 `P4_HOSTED_C5_FIRST_FLASH_ENABLE` 时）
+### ROM SDIO 首刷
 
-`sdmmc_init_ocr: send_op_cond (1) returned 0x107` 表示 C5 ROM 无响应。
-本板已实测定位：连线全部正常（runtime 40 MHz 可通），问题是 GPIO25/MTDI
-strap 悬空导致 ROM SDIO 时序未定义。在硬件固定这两个 strap 之前，
-请勿在本板上启用 SDIO 首刷，改用 U14 UART 烧录。
+- `sdmmc_init_ocr: send_op_cond (1) returned 0x107`：C5 ROM 无响应。旧 v1.x 板的根因是
+  GPIO25/MTDI strap 悬空；P4X 板已不出现。
+- `连接 C5 SDIO ROM 下载模式失败：目标无效(6)`：枚举成功但 CIS 里的厂商/设备 ID 对不上
+  （应为 `0x0092 / 0x1017`）。P4X 板上这是 4-bit 数据线 D2/D3 读数错误造成的，
+  工程已固定为 1-bit；若改回 4-bit 又出现此错，先查 D2/D3 走线。
+- 需要强制重刷 C5（换片、固件损坏）时临时设 `CONFIG_P4_HOSTED_C5_FORCE_FLASH=y`，
+  成功一次后改回 `n`。
 
 排障时可用的辅助手段：接 U14 `C5_TXD0`（115200）看 ROM 第一行
 `boot:0xNN (...)`，直接显示 C5 实际采样进入的启动模式；
@@ -217,8 +260,7 @@ strap 悬空导致 ROM SDIO 时序未定义。在硬件固定这两个 strap 之
 ## 目录结构
 
 - `main/main.c`：Hosted 启动、WiFi 扫描、SD 卡挂载总流程。
-- `main/c5_sdio_flasher.c`：C5 SDIO 首刷（默认关闭，硬件改版后可复用）
-  与 BOOT 脚释放。
+- `main/c5_sdio_flasher.c`：C5 SDIO 首刷（1-bit / 10 MHz，NVS 指纹判重）与 BOOT 脚释放。
 - `main/sd_scanner.c`：SD 卡 Slot 0 挂载与文件扫描（与 Slot 1 Hosted 共存）。
 - `main/c5_firmware/`：内嵌的四段 C5 二进制（也用于 U14 UART 手动烧录）。
 - `main/idf_component.yml`：官方下载器、Hosted 和 WiFi Remote 组件版本。

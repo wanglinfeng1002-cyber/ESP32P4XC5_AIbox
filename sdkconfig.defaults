@@ -4,25 +4,30 @@
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
-# ESP32-P4 v1.x chips. Switch in menuconfig for v3.x chips.
-CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
-CONFIG_ESP32P4_REV_MIN_100=y
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
+# ESP32-P4X = ESP32-P4 chip revision v3.x (needs ESP-IDF >= v5.5.3 / v6.0).
+# v3.x and v1.x firmware images are NOT interchangeable. REV_MIN_300 boots on
+# both v3.0 and v3.1 (v3.0 needs a small MSPI workaround, auto-enabled by IDF).
+# For old v1.x boards use: SELECTS_REV_LESS_V3=y, REV_MIN_100=y, CPU_FREQ_MHZ_360=y.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
+CONFIG_ESP32P4_REV_MIN_300=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
 
 # ESP-Hosted: P4 is Host, C5 runs ESP-Hosted-MCU Slave 2.12.9.
 CONFIG_SLAVE_IDF_TARGET_ESP32C5=y
 CONFIG_ESP_HOSTED_IDF_SLAVE_TARGET="esp32c5"
 CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
 CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
-CONFIG_ESP_HOSTED_SDIO_4_BIT_BUS=y
+# P4X board: 4-bit data reads are corrupted on D2/D3 (both in C5 ROM download mode and
+# at runtime: "failed to read registers"), so Hosted runs on 1-bit (D0 data, D1 = IRQ).
+CONFIG_ESP_HOSTED_SDIO_1_BIT_BUS=y
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_1BIT_BUS_SLOT_1=15
 # 诊断用：先降到 400kHz 验证是否为高速信号完整性问题；连通后再逐步升回（需配 10k 上拉）
 CONFIG_ESP_HOSTED_SDIO_CLOCK_FREQ_KHZ=40000
 CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=19
 CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=18
 CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=14
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=15
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=16
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=17
+# 4-bit pins kept for reference (D1=15 D2=16 D3=17); re-enable with ESP_HOSTED_SDIO_4_BIT_BUS=y
+# once the D2/D3 signal issue is fixed in hardware.
 CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
 # 对齐能跑通的官方范例：开机必复位 C5（让 slave 与 host 同步启动），
 # 这是 ESP-Hosted 的默认且推荐策略，远比 RESET_ONLY_IF_NECESSARY 可靠。
@@ -32,12 +37,18 @@ CONFIG_ESP_HOSTED_SLAVE_RESET_ON_EVERY_HOST_BOOTUP=y
 CONFIG_ESP_HOSTED_SDIO_RESET_DELAY_MS=1500
 
 # P4-to-C5 first flash over SDIO.
-# 方案A：默认关闭。本板 C5 GPIO25/MTDI 采样沿 strap 悬空，ROM SDIO 下载不通
-# （runtime SDIO 40MHz 正常）。空片经 U14 用 UART 烧录，升级走 Hosted OTA。
+# Old v1.x board: C5 GPIO25/MTDI strap floated, ROM SDIO download never answered
+# (runtime SDIO 40 MHz was fine) -> UART via U14 was used instead ("plan A").
 CONFIG_SERIAL_FLASHER_PORT_UART=n
 CONFIG_SERIAL_FLASHER_PORT_SDIO=y
 CONFIG_SERIAL_FLASHER_LOG_LEVEL_INFO=y
-# CONFIG_P4_HOSTED_C5_FIRST_FLASH_ENABLE is not set
+# Re-enabled for the ESP32-P4X board: P4 flashes a blank C5 over SDIO on first boot
+# (10 MHz, 20 connect trials). Falls back to a warning if the C5 ROM does not answer.
+CONFIG_P4_HOSTED_C5_FIRST_FLASH_ENABLE=y
+CONFIG_P4_HOSTED_C5_FORCE_FLASH=n
+CONFIG_P4_HOSTED_C5_RESET_GPIO=54
+CONFIG_P4_HOSTED_C5_FLASH_FREQ_KHZ=10000
+CONFIG_P4_HOSTED_C5_FLASH_CONNECT_TRIALS=20
 
 # P4 Host only runs the scan test; the factory partition is enough.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
