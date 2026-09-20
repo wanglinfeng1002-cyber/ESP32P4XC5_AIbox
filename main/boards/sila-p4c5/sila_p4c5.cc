@@ -93,7 +93,7 @@ private:
             .num_data_lanes = 2,
             // 0 = 让驱动按芯片版本选 PHY PLL 参考时钟：P4 v1.x 用 PLL_F20M，P4X(v3.x) 用 XTAL。
             // 旧宏 MIPI_DSI_PHY_CLK_SRC_DEFAULT 固定为 PLL_F20M，在 v3.x 上会在 esp_lcd_new_dsi_bus 里 abort()。
-            .phy_clk_src = 0,
+            .phy_clk_src = (mipi_dsi_phy_pllref_clock_source_t)0,
             .lane_bit_rate_mbps = 480,
         };
         ESP_ERROR_CHECK(esp_lcd_new_dsi_bus(&bus_config, &dsi_bus));
