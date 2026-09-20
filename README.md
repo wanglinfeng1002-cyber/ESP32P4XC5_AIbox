@@ -16,6 +16,30 @@ ESP32-P4、ESP32-C5 ESP-Hosted Wi-Fi、AXS15260D 6.2 寸屏及 ES8389 音频。
 
 已清理未使用的大字体及其访问器，麦克风和 AFE 周期探针改为 `CONFIG_XZ_AUDIO_DIAGNOSTICS` 默认关闭。双软件绘制单元使用 FreeRTOS 后端，并修正 LVGL 与 ESP-IDF 的任务栈单位差异；锁顺序、诊断配置和验证状态见 [绘制线程适配](main/boards/sila-p4c5-6.2in/LVGL_RENDERING.md)。
 
+## ESP32-P4X（ESP32-P4 芯片 v3.x）适配说明
+
+本仓库各分支自 2026-09 起以 **ESP32-P4X**（ESP32-P4 芯片版本 v3.x，实测 v3.2）为目标板，
+使用 ESP-IDF **v5.5.5**（v3.x 最低要求 v5.5.3 / v6.0）。v3.x 与 v1.x 固件**互不兼容**，
+把 v1.x 固件烧进 P4X 会下载失败或起不来。本分支已做的改动：
+
+- `sdkconfig.defaults*` / `sdkconfig`：`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n`、
+  `CONFIG_ESP32P4_REV_MIN_300=y`（v3.0/v3.1/v3.2 都能启动）、`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y`。
+  旧 v1.x 板改回 `=y / REV_MIN_100 / 360 MHz`。
+- **DSI PHY 时钟**：旧宏 `MIPI_DSI_PHY_CLK_SRC_DEFAULT` 固定为 `PLL_F20M`，v3.x 的 PHY PLL 参考源只剩
+  XTAL/APLL/CPLL/SPLL/MPLL，`esp_lcd_new_dsi_bus` 会直接 `abort()`；所有屏驱动的 `phy_clk_src` 已改为 `0`
+  （由驱动按芯片版本自动选：v1.x → PLL_F20M，v3.x → XTAL）。
+- **ESP-Hosted SDIO 只能 1-bit**（用到 C5 联网的分支）：P4X 板 4-bit 模式下 D2/D3（P4 IO16/IO17 ↔ C5
+  GPIO14/GPIO13）读回位被置 1，ROM 下载模式和运行态都失败；`CONFIG_ESP_HOSTED_SDIO_1_BIT_BUS=y`，
+  D1=IO15 作中断线。硬件修好 D2/D3 后改回 4-bit。P4 经 SDIO 给空白 C5 首刷固件的流程见 `main` 分支。
+- **AXP2101**：P4X 板上电默认 `DCDC3=0.9V 开`，新版电源树未确认 DCDC3 负载前，板级代码不再关闭
+  DCDC3（原 v1.x 板代码会关）。AXP 在 I2C1（IO28/29）地址 0x34，`AXP_IRQ=IO6`，均已实测。
+- **esp_video**（用摄像头的分支）：1.3.1 在 v3.x 上启动 ISP 报 `subwindow exceeds window range`
+  （AWB 参数未清零），需升级到 ≥ 2.2.0（本仓库用 `^2.4.1`）。
+- Windows 构建注意：组件仓库用 `components-file.espressif.cn` 镜像；VS Code 扩展导出的 `ESP_IDF_VERSION`
+  必须是 `5.5`（major.minor），写成 `5.5.5` 会让 Wi-Fi Remote 配置整段消失。详见 `main` 分支 README。
+
+各分支在 P4X 上的实机验证状态以该分支提交说明为准；未注明"已验证"的表示只做了编译验证。
+
 ## 构建与验证
 
 从 `.vscode/settings.json` 的 `idf.currentSetup` 读取 ESP-IDF 路径，执行该路径的 `export.bat` 后运行 `idf.py build`。
