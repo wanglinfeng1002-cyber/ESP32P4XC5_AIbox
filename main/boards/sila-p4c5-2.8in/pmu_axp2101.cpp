@@ -219,15 +219,16 @@ static esp_err_t pmu_configure_power_outputs(void)
     ESP_RETURN_ON_ERROR(pmu_expect(s_pmu->enableDC1(), "使能 DCDC1"),
                         TAG, "⚠️ 电源输出配置失败");
 
-    ESP_RETURN_ON_ERROR(pmu_expect(s_pmu->disableDC3(), "关闭 DCDC3"),
-                        TAG, "⚠️ 电源输出配置失败");
+    // P4X 板：AXP2101 硬件默认 DCDC3=0.9V 开着，新版电源树未确认 DCDC3 负载前不关闭（旧 v1.x 板可关）
+    // ESP_RETURN_ON_ERROR(pmu_expect(s_pmu->disableDC3(), "关闭 DCDC3"),
+    //                     TAG, "⚠️ 电源输出配置失败");
 
     ESP_RETURN_ON_ERROR(pmu_expect(s_pmu->disableALDO2(), "关闭 ALDO2"),
                         TAG, "⚠️ 电源输出配置失败");
     ESP_RETURN_ON_ERROR(pmu_expect(s_pmu->disableALDO4(), "关闭 ALDO4"),
                         TAG, "⚠️ 电源输出配置失败");
 
-    ESP_LOGI(TAG, "⚡ 电源输出配置完成：DCDC1 已开启，DCDC3/ALDO2/ALDO4 已关闭");
+    ESP_LOGI(TAG, "⚡ 电源输出配置完成：DCDC1 已开启，ALDO2/ALDO4 已关闭（P4X 板 DCDC3 保持硬件默认）");
     return ESP_OK;
 }
 
