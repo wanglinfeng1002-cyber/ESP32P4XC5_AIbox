@@ -235,3 +235,9 @@ extern "C" esp_err_t axp2101_irq_test_start(gpio_num_t sda, gpio_num_t scl, gpio
              irq_gpio, gpio_get_level(irq_gpio));
     return ESP_OK;
 }
+
+i2c_master_bus_handle_t pmu_axp2101_get_i2c_bus(void)
+{
+    return s_bus;
+}
+

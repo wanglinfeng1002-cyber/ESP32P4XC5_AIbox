@@ -137,6 +137,12 @@ uint8_t sc7a20_get_addr(void)
     return s_addr;
 }
 
+i2c_master_bus_handle_t sc7a20_get_i2c_bus(void)
+{
+    return s_bus;
+}
+
+
 static void sc7a20_test_task(void *arg)
 {
     (void)arg;

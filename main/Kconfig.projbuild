@@ -112,4 +112,114 @@ menu "ESP32P4 Hosted WiFi 扫描 Host"
         range 0 54
         depends on P4_AXP2101_IRQ_TEST_ENABLE
 
+    config P4_ES8389_ENABLE
+        bool "启用 ES8389 音频播放（开机响一声）"
+        default y
+
+    config P4_ES8389_I2S_BCLK_GPIO
+        int "ES8389 I2S BCLK 引脚"
+        default 12
+        range 0 54
+        depends on P4_ES8389_ENABLE
+
+    config P4_ES8389_I2S_WS_GPIO
+        int "ES8389 I2S WS/LRCK 引脚"
+        default 10
+        range 0 54
+        depends on P4_ES8389_ENABLE
+
+    config P4_ES8389_I2S_DOUT_GPIO
+        int "ES8389 I2S DOUT 引脚"
+        default 9
+        range 0 54
+        depends on P4_ES8389_ENABLE
+
+    config P4_ES8389_PA_GPIO
+        int "ES8389 PA 使能引脚"
+        default 31
+        range -1 54
+        depends on P4_ES8389_ENABLE
+
 endmenu
+
+menu "USB 扩展副屏配置"
+
+    config APP_USB_SCREEN_MODE
+        bool "作为 USB 扩展副屏运行"
+        default y
+        help
+            使能后开机把本机作为 Windows USB 扩展显示器（副屏），
+            走 TinyUSB Vendor Bulk + 硬件 JPEG 解码 + AXS15260D RGB888 直显。
+
+    choice APP_PANEL_MODEL
+        prompt "MIPI-DSI 面板型号"
+        default APP_PANEL_AXS15260_6_2IN
+
+        config APP_PANEL_AXS15260_6_2IN
+            bool "AXS15260D 6.2 寸 452x1280（Windows 横屏 1280x452，需旋转 90°）"
+    endchoice
+
+    config TUSB_VID
+        hex "USB 设备 VID"
+        default 0x303A
+
+    config APP_USB_TOUCH_ENABLE
+        bool "启用触摸回传（HID 触摸屏接口）"
+        default y
+
+    config TUSB_PID
+        hex "USB 设备 PID（含 MSC 的复合设备使用 0x2986）"
+        default 0x2986
+
+    config TUSB_MANUFACTURER
+        string "USB 设备制造商"
+        default "Espressif"
+
+    config TUSB_PRODUCT
+        string "USB 产品名称"
+        default "ESP Extend Screen"
+
+    config TINYUSB_RHPORT_HS
+        bool "使用高速 USB PHY"
+        default y
+
+    config USB_EXTEND_SCREEN_HEIGHT
+        int "Windows 侧高度"
+        default 452
+
+    config USB_EXTEND_SCREEN_WIDTH
+        int "Windows 侧宽度"
+        default 1280
+
+    config USB_EXTEND_SCREEN_JPEG_QUALITY
+        int "JPEG 质量（1-10，越大越清晰）"
+        default 6
+        range 1 10
+
+    config USB_EXTEND_SCREEN_MAX_FPS
+        int "最大帧率"
+        default 40
+        range 1 60
+
+    config USB_EXTEND_SCREEN_FRAME_LIMIT_B
+        int "单帧 JPEG 最大字节数"
+        default 2000000
+        range 1024 4194303
+
+    config USB_EXTEND_SCREEN_BUFFER_COUNT
+        int "JPEG 输入缓冲数量"
+        default 4
+        range 3 6
+
+    config USB_TASK_PRIORITY
+        int "TinyUSB 任务优先级"
+        default 6
+        range 1 15
+
+    config VENDOR_TASK_PRIORITY
+        int "Vendor 接收任务优先级"
+        default 5
+        range 1 15
+
+endmenu
+

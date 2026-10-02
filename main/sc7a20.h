@@ -5,7 +5,9 @@
 #include <stdint.h>
 
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "esp_err.h"
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,6 +45,12 @@ esp_err_t sc7a20_read(sc7a20_sample_t *out);
  * @brief 返回探测到的 7 位 I2C 地址（未初始化返回 0）。
  */
 uint8_t sc7a20_get_addr(void);
+
+/**
+ * @brief 获取 I2C0 总线句柄
+ */
+i2c_master_bus_handle_t sc7a20_get_i2c_bus(void);
+
 
 /**
  * @brief 启动测试任务：初始化后每 500 ms 打印一次三轴 mg 值和合加速度。

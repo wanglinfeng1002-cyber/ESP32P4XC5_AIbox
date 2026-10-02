@@ -20,6 +20,12 @@
 #include "sc7a20.h"
 #include "sd_scanner.h"
 
+#include "axs15260_lcd.h"
+#include "panel_select.h"
+#include "es8389_sound.h"
+#include "usb_screen/usb_screen.h"
+
+
 static const char *TAG = "P4_HOST_WIFI";
 
 static int compare_ap_by_rssi(const void *lhs, const void *rhs)
@@ -233,6 +239,48 @@ void app_main(void)
                            (gpio_num_t)CONFIG_P4_AXP2101_I2C_SCL_GPIO,
                            (gpio_num_t)CONFIG_P4_AXP2101_IRQ_GPIO);
 #endif
+
+#if CONFIG_P4_ES8389_ENABLE
+    // ES8389 挂在 I2C0（IO7/IO8），I2S 输出到板载功放（PA=IO31）
+    i2c_master_bus_handle_t i2c0_bus = sc7a20_get_i2c_bus();
+    if (i2c0_bus == NULL) {
+        const i2c_master_bus_config_t i2c0_cfg = {
+            .i2c_port = I2C_NUM_0,
+            .sda_io_num = (gpio_num_t)CONFIG_P4_SC7A20_I2C_SDA_GPIO,
+            .scl_io_num = (gpio_num_t)CONFIG_P4_SC7A20_I2C_SCL_GPIO,
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .glitch_ignore_cnt = 7,
+            .flags.enable_internal_pullup = true,
+        };
+        i2c_new_master_bus(&i2c0_cfg, &i2c0_bus);
+    }
+    if (i2c0_bus != NULL && es8389_sound_init(i2c0_bus) == ESP_OK) {
+        es8389_sound_play_boot_sound();
+    }
+#endif
+
+    // 初始化 AXS15260D 6.2 寸屏幕
+    esp_lcd_panel_handle_t lcd_panel = NULL;
+    esp_lcd_panel_io_handle_t lcd_io = NULL;
+    if (panel_lcd_init(&lcd_panel, &lcd_io) != ESP_OK) {
+        ESP_LOGE(TAG, "❌ AXS15260D 6.2 寸屏幕初始化失败");
+    } else {
+        panel_lcd_set_backlight(true);
+        ESP_LOGI(TAG, "🖥️ AXS15260D 6.2 寸屏幕初始化成功并开启背光");
+    }
+
+#if CONFIG_APP_USB_SCREEN_MODE
+    if (lcd_panel != NULL) {
+        i2c_master_bus_handle_t touch_i2c = pmu_axp2101_get_i2c_bus();
+        esp_err_t usb_ret = usb_screen_start(lcd_panel, touch_i2c);
+        if (usb_ret != ESP_OK) {
+            ESP_LOGE(TAG, "❌ USB 副屏启动失败：%s", esp_err_to_name(usb_ret));
+        } else {
+            ESP_LOGI(TAG, "🔌 USB 副屏服务已就绪（PC 识别扩展屏/HID触摸/MSC U盘）");
+        }
+    }
+#endif
+
 
     // 方案A：ROM SDIO 首刷在本硬件不可用（C5 GPIO25/MTDI 采样沿 strap 悬空），
     // 默认关闭首刷，c5_sdio_flash_if_needed 只负责把 C5 BOOT/GPIO28 释放为高。

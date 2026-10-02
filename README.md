@@ -19,10 +19,14 @@
 ## 组件和固件版本
 
 - ESP-IDF：`v5.5.5`（主控为 **ESP32-P4X**，即 ESP32-P4 芯片 v3.x，最低要求 v5.5.3 / v6.0）
+- 屏幕驱动：AXS15260D 6.2 寸 452x1280 MIPI-DSI（2 Lane 1000Mbps，RGB888 全色深，PPA 硬件旋转 90°）
+- USB 副屏：TinyUSB Vendor Bulk + HID 触摸回传 + MSC 驱动 U 盘（预置 Windows 扩展屏驱动）
+- 音频：ES8389 Codec（I2C0 + I2S，PA 控制 IO31，开机播放提示音）
 - `espressif/esp-serial-flasher`：`2.0.0`（SDIO 首刷，1-bit，默认开启）
 - `espressif/esp_hosted`：`2.12.9`
 - `espressif/esp_wifi_remote`：`1.6.1`
 - C5 Slave：ESP-Hosted-MCU `network_adapter` 2.12.9
+
 
 ## 主控芯片：ESP32-P4X（ESP32-P4 芯片版本 v3.x）
 

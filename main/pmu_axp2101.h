@@ -21,11 +21,19 @@ extern "C" {
  *      在任务里读 INTSTS1~3 解码打印并清除，验证中断线是否接通。
  */
 
+#include "driver/i2c_master.h"
+
 /**
  * @brief 建立 I2C 总线、识别 AXP2101、配置中断并启动监听任务。失败只返回错误，不影响其他模块。
  */
 esp_err_t axp2101_irq_test_start(gpio_num_t sda, gpio_num_t scl, gpio_num_t irq_gpio);
 
+/**
+ * @brief 获取 I2C1 总线句柄
+ */
+i2c_master_bus_handle_t pmu_axp2101_get_i2c_bus(void);
+
 #ifdef __cplusplus
+
 }
 #endif
