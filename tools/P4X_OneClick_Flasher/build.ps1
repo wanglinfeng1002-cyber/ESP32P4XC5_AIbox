@@ -1,8 +1,15 @@
 ﻿[CmdletBinding()]
 param(
-    # 必须是支持 ESP32-P4 的独立版 esptool.exe（v5.x），客户电脑不需要安装 Python
-    [string]$EsptoolPath = (Join-Path $env:USERPROFILE 'Desktop\flash_download_tool\esptool.exe')
+    # 独立版 esptool.exe，客户电脑不需要安装 Python。默认放在 third_party（不入库），
+    # 从 https://github.com/espressif/esptool/releases 下载 windows-amd64 包解压得到
+    [string]$EsptoolPath = ''
 )
+# PowerShell 5.1 在参数默认值里拿不到 $PSScriptRoot，只能在脚本体内补默认路径
+if (-not $EsptoolPath) { $EsptoolPath = Join-Path $PSScriptRoot 'third_party\esptool\esptool.exe' }
+
+# ESP32-P4 v3.2（ECO7）ROM 再次进入下载模式时会重复执行 Flash 上电流程导致写入断流，
+# esptool v5.3.0 起才在连接阶段规避（v5.1.0 实测必现 Serial data stream stopped）。
+$minimumEsptoolVersion = [version]'5.3.0'
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -37,6 +44,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "esptool.exe 不支持 $chip：$EsptoolPath"
 }
 $esptoolVersion = ((& $EsptoolPath version 2>&1 | Select-Object -Last 1) | Out-String).Trim()
+if (-not ($esptoolVersion -match '^(\d+\.\d+\.\d+)') -or [version]$Matches[1] -lt $minimumEsptoolVersion) {
+    throw "esptool $esptoolVersion 过旧，ESP32-P4 v3.2 需要 v$minimumEsptoolVersion 及以上：$EsptoolPath"
+}
 
 # ---------- 2. 清理旧输出 ----------
 if (-not $distRoot.StartsWith($projectRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -81,17 +91,17 @@ $segments = $segments | Sort-Object Offset
 Copy-Item -LiteralPath $EsptoolPath -Destination (Join-Path $payloadRoot 'esptool.exe') -Force
 
 # ---------- 4. 生成烧录布局 ----------
-# esptool v5.1.0 的 stub 在 P4 v3.x + USB-Serial-JTAG 上加载后会 Write timeout，
-# 实测 ROM 下载正常，因此固定 --no-stub 并显式开启压缩传输。
+# v5.4.0 的 stub 在 P4 v3.2 上实测正常，默认压缩传输。经 USB-Serial-JTAG 烧录时
+# 波特率是虚拟参数，实际速度受 USB 全速通道限制；2M 只对外接 USB 转串口芯片生效。
 $layoutLines = @(
     '# 由 build.ps1 根据 build/flasher_args.json 和分区表自动生成',
     "Chip=$chip",
     "FlashMode=$($settings.flash_mode)",
     "FlashFreq=$($settings.flash_freq)",
     "FlashSize=$($settings.flash_size)",
-    'Baud=460800',
-    'GlobalArgs=--no-stub',
-    'WriteArgs=--compress'
+    'Baud=2000000',
+    'GlobalArgs=',
+    'WriteArgs='
 )
 foreach ($segment in $segments) {
     $layoutLines += ('Segment=0x{0:X},{1}' -f $segment.Offset, $segment.File)

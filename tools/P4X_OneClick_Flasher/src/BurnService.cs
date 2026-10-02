@@ -168,6 +168,8 @@ internal sealed partial class BurnService
         if (text.Contains("Failed to connect", StringComparison.OrdinalIgnoreCase) ||
             text.Contains("No serial data received", StringComparison.OrdinalIgnoreCase))
             return "无法与芯片握手，按住 BOOT 键重新上电后再试";
+        if (text.Contains("Serial data stream stopped", StringComparison.OrdinalIgnoreCase))
+            return "下载中 USB 数据流中断（芯片中途复位），请确认 esptool 支持本芯片版本后重插再试";
         if (text.Contains("timeout", StringComparison.OrdinalIgnoreCase))
             return "USB 通讯超时，检查线材或换 USB 口";
         if (text.Contains("MD5 of file does not match", StringComparison.OrdinalIgnoreCase))

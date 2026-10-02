@@ -14,7 +14,7 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 .\tools\P4X_OneClick_Flasher\build.ps1
 ```
 
-默认使用 `%USERPROFILE%\Desktop\flash_download_tool\esptool.exe`（v5.1.0），可用 `-EsptoolPath` 指定其他支持 ESP32-P4 的独立版 esptool。
+默认使用 `third_party/esptool/esptool.exe`（该目录不入库）。首次构建前从 [esptool Releases](https://github.com/espressif/esptool/releases) 下载 `esptool-v5.4.0-windows-amd64.zip`（官方 SHA256 `b7f6b9dd…7384be2e`），把其中的 `esptool.exe` 解压到该目录；也可用 `-EsptoolPath` 指定其他路径。脚本会拒绝低于 v5.3.0 的版本。
 
 脚本从 `build/flasher_args.json` 读取烧录分段和 Flash 参数，从分区表找出 NVS 与 PHY 分区并生成全 0xFF 空白段，输出：
 
@@ -39,9 +39,15 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 - 同一 MAC 消失超过 5 秒才视为拔出，再次接入才会重新自动烧录；界面提供“重新烧录当前设备”。
 - 其他乐鑫芯片的 JTAG 口同为 `PID_1001`，误插时 esptool 的 `--chip esp32p4` 校验会拒绝写入。
 
+## esptool 版本要求（重要）
+
+本板芯片是 ESP32-P4 **v3.2（ECO7）**。该版本 ROM 有缺陷：冷上电后第一次进下载模式正常，之后再经 USB 复位进入下载模式时，ROM 会重复执行 Flash 上电流程，导致第一次写 Flash 就断流（`Serial data stream stopped`）。量产时板子插上会先跑一遍固件再被复位进下载模式，正好命中这个问题。
+
+esptool 从 v5.3.0 / v4.12.0 开始在连接阶段规避（清 `PMU_DATE_REG`），同时按 v3.x 的 ROM 地址识别 USB-Serial-JTAG 并关闭看门狗。v5.1.0 实测：空片冷启动可以烧录，运行中的板子 4 次全部失败；换成 v5.4.0 后，同一块板连续 3 次重复烧录全部成功。
+
 ## esptool 参数
 
-esptool v5.1.0 的 stub 在 P4 v3.x + USB-Serial-JTAG 上加载后报 `Write timeout`，ROM 下载实测正常，因此 `flash_layout.ini` 固定 `GlobalArgs=--no-stub`、`WriteArgs=--compress`。实测 16MB 板整包约 60 秒（应用 13.8 秒、8MB assets 29.8 秒）。换用修复了 stub 的新版 esptool 后，可去掉 `--no-stub` 提速。
+`flash_layout.ini` 使用 `Baud=2000000`，stub 模式默认压缩传输。经 P4 内置 USB-Serial-JTAG 烧录时波特率只是虚拟参数，实测 460800 与 2M 都约 60 秒（应用约 13 秒、8MB assets 约 30 秒），瓶颈是 USB 全速通道；2M 只对外接 USB 转串口芯片生效。
 
 esptool 以 `PYTHONUTF8=1` 运行，避免中文 Windows 下输出按 GBK 编码乱码。
 
