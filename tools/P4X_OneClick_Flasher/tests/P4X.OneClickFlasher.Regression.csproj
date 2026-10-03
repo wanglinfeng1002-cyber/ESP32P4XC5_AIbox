@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <StartupObject>RegressionTests</StartupObject>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../src/BurnService.cs" Link="BurnService.cs" />
+    <Compile Include="../src/Models.cs" Link="Models.cs" />
+    <Compile Include="../src/HardwareAcceptance.cs" Link="HardwareAcceptance.cs" />
+    <Compile Include="../src/SerialMonitor.cs" Link="SerialMonitor.cs" />
+    <Compile Include="../src/DeviceDetector.cs" Link="DeviceDetector.cs" />
+    <Compile Include="../src/MainWindow.xaml.cs" Link="MainWindow.xaml.cs" />
+    <Compile Include="../src/App.xaml.cs" Link="App.xaml.cs" />
+    <Page Include="../src/MainWindow.xaml" Link="MainWindow.xaml" />
+    <ApplicationDefinition Include="../src/App.xaml" Link="App.xaml" />
+  </ItemGroup>
+</Project>

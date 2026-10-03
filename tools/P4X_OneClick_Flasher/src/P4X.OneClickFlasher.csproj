@@ -17,10 +17,10 @@
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <Version>1.2.0</Version>
+    <FileVersion>1.2.0.0</FileVersion>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
     <Product>ESP32-P4X AIBox 一键烧录工具</Product>
-    <Description>ESP32-P4X AIBox 量产自动烧录与串口日志工具</Description>
+    <Description>ESP32-P4X AIBox 日志硬件检测与可选自动烧录工具</Description>
   </PropertyGroup>
 </Project>

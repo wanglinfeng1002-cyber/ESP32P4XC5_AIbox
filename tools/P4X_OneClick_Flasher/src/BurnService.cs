@@ -16,18 +16,18 @@ internal sealed partial class BurnService
 
     private readonly string payloadDirectory;
 
-    public FlashLayout Layout { get; }
+    public FlashLayout Layout { get; private set; }
     public string LogDirectory { get; }
 
     public BurnService(string baseDirectory, string logDirectory)
     {
         payloadDirectory = Path.Combine(baseDirectory, "payload");
         LogDirectory = logDirectory;
-        Layout = LoadLayout();
+        Layout = LoadLayout(File.ReadAllLines(Path.Combine(payloadDirectory, LayoutFileName), Encoding.UTF8));
     }
 
-    /// <summary>启动时完整校验一次固件包，避免拷贝不全或被替换的包进入量产。</summary>
-    public void VerifyPayload()
+    /// <summary>重新加载并校验固件包，返回本次烧录使用的布局。</summary>
+    public FlashLayout VerifyPayload()
     {
         string manifestPath = Path.Combine(payloadDirectory, ManifestFileName);
         if (!File.Exists(manifestPath)) throw new FileNotFoundException("缺少固件校验清单 payload.sha256", manifestPath);
@@ -42,7 +42,13 @@ internal sealed partial class BurnService
             expected[parts[1].TrimStart('*').Trim()] = parts[0];
         }
 
-        IEnumerable<string> required = Layout.Segments.Select(s => s.FileName).Append(EsptoolFileName).Append(LayoutFileName);
+        // 从已校验的同一份字节解析地址，避免校验新布局却使用启动时的旧地址。
+        byte[] layoutBytes = File.ReadAllBytes(Path.Combine(payloadDirectory, LayoutFileName));
+        if (!expected.TryGetValue(LayoutFileName, out string? layoutHash) ||
+            !Convert.ToHexString(SHA256.HashData(layoutBytes)).Equals(layoutHash, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("烧录布局校验失败：" + LayoutFileName);
+        FlashLayout layout = LoadLayout(Encoding.UTF8.GetString(layoutBytes).Split('\n'));
+        IEnumerable<string> required = layout.Segments.Select(s => s.FileName).Append(EsptoolFileName);
         foreach (string fileName in required)
         {
             string path = Path.Combine(payloadDirectory, fileName);
@@ -53,17 +59,23 @@ internal sealed partial class BurnService
                 throw new InvalidDataException("烧录文件校验失败：" + fileName);
             }
         }
+        Layout = layout;
+        return layout;
     }
 
     public async Task<BurnResult> RunAsync(EspDevice device, IProgress<string> log, IProgress<double> percent)
     {
         Stopwatch stopwatch = Stopwatch.StartNew();
-        Directory.CreateDirectory(LogDirectory);
         string logPath = Path.Combine(LogDirectory, $"烧录日志_{DateTime.Now:yyyyMMdd_HHmmss}_{FileSafeMac(device.Mac)}.txt");
         StringBuilder output = new();
+        bool success = false;
+        string message;
+        string action = "固件包校验";
 
         try
         {
+            FlashLayout layout = await Task.Run(VerifyPayload);
+            action = "执行烧录";
             ProcessStartInfo startInfo = new()
             {
                 FileName = Path.Combine(payloadDirectory, EsptoolFileName),
@@ -76,7 +88,7 @@ internal sealed partial class BurnService
             // esptool 是 PyInstaller 打包的 Python 程序，强制 UTF-8 输出，避免中文系统下按 GBK 输出乱码
             startInfo.Environment["PYTHONUTF8"] = "1";
             startInfo.Environment["PYTHONIOENCODING"] = "utf-8";
-            foreach (string argument in BuildArguments(device.PortName)) startInfo.ArgumentList.Add(argument);
+            foreach (string argument in BuildArguments(layout, device.PortName)) startInfo.ArgumentList.Add(argument);
 
             log.Report($"执行：esptool {string.Join(' ', startInfo.ArgumentList)}");
             using Process process = new() { StartInfo = startInfo };
@@ -89,7 +101,7 @@ internal sealed partial class BurnService
                 if (match.Success)
                 {
                     uint address = uint.Parse(match.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
-                    percent.Report(CalculateProgress(address));
+                    percent.Report(CalculateProgress(layout, address));
                     return;
                 }
                 log.Report(line);
@@ -102,40 +114,42 @@ internal sealed partial class BurnService
 
             string text;
             lock (output) text = output.ToString();
-            await File.WriteAllTextAsync(logPath, text, new UTF8Encoding(false));
-
             int verified = Regex.Matches(text, "Hash of data verified", RegexOptions.IgnoreCase).Count;
-            bool success = process.ExitCode == 0 && verified >= Layout.Segments.Count;
-            return new BurnResult
-            {
-                Success = success,
-                Message = success ? "烧录成功" : DescribeFailure(text, process.ExitCode, verified),
-                LogPath = logPath,
-                Duration = stopwatch.Elapsed,
-            };
+            success = process.ExitCode == 0 && verified >= layout.Segments.Count;
+            message = success ? "烧录成功" : DescribeFailure(text, process.ExitCode, verified);
         }
         catch (Exception exception)
         {
-            try
-            {
-                await File.WriteAllTextAsync(logPath, output + Environment.NewLine + exception, new UTF8Encoding(false));
-            }
-            catch
-            {
-                // 日志写入失败不能覆盖真正的烧录异常。
-            }
-            return new BurnResult { Success = false, Message = "执行异常：" + exception.Message, LogPath = logPath, Duration = stopwatch.Elapsed };
+            message = action + "失败：" + exception.Message;
+            lock (output) output.AppendLine(message).AppendLine(exception.ToString());
         }
+
+        TimeSpan duration = stopwatch.Elapsed;
+        string logError = string.Empty;
+        try
+        {
+            Directory.CreateDirectory(LogDirectory);
+            string text;
+            lock (output) text = output.ToString();
+            await File.WriteAllTextAsync(logPath, text, new UTF8Encoding(false));
+        }
+        catch (Exception exception)
+        {
+            // 日志保存失败不能改变已经确认的烧录结果。
+            logError = "保存烧录日志失败：" + exception.Message;
+            logPath = string.Empty;
+        }
+        return new BurnResult { Success = success, Message = message, LogPath = logPath, LogError = logError, Duration = duration };
     }
 
-    private IEnumerable<string> BuildArguments(string portName)
+    private static IEnumerable<string> BuildArguments(FlashLayout layout, string portName)
     {
-        List<string> args = ["--chip", Layout.Chip, "-p", portName, "-b", Layout.Baud.ToString(CultureInfo.InvariantCulture),
+        List<string> args = ["--chip", layout.Chip, "-p", portName, "-b", layout.Baud.ToString(CultureInfo.InvariantCulture),
             "--before", "default-reset", "--after", "hard-reset"];
-        args.AddRange(SplitArgs(Layout.GlobalArgs));
-        args.AddRange(["write-flash", "--flash-mode", Layout.FlashMode, "--flash-freq", Layout.FlashFreq, "--flash-size", Layout.FlashSize]);
-        args.AddRange(SplitArgs(Layout.WriteArgs));
-        foreach (FlashSegment segment in Layout.Segments)
+        args.AddRange(SplitArgs(layout.GlobalArgs));
+        args.AddRange(["write-flash", "--flash-mode", layout.FlashMode, "--flash-freq", layout.FlashFreq, "--flash-size", layout.FlashSize]);
+        args.AddRange(SplitArgs(layout.WriteArgs));
+        foreach (FlashSegment segment in layout.Segments)
         {
             args.Add("0x" + segment.Offset.ToString("X", CultureInfo.InvariantCulture));
             args.Add(segment.FileName);
@@ -143,10 +157,10 @@ internal sealed partial class BurnService
         return args;
     }
 
-    private double CalculateProgress(uint address)
+    private static double CalculateProgress(FlashLayout layout, uint address)
     {
         long done = 0;
-        foreach (FlashSegment segment in Layout.Segments)
+        foreach (FlashSegment segment in layout.Segments)
         {
             if (address >= segment.Offset && address < segment.Offset + segment.Size)
             {
@@ -155,7 +169,7 @@ internal sealed partial class BurnService
             }
             if (address >= segment.Offset + segment.Size) done += segment.Size;
         }
-        return Layout.TotalBytes == 0 ? 0 : Math.Min(100.0, done * 100.0 / Layout.TotalBytes);
+        return layout.TotalBytes == 0 ? 0 : Math.Min(100.0, done * 100.0 / layout.TotalBytes);
     }
 
     private static string DescribeFailure(string text, int exitCode, int verified)
@@ -206,14 +220,11 @@ internal sealed partial class BurnService
         if (line.Length > 0) onLine(line.ToString().TrimEnd());
     }
 
-    private FlashLayout LoadLayout()
+    private FlashLayout LoadLayout(IEnumerable<string> lines)
     {
-        string path = Path.Combine(payloadDirectory, LayoutFileName);
-        if (!File.Exists(path)) throw new FileNotFoundException("缺少烧录布局 flash_layout.ini", path);
-
         Dictionary<string, string> values = new(StringComparer.OrdinalIgnoreCase);
         List<FlashSegment> segments = new();
-        foreach (string rawLine in File.ReadAllLines(path, Encoding.UTF8))
+        foreach (string rawLine in lines)
         {
             string line = rawLine.Trim();
             if (line.Length == 0 || line.StartsWith('#') || line.StartsWith(';')) continue;

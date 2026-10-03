@@ -29,16 +29,19 @@ public partial class MainWindow : Window
 
     private readonly DispatcherTimer deviceTimer;
     private readonly DispatcherTimer drainTimer;
+    private readonly ConcurrentQueue<(int Generation, string Text, DateTimeOffset ReceivedAt)> acceptanceLines = new();
     private readonly ConcurrentQueue<(string Text, Brush? Brush)> deviceLines = new();
     private readonly Dictionary<string, DateTime> handledDevices = new(StringComparer.OrdinalIgnoreCase);
     private readonly string logDirectory;
-    private readonly BurnService? burnService;
+    private BurnService? burnService;
 
     private IReadOnlyList<EspDevice> lastDevices = Array.Empty<EspDevice>();
     private bool payloadReady;
     private bool polling;
     private bool isBusy;
-    private bool autoBurnEnabled = true;
+    private bool autoBurnEnabled;
+    private bool verifyingPayload;
+    private bool isClosing;
     private int okCount;
     private int failCount;
 
@@ -47,33 +50,42 @@ public partial class MainWindow : Window
     private StreamWriter? deviceLogWriter;
     private string? deviceLogPath;
     private bool monitorOpenErrorShown;
+    private HardwareAcceptance? acceptance;
+    private int acceptanceGeneration;
+    private int nextAcceptanceGeneration;
+    private bool autoAcceptancePending;
+    private DateTime acceptanceReconnectUntil;
+    private string acceptanceReportPath = string.Empty;
+    private string acceptanceLogPath = string.Empty;
+    private EspDevice? pendingAcceptanceDevice;
+    private DateTimeOffset monitorWaitStartedAt;
+    private bool resetOnMonitorConnect;
+    private bool monitorWasFlashed;
 
     public MainWindow()
     {
         InitializeComponent();
+        Height = Math.Min(Height, Math.Max(MinHeight, SystemParameters.WorkArea.Height - 48));
         logDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "P4XOneClickFlasher",
             "logs");
 
         LoadFirmwareInfo();
-        try
-        {
-            burnService = new BurnService(AppContext.BaseDirectory, logDirectory);
-        }
-        catch (Exception exception)
-        {
-            AppendBurnLog("固件包加载失败：" + exception.Message);
-        }
+        SetButtonsEnabled(true);
+        AppendBurnLog("仅日志检测模式：自动烧录已关闭，连接后直接读取日志，不自动复位。");
 
         deviceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
         deviceTimer.Tick += async (_, _) => await PollDevicesAsync();
         drainTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-        drainTimer.Tick += (_, _) => DrainDeviceLines();
+        drainTimer.Tick += (_, _) =>
+        {
+            DrainDeviceLines();
+            UpdateAcceptance();
+        };
 
         Loaded += async (_, _) =>
         {
-            await VerifyPayloadAsync();
             drainTimer.Start();
             deviceTimer.Start();
             await PollDevicesAsync();
@@ -91,14 +103,18 @@ public partial class MainWindow : Window
     {
         string infoPath = Path.Combine(AppContext.BaseDirectory, "firmware-info.ini");
         Dictionary<string, string> info = new(StringComparer.OrdinalIgnoreCase);
-        if (File.Exists(infoPath))
+        try
         {
-            foreach (string rawLine in File.ReadAllLines(infoPath, Encoding.UTF8))
+            if (File.Exists(infoPath))
             {
-                int separator = rawLine.IndexOf('=');
-                if (separator > 0) info[rawLine[..separator].Trim()] = rawLine[(separator + 1)..].Trim();
+                foreach (string rawLine in File.ReadAllLines(infoPath, Encoding.UTF8))
+                {
+                    int separator = rawLine.IndexOf('=');
+                    if (separator > 0) info[rawLine[..separator].Trim()] = rawLine[(separator + 1)..].Trim();
+                }
             }
         }
+        catch (Exception exception) { AppendBurnLog("烧录包信息读取失败，仍可检测日志：" + exception.Message); }
 
         FirmwareTargetText.Text = info.GetValueOrDefault("Target", "ESP32-P4X AIBox");
         FirmwareVersionText.Text =
@@ -106,17 +122,15 @@ public partial class MainWindow : Window
             $"打包 {info.GetValueOrDefault("BuildTime", "未知")}";
     }
 
-    private async Task VerifyPayloadAsync()
+    private async Task<bool> VerifyPayloadAsync()
     {
-        if (burnService is null)
-        {
-            SetStatus("固件包不完整，无法烧录，请重新解压整个压缩包", ErrorBrush);
-            return;
-        }
+        payloadReady = false;
         SetStatus("正在校验固件包……", AccentBrush);
         try
         {
+            burnService = new BurnService(AppContext.BaseDirectory, logDirectory);
             await Task.Run(burnService.VerifyPayload);
+            LoadFirmwareInfo();
             payloadReady = true;
             long totalKb = burnService.Layout.TotalBytes / 1024;
             AppendBurnLog($"固件包 SHA256 校验通过：{burnService.Layout.Segments.Count} 个分段，共 {totalKb} KB。");
@@ -124,18 +138,19 @@ public partial class MainWindow : Window
             {
                 AppendBurnLog($"  0x{segment.Offset:X6}  {segment.FileName}  ({segment.Size / 1024} KB)");
             }
-            AppendBurnLog("自动烧录已启用，等待设备接入。");
+            return true;
         }
         catch (Exception exception)
         {
-            SetStatus("固件包校验失败：" + exception.Message, ErrorBrush);
-            AppendBurnLog("固件包校验失败，已禁止烧录：" + exception.Message);
+            SetStatus("无法启用烧录，继续仅日志检测：" + exception.Message, WarningBrush);
+            AppendBurnLog("固件包校验失败，已禁止烧录；日志检测仍可使用：" + exception.Message);
+            return false;
         }
     }
 
     private async Task PollDevicesAsync()
     {
-        if (polling || isBusy) return;
+        if (polling || isBusy || isClosing) return;
         polling = true;
         try
         {
@@ -150,6 +165,7 @@ public partial class MainWindow : Window
                 return;
             }
 
+            if (isClosing) return;
             lastDevices = devices;
             ConnectedText.Text = devices.Count == 0
                 ? "已连接：无"
@@ -162,6 +178,7 @@ public partial class MainWindow : Window
             }
             foreach (string mac in handledDevices.Where(p => now - p.Value > RemovalDebounce).Select(p => p.Key).ToList())
             {
+                if (mac.Equals(monitorMac, StringComparison.OrdinalIgnoreCase) && now < acceptanceReconnectUntil) continue;
                 handledDevices.Remove(mac);
                 AppendBurnLog($"设备 {mac} 已拔出，可以接入下一台。");
                 if (mac.Equals(monitorMac, StringComparison.OrdinalIgnoreCase)) EndMonitor("设备已拔出");
@@ -176,23 +193,19 @@ public partial class MainWindow : Window
             EspDevice? candidate = devices.FirstOrDefault(d => !handledDevices.ContainsKey(d.Mac));
             if (candidate is not null)
             {
-                if (payloadReady && autoBurnEnabled)
+                if (monitorMac is not null && devices.Any(d => d.Mac.Equals(monitorMac, StringComparison.OrdinalIgnoreCase)))
                 {
-                    AppendBurnLog($"检测到新设备 {candidate.PortName}（{candidate.Mac}），自动开始烧录。");
-                    await BurnAsync(candidate);
+                    SetStatus("当前设备仍在线，请先完成验收并拔出，再处理下一台", WarningBrush);
                     return;
                 }
-                if (payloadReady)
-                {
-                    SetStatus($"检测到新设备 {candidate.PortName}，自动烧录已暂停", WarningBrush);
-                }
+                await HandleDetectedDeviceAsync(candidate);
                 return;
             }
 
-            if (!payloadReady) return;
             if (monitor is not null)
             {
-                SetStatus($"烧录完成，正在显示 {monitor.PortName} 日志。拔出后接入下一台", SuccessBrush);
+                SetStatus(acceptance is null ? $"正在读取 {monitor.PortName} 日志" :
+                    $"{(monitorWasFlashed ? "烧录成功" : "日志检测")} · 硬件验收：{acceptance.Result}（{monitor.PortName}）", AcceptanceBrush());
             }
             else if (monitorMac is not null)
             {
@@ -204,7 +217,7 @@ public partial class MainWindow : Window
             }
             else
             {
-                SetStatus(autoBurnEnabled ? "等待设备接入" : "等待设备接入（自动烧录已暂停）", autoBurnEnabled ? AccentBrush : WarningBrush);
+                SetStatus(autoBurnEnabled ? "等待设备接入（自动烧录已启用）" : "等待设备接入（仅日志检测）", AccentBrush);
             }
         }
         finally
@@ -213,9 +226,27 @@ public partial class MainWindow : Window
         }
     }
 
+    private async Task HandleDetectedDeviceAsync(EspDevice device)
+    {
+        if (isClosing) return;
+        if (autoBurnEnabled && payloadReady && !verifyingPayload)
+        {
+            AppendBurnLog($"检测到新设备 {device.PortName}（{device.Mac}），自动开始烧录。");
+            await BurnAsync(device);
+        }
+        else
+        {
+            EndMonitor("切换检测设备");
+            handledDevices[device.Mac] = DateTime.Now;
+            ClearDeviceLog();
+            StartLogOnlySession(device);
+            SetStatus($"检测到 {device.PortName}，正在连接日志串口……", AccentBrush);
+        }
+    }
+
     private async Task BurnAsync(EspDevice device)
     {
-        if (burnService is null || isBusy) return;
+        if (!autoBurnEnabled || !payloadReady || verifyingPayload || burnService is null || isBusy || isClosing) return;
         isBusy = true;
         EndMonitor(null);
         handledDevices[device.Mac] = DateTime.Now;
@@ -232,7 +263,6 @@ public partial class MainWindow : Window
         BurnResult result;
         try
         {
-            await Task.Run(burnService.VerifyPayload);
             Progress<string> logProgress = new(AppendBurnLog);
             Progress<double> percentProgress = new(value =>
             {
@@ -244,20 +274,22 @@ public partial class MainWindow : Window
         }
         catch (Exception exception)
         {
-            result = new BurnResult { Success = false, Message = "固件包校验失败：" + exception.Message };
+            result = new BurnResult { Success = false, Message = "执行烧录失败：" + exception.Message };
         }
 
         handledDevices[device.Mac] = DateTime.Now;
         BurnProgressBar.IsIndeterminate = false;
         BurnProgressBar.Value = result.Success ? 100 : 0;
         AppendRecord(device, result);
+        if (!string.IsNullOrEmpty(result.LogError)) AppendBurnLog("警告：" + result.LogError);
 
         if (result.Success)
         {
             okCount++;
             SetStatus($"烧录成功（{result.Duration.TotalSeconds:0.0} 秒），正在打开设备日志……", SuccessBrush);
             LogHintText.Text = "完成";
-            AppendBurnLog($"烧录成功，用时 {result.Duration.TotalSeconds:0.0} 秒。完整记录：{result.LogPath}");
+            AppendBurnLog($"烧录成功，用时 {result.Duration.TotalSeconds:0.0} 秒。");
+            if (!string.IsNullOrEmpty(result.LogPath)) AppendBurnLog("完整记录：" + result.LogPath);
             StartMonitorSession(device);
             _ = PlayCompletionSoundAsync();
         }
@@ -279,6 +311,30 @@ public partial class MainWindow : Window
 
     private void StartMonitorSession(EspDevice device)
     {
+        monitorWasFlashed = true;
+        resetOnMonitorConnect = true;
+        PrepareMonitorSession(device);
+    }
+
+    private void StartLogOnlySession(EspDevice device)
+    {
+        monitorWasFlashed = false;
+        resetOnMonitorConnect = false;
+        PrepareMonitorSession(device);
+        AppendBurnLog($"仅日志检测 {device.PortName}（{device.Mac}），不执行烧录或自动复位。");
+    }
+
+    private void PrepareMonitorSession(EspDevice device)
+    {
+        acceptance = null;
+        acceptanceReportPath = string.Empty;
+        AcceptanceGrid.ItemsSource = null;
+        AcceptanceSummaryText.Text = resetOnMonitorConnect ? "等待日志串口连接，连接后自动复位并验收" : "等待日志串口连接，直接检测现有设备日志";
+        AcceptanceReportText.Text = string.Empty;
+        autoAcceptancePending = true;
+        pendingAcceptanceDevice = device;
+        monitorWaitStartedAt = DateTimeOffset.Now;
+        acceptanceReconnectUntil = DateTime.Now.AddSeconds(15);
         monitorMac = device.Mac;
         monitorOpenErrorShown = false;
         try
@@ -290,10 +346,12 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             deviceLogWriter = null;
+            deviceLogPath = null;
             AppendBurnLog("无法创建设备日志文件：" + exception.Message);
         }
-        MonitorHintText.Text = "等待串口重新枚举";
-        EnqueueSystemLine($"—— 设备 {device.Mac} 烧录完成，等待串口重新连接 ——");
+        acceptanceLogPath = deviceLogPath ?? string.Empty;
+        MonitorHintText.Text = "等待日志串口连接";
+        EnqueueSystemLine($"—— 设备 {device.Mac}：{(monitorWasFlashed ? "烧录完成，等待串口重新连接" : "仅日志检测，不自动烧录或复位")} ——");
     }
 
     private void TryOpenMonitor(EspDevice device)
@@ -301,12 +359,30 @@ public partial class MainWindow : Window
         try
         {
             SerialMonitor opened = SerialMonitor.Open(device.PortName, MonitorBaud);
-            opened.LineReceived += line => deviceLines.Enqueue((line, null));
+            opened.LineReceived += line =>
+            {
+                deviceLines.Enqueue((line, null));
+                int generation = Volatile.Read(ref acceptanceGeneration);
+                if (generation != 0) acceptanceLines.Enqueue((generation, line, DateTimeOffset.Now));
+            };
             opened.Disconnected += () => Dispatcher.BeginInvoke(() => OnMonitorDisconnected(opened));
             monitor = opened;
+            // 日志检测先建立会话再启动读取，避免漏掉连接时的首批日志。
+            bool beginWithReset = autoAcceptancePending && resetOnMonitorConnect;
+            if (autoAcceptancePending && !resetOnMonitorConnect)
+            {
+                BeginAcceptance(false);
+                autoAcceptancePending = false;
+            }
+            opened.Start();
             monitorOpenErrorShown = false;
             MonitorHintText.Text = $"{device.PortName} · {MonitorBaud}";
             EnqueueSystemLine($"—— 已连接 {device.PortName}，开始接收设备日志 ——");
+            if (beginWithReset)
+            {
+                autoAcceptancePending = false;
+                BeginAcceptance(true);
+            }
         }
         catch (Exception exception)
         {
@@ -331,11 +407,28 @@ public partial class MainWindow : Window
     {
         monitor?.Dispose();
         monitor = null;
+        UpdateAcceptance();
+        Volatile.Write(ref acceptanceGeneration, 0);
+        if (acceptance is null && autoAcceptancePending && pendingAcceptanceDevice is not null)
+        {
+            acceptance = new HardwareAcceptance(pendingAcceptanceDevice.Mac, pendingAcceptanceDevice.PortName, monitorWaitStartedAt,
+                requireBootMarker: resetOnMonitorConnect);
+            AcceptanceGrid.ItemsSource = acceptance.Items;
+        }
+        if (acceptance is not null)
+        {
+            acceptance.Interrupt(reason ?? "开始下一次烧录", DateTimeOffset.Now);
+            SaveAcceptanceReport();
+            RenderAcceptance();
+        }
+        autoAcceptancePending = false;
+        pendingAcceptanceDevice = null;
         if (monitorMac is not null && reason is not null)
         {
             EnqueueSystemLine($"—— {reason}，日志已保存 ——");
         }
-        DrainDeviceLines();
+        // 串口线程已经停止，不会再入队；结束时必须写完全部积压日志。
+        while (!deviceLines.IsEmpty) DrainDeviceLines();
         if (deviceLogWriter is not null)
         {
             deviceLogWriter.Dispose();
@@ -349,12 +442,12 @@ public partial class MainWindow : Window
 
     private void EnqueueSystemLine(string text) => deviceLines.Enqueue((text, AccentBrush));
 
-    private void DrainDeviceLines()
+    private void DrainDeviceLines(int maxLines = 400)
     {
         if (deviceLines.IsEmpty) return;
         FlowDocument document = DeviceLogBox.Document;
         int processed = 0;
-        while (processed < 400 && deviceLines.TryDequeue(out (string Text, Brush? Brush) item))
+        while (processed < maxLines && deviceLines.TryDequeue(out (string Text, Brush? Brush) item))
         {
             processed++;
             string clean = AnsiEscape.Replace(item.Text, string.Empty);
@@ -385,7 +478,14 @@ public partial class MainWindow : Window
 
     private void ClearDeviceLog()
     {
-        while (deviceLines.TryDequeue(out _)) { }
+        // 清屏只处理点击时已排队的内容，避免持续输入让界面一直等待。
+        int remaining = deviceLines.Count;
+        while (remaining > 0)
+        {
+            int batch = Math.Min(400, remaining);
+            DrainDeviceLines(batch);
+            remaining -= batch;
+        }
         DeviceLogBox.Document.Blocks.Clear();
     }
 
@@ -405,7 +505,7 @@ public partial class MainWindow : Window
                 device.PortName,
                 result.Success ? "成功" : "失败",
                 result.Duration.TotalSeconds.ToString("0.0"),
-                Csv(result.Message),
+                Csv(string.IsNullOrEmpty(result.LogError) ? result.Message : result.Message + "；" + result.LogError),
                 Csv(result.LogPath)));
         }
         catch (Exception exception)
@@ -425,8 +525,10 @@ public partial class MainWindow : Window
 
     private void SetButtonsEnabled(bool enabled)
     {
-        ReburnButton.IsEnabled = enabled;
+        ReburnButton.IsEnabled = enabled && autoBurnEnabled && payloadReady && !verifyingPayload;
         AutoModeButton.IsEnabled = enabled;
+        RetryAcceptanceButton.IsEnabled = enabled;
+        CaptureLogsButton.IsEnabled = enabled;
     }
 
     private void AppendBurnLog(string text)
@@ -438,7 +540,7 @@ public partial class MainWindow : Window
 
     private async void ReburnButton_Click(object sender, RoutedEventArgs e)
     {
-        if (isBusy || !payloadReady) return;
+        if (isBusy || !autoBurnEnabled || !payloadReady || verifyingPayload) return;
         EspDevice? target =
             lastDevices.FirstOrDefault(d => d.Mac.Equals(monitorMac, StringComparison.OrdinalIgnoreCase)) ??
             lastDevices.FirstOrDefault();
@@ -458,8 +560,120 @@ public partial class MainWindow : Window
             SetStatus("设备日志串口未连接，无法复位", WarningBrush);
             return;
         }
-        EnqueueSystemLine("—— 手动复位设备 ——");
-        monitor.ResetChip();
+        BeginAcceptance(true);
+    }
+
+    private void BeginAcceptance(bool resetDevice)
+    {
+        if (isBusy || monitor is null || monitorMac is null) return;
+        UpdateAcceptance();
+        Volatile.Write(ref acceptanceGeneration, 0);
+        if (acceptance is not null)
+        {
+            acceptance.Interrupt("操作员重新开始验收", DateTimeOffset.Now);
+            SaveAcceptanceReport();
+        }
+        while (acceptanceLines.TryDequeue(out _)) { }
+        acceptanceReportPath = string.Empty;
+        AcceptanceReportText.Text = "新一轮验收正在开始，完成后保存报告";
+        try
+        {
+            // 只有明确点击复位或烧录成功后才复位；日志模式保留设备当前运行状态。
+            if (resetDevice) monitor.ResetChip();
+            acceptance = new HardwareAcceptance(monitorMac, monitor.PortName, DateTimeOffset.Now, requireBootMarker: resetDevice);
+            Volatile.Write(ref acceptanceGeneration, ++nextAcceptanceGeneration);
+            acceptanceReconnectUntil = DateTime.Now.AddSeconds(15);
+            EnqueueSystemLine(resetDevice ? "—— 复位验收开始：采集 60 秒，请短按电源键、触摸屏幕并检查画面与声音 ——" :
+                "—— 日志检测开始：采集 60 秒，不复位设备；未捕获的初始化项目不会判为通过 ——");
+        }
+        catch (Exception exception)
+        {
+            acceptance = new HardwareAcceptance(monitorMac, monitor.PortName, DateTimeOffset.Now);
+            acceptance.Interrupt("复位失败：" + exception.Message, DateTimeOffset.Now);
+            AppendBurnLog("硬件验收无法开始：" + exception.Message);
+            SaveAcceptanceReport();
+        }
+        AcceptanceGrid.ItemsSource = acceptance.Items;
+        DiagnosticsTabs.SelectedIndex = 1;
+        RenderAcceptance();
+    }
+
+    private void UpdateAcceptance()
+    {
+        if (acceptance is null && autoAcceptancePending && pendingAcceptanceDevice is not null &&
+            DateTimeOffset.Now - monitorWaitStartedAt >= TimeSpan.FromSeconds(60))
+        {
+            acceptance = new HardwareAcceptance(pendingAcceptanceDevice.Mac, pendingAcceptanceDevice.PortName, monitorWaitStartedAt,
+                requireBootMarker: resetOnMonitorConnect);
+            acceptance.Interrupt("60 秒内无法连接日志串口，未完成硬件验收", DateTimeOffset.Now);
+            autoAcceptancePending = false;
+            AcceptanceGrid.ItemsSource = acceptance.Items;
+            SaveAcceptanceReport();
+        }
+        if (acceptance is null) return;
+        bool wasFinished = acceptance.AutomaticFinished;
+        while (acceptanceLines.TryDequeue(out var item))
+        {
+            if (item.Generation == Volatile.Read(ref acceptanceGeneration))
+                acceptance.Observe(AnsiEscape.Replace(item.Text, string.Empty), item.ReceivedAt);
+        }
+        if (!acceptance.AutomaticFinished && DateTimeOffset.Now >= acceptance.Deadline) acceptance.Finish(DateTimeOffset.Now);
+        if (!wasFinished && acceptance.AutomaticFinished)
+        {
+            Volatile.Write(ref acceptanceGeneration, 0);
+            SaveAcceptanceReport();
+            AppendBurnLog("硬件自动检查结束：" + acceptance.Result);
+        }
+        RenderAcceptance();
+    }
+
+    private void RenderAcceptance()
+    {
+        if (acceptance is null) return;
+        int remaining = Math.Max(0, (int)Math.Ceiling((acceptance.Deadline - DateTimeOffset.Now).TotalSeconds));
+        int passed = acceptance.Items.Count(i => i.State == CheckState.Passed);
+        AcceptanceSummaryText.Text = $"{acceptance.Mac} · {acceptance.CaptureMode} · {acceptance.Result} · 通过 {passed}/{acceptance.Items.Count}" +
+            (acceptance.AutomaticFinished ? string.Empty : $" · 剩余 {remaining} 秒");
+        AcceptanceSummaryText.Foreground = AcceptanceBrush();
+    }
+
+    private Brush AcceptanceBrush() => acceptance?.Result switch
+    {
+        "全部通过" => SuccessBrush, "失败" => ErrorBrush, _ => WarningBrush
+    };
+
+    private void SaveAcceptanceReport()
+    {
+        if (acceptance is null) return;
+        try
+        {
+            acceptanceReportPath = acceptance.SaveReport(logDirectory, monitorWasFlashed ? FirmwareTargetText.Text + "\n" + FirmwareVersionText.Text :
+                "设备现有固件，版本未核实；烧录包信息不代表设备当前版本",
+                deviceLogPath ?? acceptanceLogPath);
+            AcceptanceReportText.Text = "报告：" + acceptanceReportPath;
+        }
+        catch (Exception exception)
+        {
+            AcceptanceReportText.Text = "报告保存失败：" + exception.Message;
+            AppendBurnLog(AcceptanceReportText.Text);
+        }
+    }
+
+    private void RetryAcceptanceButton_Click(object sender, RoutedEventArgs e) => BeginAcceptance(true);
+    private void CaptureLogsButton_Click(object sender, RoutedEventArgs e) => BeginAcceptance(false);
+    private void SaveAcceptanceButton_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateAcceptance();
+        SaveAcceptanceReport();
+    }
+
+    private void ConfirmHardwareButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button button || button.Tag is not string id || acceptance is null) return;
+        UpdateAcceptance();
+        if (!acceptance.Confirm(id, button.Content?.ToString() == "通过", DateTimeOffset.Now)) return;
+        RenderAcceptance();
+        SaveAcceptanceReport();
     }
 
     private void ClearLogButton_Click(object sender, RoutedEventArgs e)
@@ -470,13 +684,23 @@ public partial class MainWindow : Window
 
     private async void AutoModeButton_Click(object sender, RoutedEventArgs e)
     {
-        if (isBusy) return;
-        autoBurnEnabled = !autoBurnEnabled;
-        AutoModeButton.Content = autoBurnEnabled ? "暂停自动烧录" : "启用自动烧录";
-        AutoModeText.Text = autoBurnEnabled ? "自动烧录已启用" : "自动烧录已暂停";
+        if (isBusy || verifyingPayload) return;
+        if (AutoModeButton.IsChecked == true)
+        {
+            verifyingPayload = true;
+            SetButtonsEnabled(false);
+            bool verified = await VerifyPayloadAsync();
+            verifyingPayload = false;
+            if (isClosing) return;
+            autoBurnEnabled = verified;
+            AutoModeButton.IsChecked = verified;
+        }
+        else autoBurnEnabled = false;
+        SetButtonsEnabled(true);
+        AutoModeText.Text = autoBurnEnabled ? "自动烧录已启用（新接入设备）" : "仅日志检测 · 自动烧录已关闭";
         AutoModeText.Foreground = autoBurnEnabled ? SuccessBrush : WarningBrush;
-        LogHintText.Text = autoBurnEnabled ? "自动监测中" : "自动烧录已暂停";
-        AppendBurnLog(autoBurnEnabled ? "自动烧录已启用。" : "自动烧录已暂停。");
+        LogHintText.Text = autoBurnEnabled ? "自动烧录监测中" : "仅日志检测";
+        AppendBurnLog(autoBurnEnabled ? "自动烧录已启用，新接入设备将自动烧录；当前日志设备需点击“重新烧录当前设备”。" : "自动烧录已关闭，继续仅日志检测。");
         await PollDevicesAsync();
     }
 
@@ -512,6 +736,7 @@ public partial class MainWindow : Window
         }
         deviceTimer.Stop();
         drainTimer.Stop();
+        isClosing = true;
         EndMonitor("软件已关闭");
     }
 }

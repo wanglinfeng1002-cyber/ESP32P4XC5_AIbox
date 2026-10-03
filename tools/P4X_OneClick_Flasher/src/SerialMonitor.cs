@@ -77,21 +77,40 @@ internal sealed class SerialMonitor : IDisposable
         }
 
         SerialMonitor monitor = new(portName, handle);
-        monitor.readThread.Start();
         return monitor;
     }
+
+    public void Start() => readThread.Start();
 
     /// <summary>按 esptool hard-reset 的时序拉一次 RTS 复位芯片。</summary>
     public void ResetChip()
     {
-        if (disposed) return;
-        EscapeCommFunction(handle, ClrDtr);
-        EscapeCommFunction(handle, SetRts);
+        if (disposed) throw new ObjectDisposedException(nameof(SerialMonitor), "日志串口已关闭");
+        if (!PurgeComm(handle, 8)) throw new Win32Exception(Marshal.GetLastWin32Error(), "清除复位前的串口缓存失败");
+        SetControlLine(ClrDtr);
+        SetControlLine(SetRts);
         Thread.Sleep(100);
-        EscapeCommFunction(handle, ClrRts);
+        SetControlLine(ClrRts);
+    }
+
+    private void SetControlLine(uint operation)
+    {
+        if (!EscapeCommFunction(handle, operation)) throw new Win32Exception(Marshal.GetLastWin32Error(), "设置串口复位控制线失败");
     }
 
     private void ReadLoop()
+    {
+        try
+        {
+            ReadAvailableLines();
+        }
+        finally
+        {
+            if (pending.Length > 0) EmitPending();
+        }
+    }
+
+    private void ReadAvailableLines()
     {
         byte[] buffer = new byte[4096];
         char[] chars = new char[buffer.Length * 2 + 8];
@@ -140,6 +159,8 @@ internal sealed class SerialMonitor : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        // ReadFile 的 200ms 超时保证线程能退出，等待尾行入队后才关闭句柄。
+        if (readThread.IsAlive && Thread.CurrentThread != readThread) readThread.Join();
         handle.Dispose();
     }
 
@@ -194,6 +215,9 @@ internal sealed class SerialMonitor : IDisposable
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool EscapeCommFunction(SafeFileHandle file, uint function);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool PurgeComm(SafeFileHandle file, uint flags);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool ReadFile(SafeFileHandle file, byte[] buffer, uint toRead, out uint read, IntPtr overlapped);

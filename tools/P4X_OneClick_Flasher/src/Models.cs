@@ -26,5 +26,6 @@ internal sealed class BurnResult
     public bool Success { get; init; }
     public string Message { get; init; } = string.Empty;
     public string LogPath { get; init; } = string.Empty;
+    public string LogError { get; init; } = string.Empty;
     public TimeSpan Duration { get; init; }
 }
