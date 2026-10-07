@@ -65,6 +65,9 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        string toolVersion = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "未知";
+        ToolVersionText.Text = "日志检测与硬件验收 · " + toolVersion;
+        Title += " " + toolVersion;
         Height = Math.Min(Height, Math.Max(MinHeight, SystemParameters.WorkArea.Height - 48));
         logDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -583,8 +586,8 @@ public partial class MainWindow : Window
             acceptance = new HardwareAcceptance(monitorMac, monitor.PortName, DateTimeOffset.Now, requireBootMarker: resetDevice);
             Volatile.Write(ref acceptanceGeneration, ++nextAcceptanceGeneration);
             acceptanceReconnectUntil = DateTime.Now.AddSeconds(15);
-            EnqueueSystemLine(resetDevice ? "—— 复位验收开始：采集 60 秒，请短按电源键、触摸屏幕并检查画面与声音 ——" :
-                "—— 日志检测开始：采集 60 秒，不复位设备；未捕获的初始化项目不会判为通过 ——");
+            EnqueueSystemLine(resetDevice ? "—— 复位验收开始：采集 60 秒；短按电源键测试 AXP_IRQ，晃动后停稳两次测试 SC7_INT，触摸屏幕并检查画面与声音 ——" :
+                "—— 日志检测开始：采集 60 秒；短按电源键测试 AXP_IRQ，晃动后停稳两次测试 SC7_INT；未捕获的初始化项目保持未确认 ——");
         }
         catch (Exception exception)
         {
@@ -594,7 +597,6 @@ public partial class MainWindow : Window
             SaveAcceptanceReport();
         }
         AcceptanceGrid.ItemsSource = acceptance.Items;
-        DiagnosticsTabs.SelectedIndex = 1;
         RenderAcceptance();
     }
 

@@ -2,229 +2,87 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="ESP32-P4X AIBox 日志检测与烧录工具"
-        Width="1280"
-        Height="980"
-        MinWidth="980"
-        MinHeight="660"
-        WindowStartupLocation="CenterScreen"
-        Background="{StaticResource BackgroundBrush}"
-        Foreground="{StaticResource TextPrimaryBrush}"
-        FontFamily="Microsoft YaHei UI"
-        UseLayoutRounding="True"
-        SnapsToDevicePixels="True">
-    <Grid Margin="32,26,32,28">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="18" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="12" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="14" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="18" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
-
-        <Grid Grid.Row="0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <StackPanel>
-                <TextBlock Text="ESP32-P4X AIBox 日志检测与烧录"
-                           FontSize="31"
-                           FontWeight="SemiBold"
-                           TextWrapping="Wrap" />
-                <TextBlock Margin="1,7,0,0"
-                           Text="默认只读取日志、判断硬件状态；烧录需手动打开开关"
-                           FontSize="14"
-                           Foreground="{StaticResource TextSecondaryBrush}" />
-            </StackPanel>
-            <Border Grid.Column="1"
-                    Margin="24,3,0,0"
-                    Padding="14,7"
-                    VerticalAlignment="Top"
-                    CornerRadius="16"
-                    BorderThickness="1"
-                    BorderBrush="#334154"
-                    Background="#172233">
-                <TextBlock Text="USB-Serial-JTAG"
-                           FontSize="13"
-                           Foreground="#AFC7E8" />
-            </Border>
-        </Grid>
-
-        <Border Grid.Row="2" Style="{StaticResource PanelBorderStyle}" Padding="22,18">
+        Width="1600" Height="980" MinWidth="1180" MinHeight="720"
+        WindowState="Maximized" WindowStartupLocation="CenterScreen"
+        Background="{StaticResource BackgroundBrush}" Foreground="{StaticResource TextPrimaryBrush}"
+        FontFamily="Microsoft YaHei UI" UseLayoutRounding="True" SnapsToDevicePixels="True">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="ButtonSurface" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ButtonSurface" Property="Opacity" Value="0.85" /></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="ButtonSurface" Property="Opacity" Value="0.45" /></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="16">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="270" />
+            <ColumnDefinition Width="12" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <Border Style="{StaticResource PanelBorderStyle}" Padding="14">
             <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="5*" MinWidth="420" />
-                    <ColumnDefinition Width="26" />
-                    <ColumnDefinition Width="4*" MinWidth="320" />
-                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" MinHeight="90" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
                 <StackPanel>
-                    <TextBlock Text="设备状态"
-                               FontSize="13"
-                               FontWeight="SemiBold"
-                               Foreground="{StaticResource TextSecondaryBrush}" />
-                    <StackPanel Margin="0,11,0,0" Orientation="Horizontal">
-                        <Ellipse x:Name="DeviceDot"
-                                 Width="10"
-                                 Height="10"
-                                 Margin="0,7,12,0"
-                                 VerticalAlignment="Top"
-                                 Fill="{StaticResource WarningBrush}" />
-                        <TextBlock x:Name="DeviceStatusText"
-                                   Text="正在检测设备……"
-                                   FontSize="19"
-                                   FontWeight="SemiBold"
-                                   Foreground="{StaticResource WarningBrush}"
-                                   TextWrapping="Wrap" />
-                    </StackPanel>
-                    <TextBlock x:Name="ConnectedText"
-                               Margin="22,10,0,0"
-                               Text="已连接：无"
-                               FontFamily="Consolas"
-                               FontSize="13"
-                               Foreground="{StaticResource TextSecondaryBrush}"
-                               TextWrapping="Wrap" />
+                    <TextBlock Text="ESP32-P4X AIBox" FontSize="23" FontWeight="SemiBold" />
+                    <TextBlock x:Name="ToolVersionText" Text="日志检测与硬件验收" FontSize="13" Margin="0,4,0,16" Foreground="{StaticResource TextSecondaryBrush}" />
+                    <TextBlock Text="设备状态" FontWeight="SemiBold" />
+                    <DockPanel Margin="0,8,0,0">
+                        <Ellipse x:Name="DeviceDot" DockPanel.Dock="Left" Width="9" Height="9" Margin="0,5,8,0" VerticalAlignment="Top" Fill="{StaticResource WarningBrush}" />
+                        <TextBlock x:Name="DeviceStatusText" Text="正在检测设备……" FontSize="14" TextWrapping="Wrap" />
+                    </DockPanel>
+                    <TextBlock x:Name="ConnectedText" Text="已连接：无" TextWrapping="Wrap" Margin="0,8,0,12" Foreground="{StaticResource TextSecondaryBrush}" />
+                    <Border Background="{StaticResource SurfaceRaisedBrush}" CornerRadius="8" Padding="10">
+                        <StackPanel>
+                            <TextBlock Text="可选烧录包（非设备当前版本）" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <TextBlock x:Name="FirmwareTargetText" Text="ESP32-P4X AIBox" TextWrapping="Wrap" Margin="0,6,0,4" />
+                            <TextBlock x:Name="FirmwareVersionText" Text="版本：读取中" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                        </StackPanel>
+                    </Border>
+                    <TextBlock x:Name="AutoModeText" Text="仅日志检测 · 自动烧录已关闭" TextWrapping="Wrap" Foreground="{StaticResource WarningBrush}" Margin="0,12,0,4" />
+                    <TextBlock x:Name="CompletedCountText" Text="本次成功 0 台 · 失败 0 台" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                    <TextBlock Text="接入调试 USB 即可检测，无需烧录。缺少启动日志时可复位并验收。测试前插入 SD 卡，另接功能 USB 并运行扩展屏驱动；短按电源键、晃动后停稳两次、触摸屏幕。" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,12,0,12" />
+                    <DockPanel Margin="0,0,0,8">
+                        <TextBlock Text="运行记录" FontWeight="SemiBold" />
+                        <TextBlock x:Name="LogHintText" Text="仅日志检测" HorizontalAlignment="Right" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                    </DockPanel>
                 </StackPanel>
-
-                <Border Grid.Column="2"
-                        Padding="18,13"
-                        CornerRadius="9"
-                        Background="{StaticResource SurfaceRaisedBrush}">
-                    <Grid>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <TextBlock Text="可选烧录包（不代表设备当前固件）"
-                                   FontSize="12"
-                                   FontWeight="SemiBold"
-                                   Foreground="{StaticResource TextSecondaryBrush}" />
-                        <TextBlock x:Name="FirmwareTargetText"
-                                   Grid.Row="1"
-                                   Margin="0,7,0,0"
-                                   Text="ESP32-P4X AIBox"
-                                   FontSize="14"
-                                   FontWeight="SemiBold"
-                                   TextWrapping="Wrap" />
-                        <TextBlock x:Name="FirmwareVersionText"
-                                   Grid.Row="2"
-                                   Margin="0,4,0,0"
-                                   Text="版本：读取中"
-                                   FontFamily="Consolas"
-                                   FontSize="13"
-                                   TextWrapping="Wrap"
-                                   Foreground="{StaticResource TextSecondaryBrush}" />
-                        <TextBlock x:Name="AutoModeText"
-                                   Grid.Row="3"
-                                   Margin="0,9,0,0"
-                                   Text="仅日志检测 · 自动烧录已关闭"
-                                   FontSize="13"
-                                   FontWeight="SemiBold"
-                                   Foreground="{StaticResource WarningBrush}" />
-                        <TextBlock x:Name="CompletedCountText"
-                                   Grid.Row="4"
-                                   Margin="0,3,0,0"
-                                   Text="本次成功 0 台 · 失败 0 台"
-                                   FontSize="12"
-                                   Foreground="{StaticResource TextSecondaryBrush}" />
-                    </Grid>
-                </Border>
+                <TextBox x:Name="BurnLogTextBox" Grid.Row="1" IsReadOnly="True" IsUndoEnabled="False" AcceptsReturn="True"
+                         TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Background="#0B0F14" Foreground="#B7C7D8"
+                         BorderThickness="0" Padding="8" FontSize="12" />
+                <StackPanel Grid.Row="2" Margin="0,12,0,0">
+                    <ProgressBar x:Name="BurnProgressBar" Height="5" Minimum="0" Maximum="100" Value="0" Foreground="{StaticResource AccentBrush}" Background="#273240" BorderThickness="0" Margin="0,0,0,12" />
+                    <CheckBox x:Name="AutoModeButton" Content="开启自动烧录" IsChecked="False" Click="AutoModeButton_Click"
+                              Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,10"
+                              ToolTip="勾选并校验固件包后，新接入设备会自动烧录，清除 NVS 和 PHY；当前检测设备需手动点击重新烧录。" />
+                    <Button x:Name="ReburnButton" Content="重新烧录当前设备" Click="ReburnButton_Click" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,8" />
+                    <UniformGrid Columns="2">
+                        <Button Content="清空日志" Click="ClearLogButton_Click" Background="#293442" Foreground="#EEF2F7" Padding="8,7" Margin="0,0,4,0" />
+                        <Button Content="打开日志目录" Click="OpenLogButton_Click" Background="#293442" Foreground="#EEF2F7" Padding="8,7" Margin="4,0,0,0" />
+                    </UniformGrid>
+                </StackPanel>
             </Grid>
         </Border>
-
-        <Border Grid.Row="4"
-                Padding="18,13"
-                CornerRadius="9"
-                Background="#151C25"
-                BorderBrush="#293544"
-                BorderThickness="1">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="4" />
-                    <ColumnDefinition Width="14" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Border CornerRadius="2" Background="{StaticResource AccentBrush}" />
-                <TextBlock Grid.Column="2"
-                           Text="接入调试 USB 后直接检测日志，不自动烧录或复位。缺少启动日志的初始化项目会保持未确认，可手动点击“复位并验收”补全。检测时插入 SD 卡、另接功能 USB 并运行扩展屏驱动，短按电源键、触摸屏幕。"
-                           FontSize="13"
-                           LineHeight="22"
-                           TextWrapping="Wrap"
-                           Foreground="{StaticResource TextSecondaryBrush}" />
-            </Grid>
-        </Border>
-
-        <Grid Grid.Row="6">
+        <Grid Grid.Column="2">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="2*" MinWidth="320" />
-                <ColumnDefinition Width="14" />
-                <ColumnDefinition Width="3*" MinWidth="420" />
+                <ColumnDefinition Width="0.85*" MinWidth="240" />
+                <ColumnDefinition Width="10" />
+                <ColumnDefinition Width="1.6*" MinWidth="590" />
             </Grid.ColumnDefinitions>
-
-            <Border Style="{StaticResource PanelBorderStyle}" Padding="18,15">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="10" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-                    <Grid>
-                        <TextBlock Text="运行记录"
-                                   FontSize="13"
-                                   FontWeight="SemiBold"
-                                   Foreground="{StaticResource TextSecondaryBrush}" />
-                        <TextBlock x:Name="LogHintText"
-                                   HorizontalAlignment="Right"
-                                   Text="仅日志检测"
-                                   FontSize="12"
-                                   Foreground="{StaticResource TextSecondaryBrush}" />
-                    </Grid>
-                    <TextBox x:Name="BurnLogTextBox"
-                             Grid.Row="2"
-                             Padding="14,12"
-                             IsReadOnly="True"
-                             IsUndoEnabled="False"
-                             AcceptsReturn="True"
-                             TextWrapping="Wrap"
-                             VerticalScrollBarVisibility="Auto"
-                             BorderThickness="0"
-                             Background="#0B0F14"
-                             Foreground="#B7C7D8"
-                             CaretBrush="#B7C7D8"
-                             FontFamily="Consolas"
-                             FontSize="12.5" />
-                </Grid>
-            </Border>
-
-            <Border Grid.Column="2" Style="{StaticResource PanelBorderStyle}" Padding="18,15">
-                <TabControl x:Name="DiagnosticsTabs" Background="#0B0F14" BorderThickness="0">
-                    <TabControl.Resources>
-                        <Style TargetType="TabItem">
-                            <Setter Property="Foreground" Value="#9AA8B8" />
-                            <Setter Property="Template">
-                                <Setter.Value>
-                                    <ControlTemplate TargetType="TabItem">
-                                        <Border x:Name="TabBorder" Background="#171D25" Padding="16,9" CornerRadius="6,6,0,0" Margin="0,0,5,8">
-                                            <ContentPresenter ContentSource="Header" />
-                                        </Border>
-                                        <ControlTemplate.Triggers>
-                                            <Trigger Property="IsSelected" Value="True">
-                                                <Setter TargetName="TabBorder" Property="Background" Value="#293442" />
-                                                <Setter Property="Foreground" Value="#EEF2F7" />
-                                            </Trigger>
-                                        </ControlTemplate.Triggers>
-                                    </ControlTemplate>
-                                </Setter.Value>
-                            </Setter>
-                        </Style>
-                    </TabControl.Resources>
-                    <TabItem Header="设备日志">
+            <Border Style="{StaticResource PanelBorderStyle}" Padding="10">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -236,7 +94,7 @@
                                    FontSize="13"
                                    FontWeight="SemiBold"
                                    Foreground="{StaticResource TextSecondaryBrush}" />
-                        <StackPanel HorizontalAlignment="Right" Orientation="Horizontal">
+                        <StackPanel Margin="0,24,0,0" Orientation="Horizontal">
                             <CheckBox x:Name="AutoScrollCheckBox"
                                       Margin="0,0,14,0"
                                       VerticalAlignment="Center"
@@ -257,19 +115,24 @@
                                  IsReadOnly="True"
                                  IsUndoEnabled="False"
                                  VerticalScrollBarVisibility="Auto"
-                                 HorizontalScrollBarVisibility="Auto"
+                                 HorizontalScrollBarVisibility="Disabled"
                                  BorderThickness="0"
                                  Background="#0B0F14"
                                  Foreground="#B7C7D8"
                                  CaretBrush="#B7C7D8"
                                  FontFamily="Consolas, Microsoft YaHei UI"
                                  FontSize="12.5">
-                        <FlowDocument PageWidth="4000" PagePadding="0" />
+                        <FlowDocument PagePadding="0" />
                     </RichTextBox>
                 </Grid>
-                    </TabItem>
-                    <TabItem Header="硬件验收">
-                        <Grid>
+            </Border>
+            <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Center" VerticalAlignment="Stretch"
+                          Background="#293442" ResizeDirection="Columns" ResizeBehavior="PreviousAndNext"
+                          ToolTip="拖动调整设备日志与硬件验收的宽度" />
+            <Border Grid.Column="2" Style="{StaticResource PanelBorderStyle}" Padding="10">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Top" Text="硬件验收" FontSize="14" FontWeight="SemiBold" Margin="8,0,8,8" />
+                <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
@@ -278,7 +141,7 @@
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                             <TextBlock x:Name="AcceptanceSummaryText" Text="连接设备后直接开始日志检测，不自动复位" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" Margin="8,4,8,8" />
-                            <TextBlock Grid.Row="1" Text="日志证明功能流程；画面、声音、触摸位置和 U 盘读取需人工确认。未收到证据不会判为通过。" Foreground="#9AA8B8" FontSize="12" TextWrapping="Wrap" Margin="8,0,8,10" />
+                            <TextBlock Grid.Row="1" Text="日志证明功能流程；画面、声音、触摸位置和 U 盘读取需人工确认。未收到证据不会判为通过。" Foreground="#9AA8B8" FontSize="12" TextWrapping="Wrap" Margin="8,0,8,8" />
                             <DataGrid x:Name="AcceptanceGrid" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True"
                                       CanUserAddRows="False" CanUserDeleteRows="False" CanUserSortColumns="False"
                                       HeadersVisibility="Column" GridLinesVisibility="None" BorderThickness="0"
@@ -292,15 +155,15 @@
                                     </Style>
                                 </DataGrid.ColumnHeaderStyle>
                                 <DataGrid.Columns>
-                                    <DataGridTextColumn Header="项目" Binding="{Binding Name}" Width="160" />
+                                    <DataGridTextColumn Header="项目" Binding="{Binding Name}" Width="150" />
                                     <DataGridTemplateColumn Header="状态" Width="90">
                                         <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate><TextBlock Text="{Binding StateText}" Foreground="{Binding StateColor}" Margin="6,7" /></DataTemplate>
+                                            <DataTemplate><TextBlock Text="{Binding StateText}" Foreground="{Binding StateColor}" Margin="6,4" /></DataTemplate>
                                         </DataGridTemplateColumn.CellTemplate>
                                     </DataGridTemplateColumn>
                                     <DataGridTemplateColumn Header="依据 / 操作" Width="*" MinWidth="135">
                                         <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate><TextBlock Text="{Binding Detail}" TextWrapping="Wrap" Foreground="#B7C7D8" Margin="6,7" /></DataTemplate>
+                                            <DataTemplate><TextBlock Text="{Binding Detail}" TextWrapping="Wrap" Foreground="#B7C7D8" Margin="6,4" /></DataTemplate>
                                         </DataGridTemplateColumn.CellTemplate>
                                     </DataGridTemplateColumn>
                                     <DataGridTemplateColumn Header="人工确认" Width="98">
@@ -315,66 +178,15 @@
                                     </DataGridTemplateColumn>
                                 </DataGrid.Columns>
                             </DataGrid>
-                            <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,10,0,6">
+                            <WrapPanel Grid.Row="3" Orientation="Horizontal" Margin="0,10,0,6">
                                 <Button x:Name="CaptureLogsButton" Content="重新采集日志" Click="CaptureLogsButton_Click" Background="#293442" Foreground="#EEF2F7" Padding="12,7" Margin="0,0,10,0" />
                                 <Button x:Name="RetryAcceptanceButton" Content="复位并验收" Click="RetryAcceptanceButton_Click" Background="#293442" Foreground="#EEF2F7" Padding="12,7" Margin="0,0,10,0" />
                                 <Button Content="保存验收报告" Click="SaveAcceptanceButton_Click" Background="#293442" Foreground="#EEF2F7" Padding="12,7" />
-                            </StackPanel>
+                            </WrapPanel>
                             <TextBlock x:Name="AcceptanceReportText" Grid.Row="4" FontSize="11" Foreground="#9AA8B8" TextWrapping="Wrap" />
                         </Grid>
-                    </TabItem>
-                </TabControl>
+                </DockPanel>
             </Border>
-        </Grid>
-
-        <Grid Grid.Row="8">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="6" />
-                <RowDefinition Height="14" />
-                <RowDefinition Height="Auto" />
-            </Grid.RowDefinitions>
-            <ProgressBar x:Name="BurnProgressBar"
-                         Height="6"
-                         Minimum="0"
-                         Maximum="100"
-                         Value="0"
-                         Foreground="{StaticResource AccentBrush}"
-                         Background="#273240"
-                         BorderThickness="0" />
-            <Grid Grid.Row="2">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <WrapPanel Orientation="Horizontal">
-                    <Button x:Name="ReburnButton"
-                            Margin="0,0,12,0"
-                            Content="重新烧录当前设备"
-                            Click="ReburnButton_Click"
-                            Style="{StaticResource SecondaryButtonStyle}" />
-                    <Button x:Name="ResetButton"
-                            Margin="0,0,12,0"
-                            Content="复位并验收"
-                            Click="ResetButton_Click"
-                            Style="{StaticResource SecondaryButtonStyle}" />
-                    <Button Margin="0,0,12,0"
-                            Content="清空日志"
-                            Click="ClearLogButton_Click"
-                            Style="{StaticResource SecondaryButtonStyle}" />
-                    <Button Content="打开日志目录"
-                            Click="OpenLogButton_Click"
-                            Style="{StaticResource SecondaryButtonStyle}" />
-                </WrapPanel>
-                <CheckBox x:Name="AutoModeButton"
-                        Grid.Column="1"
-                        Margin="16,0,0,0"
-                        VerticalAlignment="Center"
-                        IsChecked="False"
-                        Content="开启自动烧录"
-                        Click="AutoModeButton_Click"
-                        Foreground="{StaticResource TextPrimaryBrush}"
-                        ToolTip="勾选并校验固件包后，新接入设备会自动烧录，清除 NVS 和 PHY；当前检测设备需手动点击重新烧录。取消勾选即可恢复仅日志检测。" />
-            </Grid>
         </Grid>
     </Grid>
 </Window>

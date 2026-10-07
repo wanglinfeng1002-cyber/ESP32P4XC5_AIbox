@@ -159,7 +159,7 @@ internal static class RegressionTests
         void Feed(HardwareAcceptance session, string tag, string body, string level = "I", int seconds = 1) =>
             session.Observe($"{level} (1234) {tag}: {body}", start.AddSeconds(seconds));
         void Boot(HardwareAcceptance session) => Feed(session, "P4_HOST_WIFI", "P4 Hosted WiFi 扫描 Host 启动，匹配 C5 ESP-Hosted 2.12.9");
-        void GoodLogs(HardwareAcceptance session)
+        void GoodLogs(HardwareAcceptance session, bool includeMotion = true)
         {
             Boot(session);
             Feed(session, "P4_HOST_WIFI", "ESP-Hosted SDIO 链路初始化完成");
@@ -168,10 +168,15 @@ internal static class RegressionTests
             Feed(session, "SD扫描器", "✅ 文件系统挂载成功");
             Feed(session, "SD扫描器", "✅ 扫描完成！共发现 1 个文件，1 个目录");
             Feed(session, "SC7A20", "✅ 在 0x19 找到 SC7A20，WHO_AM_I=0x11");
+            if (includeMotion)
+            {
+                Feed(session, "SC7_INT", "事件 #1：来源=GPIO中断，GPIO=32，INT1_SRC=0x42，触发电平=1，清除后电平=0");
+                Feed(session, "SC7_INT", "事件 #2：来源=GPIO中断，GPIO=32，INT1_SRC=0x48，触发电平=1，清除后电平=0");
+            }
             for (int i = 0; i < 3; i++) Feed(session, "SC7A20", "X=     3 mg  Y=   -12 mg  Z=  1002 mg  |a|=1.00 g", seconds: i + 2);
             Feed(session, "PMU", "🔧 AXP2101 芯片 ID: 0x4A");
             Feed(session, "PMU", "AXP2101 中断测试就绪：AXP_IRQ=IO6 当前电平=1");
-            Feed(session, "PMU", "中断 #1：INTSTS=0x000010 → 按键短按（IRQ 脚=0）");
+            Feed(session, "PMU", "中断 #1：INTSTS=0x000010 → 按键短按（IRQ 脚=0，来源=GPIO中断）");
             Feed(session, "PMU", "清除后 AXP_IRQ=1");
             Feed(session, "P4_HOST_WIFI", "AXS15260D 6.2 寸屏幕初始化成功并开启背光");
             Feed(session, "ES8389_SOUND", "ES8389 音频初始化完成（BCLK=1）");
@@ -185,6 +190,40 @@ internal static class RegressionTests
             Feed(session, "usb_screen_touch", "触摸抬起");
             Feed(session, "usb_screen_assets", "assets 块设备已由 MSC 独占：扇区数=16256");
         }
+
+        var roundPanel = NewSession();
+        Boot(roundPanel);
+        Feed(roundPanel, "P4_HOST_WIFI", "ST7701 2.8 寸屏幕初始化成功并开启背光");
+        Feed(roundPanel, "usb_screen_touch", "触摸已接入 HID（ST7701 2.8 寸，带防抖滤波）");
+        Feed(roundPanel, "usb_screen_touch", "触摸按下：面板(123,234)");
+        Feed(roundPanel, "usb_screen_touch", "触摸抬起");
+        Check(roundPanel["lcd"].State == CheckState.Passed && roundPanel["touch"].State == CheckState.Passed,
+            "2.8 寸 ST7701 初始化及 CST826 触摸闭环识别");
+        Feed(roundPanel, "st7701_lcd", "下发 ST7701 初始化序列失败", "E");
+        Feed(roundPanel, "cst826_touch", "读取 CST826 芯片 ID 失败", "E");
+        Check(roundPanel["lcd"].State == CheckState.Failed && roundPanel["touch"].State == CheckState.Failed,
+            "ST7701 和 CST826 错误阻止验收通过");
+
+        var staticIrq = NewSession();
+        Boot(staticIrq);
+        Feed(staticIrq, "SC7_INT", "事件 #1：来源=GPIO中断，GPIO=32，INT1_SRC=0x55，触发电平=1，清除后电平=0");
+        Feed(staticIrq, "SC7_INT", "事件 #2：来源=GPIO中断，GPIO=32，INT1_SRC=0x55，触发电平=1，清除后电平=0");
+        Check(staticIrq["sensor_irq"].State != CheckState.Passed && staticIrq["sensor_irq"].Detail.Contains("静止低事件"),
+            "静止连续 0x55 低事件不能误判运动中断通过");
+
+        var touchDisconnected = NewSession();
+        GoodLogs(touchDisconnected);
+        Feed(touchDisconnected, "usb_screen_touch", "触摸读取持续失败：已解除按下状态或保持空闲，等待通信恢复，原因=ESP_ERR_TIMEOUT", "W");
+        Feed(touchDisconnected, "usb_screen_touch", "触摸按下：面板(100,200)");
+        Feed(touchDisconnected, "usb_screen_touch", "触摸抬起");
+        Check(touchDisconnected["touch"].State == CheckState.Failed,
+            "触摸空闲通信掉线保持失败，后续事件不能覆盖");
+
+        var writeFailed = NewSession();
+        GoodLogs(writeFailed);
+        Feed(writeFailed, "ES8389_SOUND", "写入开机提示音失败：-1", "E");
+        Feed(writeFailed, "ES8389_SOUND", "开机提示音播放完成");
+        Check(writeFailed["audio"].State == CheckState.Failed, "提示音写入失败不能被播放完成日志覆盖");
 
         var empty = NewSession();
         Check(!empty.Confirm("hear", true, start), "无日志时人工通过被禁止");
@@ -204,6 +243,105 @@ internal static class RegressionTests
         ssidText.Observe("abort() was called at PC 0x40000000 on core 0", start.AddSeconds(2));
         Check(ssidText["runtime"].State == CheckState.Failed, "原始abort日志会触发运行失败");
 
+        foreach (string source in new[] { "", "，来源=兜底轮询", "，来源=GPIO中断" })
+        {
+            var irq = new HardwareAcceptance("测试设备", "模拟串口", start, requireBootMarker: false);
+            Feed(irq, "PMU", "中断 #1：INTSTS=0x000010 → 按键短按（IRQ 脚=0" + source + "）");
+            Feed(irq, "PMU", "清除后 AXP_IRQ=1");
+            Check((irq["irq"].State == CheckState.Passed) == source.Contains("GPIO中断"),
+                "AXP_IRQ 仅真实 GPIO 中断及低高电平闭环通过：" + source);
+        }
+        var stuckIrq = NewSession();
+        Boot(stuckIrq);
+        Feed(stuckIrq, "PMU", "中断 #1：INTSTS=0x000010 → 按键短按（IRQ 脚=0，来源=GPIO中断）");
+        Feed(stuckIrq, "PMU", "清除后 AXP_IRQ=0");
+        Feed(stuckIrq, "PMU", "清除后 AXP_IRQ=1");
+        Check(stuckIrq["irq"].State == CheckState.Failed, "AXP_IRQ 清除后仍低保持失败，后来的高电平不能补成通过");
+        var highIrq = NewSession();
+        Boot(highIrq);
+        Feed(highIrq, "PMU", "中断 #1：INTSTS=0x000010 → 按键短按（IRQ 脚=1，来源=GPIO中断）");
+        Feed(highIrq, "PMU", "清除后 AXP_IRQ=1");
+        Check(highIrq["irq"].State != CheckState.Passed, "AXP_IRQ 缺少触发低电平不能通过");
+
+        var zeroIrq = NewSession();
+        Boot(zeroIrq);
+        Feed(zeroIrq, "PMU", "中断 #1：INTSTS=0x000000 → 按键短按（IRQ 脚=0，来源=GPIO中断）");
+        Feed(zeroIrq, "PMU", "清除后 AXP_IRQ=1");
+        Check(zeroIrq["irq"].State != CheckState.Passed, "AXP_IRQ 零中断状态不能通过");
+        var staleIrq = NewSession();
+        Boot(staleIrq);
+        Feed(staleIrq, "PMU", "中断 #1：INTSTS=0x000010 → 按键短按（IRQ 脚=0，来源=GPIO中断）");
+        Feed(staleIrq, "PMU", "清除后 AXP_IRQ=1", seconds: 5);
+        Check(staleIrq["irq"].State != CheckState.Passed, "AXP_IRQ 延迟的恢复电平不能拼接旧按键事件");
+        Feed(staleIrq, "PMU", "中断 #1：INTSTS=0x000010 → 按键短按（IRQ 脚=0，来源=GPIO中断）", seconds: 6);
+        Feed(staleIrq, "PMU", "清除后 AXP_IRQ=1", seconds: 6);
+        Check(staleIrq["irq"].State != CheckState.Passed, "AXP_IRQ 重复事件号不能补成通过");
+        Feed(staleIrq, "PMU", "中断 #2：INTSTS=0x000010 → 按键短按（IRQ 脚=0，来源=GPIO中断）", seconds: 7);
+        Feed(staleIrq, "PMU", "清除后 AXP_IRQ=1", seconds: 7);
+        Check(staleIrq["irq"].State == CheckState.Passed, "AXP_IRQ 新的独立按键事件可以重新确认");
+        var errorIrq = NewSession();
+        Boot(errorIrq);
+        Feed(errorIrq, "PMU", "中断 #1：INTSTS=0x000010 → 按键短按（IRQ 脚=0，来源=GPIO中断）");
+        Feed(errorIrq, "PMU", "寄存器读取失败", "E");
+        Feed(errorIrq, "PMU", "清除后 AXP_IRQ=1");
+        Check(errorIrq["irq"].State != CheckState.Passed, "AXP_IRQ 读取错误后不能沿用待确认事件");
+        var clearFailedIrq = NewSession();
+        Boot(clearFailedIrq);
+        Feed(clearFailedIrq, "PMU", "中断 #1：INTSTS=0x000010 → 按键短按（IRQ 脚=0，来源=GPIO中断）");
+        Feed(clearFailedIrq, "PMU", "清除 AXP 中断状态失败，本轮不生成电平恢复证据：ESP_ERR_TIMEOUT", "E");
+        Feed(clearFailedIrq, "PMU", "清除后 AXP_IRQ=1");
+        Check(clearFailedIrq["pmu"].State == CheckState.Failed && clearFailedIrq["irq"].State != CheckState.Passed,
+            "AXP 状态清除失败后不能补接恢复电平判为通过");
+
+        const string validMotion = "：来源=GPIO中断，GPIO=32，INT1_SRC=0x42，触发电平=1，清除后电平=0";
+        var progressMotion = NewSession();
+        GoodLogs(progressMotion, includeMotion: false);
+        Feed(progressMotion, "SC7_INT", "中断测试就绪：INT1 -> IO32，高有效；请晃动后停稳，重复两次");
+        Check(progressMotion["sensor_irq"].Detail.Contains("0/2"), "SC7_INT 就绪日志显示零次有效中断");
+        Feed(progressMotion, "SC7_INT", "事件 #1" + validMotion.Replace("GPIO中断", "轮询"));
+        Check(progressMotion["sensor_irq"].Detail.Contains("轮询"), "SC7_INT 轮询日志给出具体缺证据原因");
+        Feed(progressMotion, "SC7_INT", "事件 #2" + validMotion);
+        Check(progressMotion["sensor_irq"].Detail.Contains("1/2"), "SC7_INT 后续真实事件更新有效进度");
+        progressMotion.Finish(start.AddSeconds(60));
+        Check(progressMotion.Result == "证据不全", "SC7_INT 一次有效事件的总体结果明确为证据不全");
+        var oldMotion = NewSession();
+        GoodLogs(oldMotion, includeMotion: false);
+        oldMotion.Finish(start.AddSeconds(60));
+        Check(oldMotion["sensor_irq"].State == CheckState.TimedOut && oldMotion["sensor_irq"].Detail.Contains("更新"),
+            "SC7_INT 缺少日志时明确提示更新固件与实际操作");
+        var motion = new HardwareAcceptance("测试设备", "模拟串口", start, requireBootMarker: false);
+        Feed(motion, "SC7_INT", "事件 #1" + validMotion);
+        Feed(motion, "SC7_INT", "事件 #1" + validMotion);
+        Check(motion["sensor_irq"].State == CheckState.Unconfirmed, "SC7_INT 单次事件或重复日志不能通过");
+        Feed(motion, "SC7_INT", "事件 #2" + validMotion);
+        Check(motion["sensor_irq"].State == CheckState.Passed, "SC7_INT 无启动日志时两次独立有效事件可通过");
+        foreach (string invalid in new[] {
+            validMotion.Replace("GPIO中断", "轮询"), validMotion.Replace("GPIO=32", "GPIO=27"),
+            validMotion.Replace("0x42", "0x02"), validMotion.Replace("0x42", "0x40"),
+            validMotion.Replace("0x42", "0xFF"), validMotion.Replace("触发电平=1", "触发电平=0"),
+            validMotion.Replace("清除后电平=0", "清除后电平=1") })
+        {
+            var invalidMotion = NewSession();
+            Boot(invalidMotion);
+            Feed(invalidMotion, "SC7_INT", "事件 #1" + invalid);
+            Feed(invalidMotion, "SC7_INT", "事件 #2" + invalid);
+            Check(invalidMotion["sensor_irq"].State != CheckState.Passed, "SC7_INT 拒绝不完整事件" + invalid);
+        }
+        Feed(motion, "SC7_INT", "读取并清除中断状态失败", "E");
+        Feed(motion, "SC7_INT", "事件 #3" + validMotion);
+        Check(motion["sensor_irq"].State == CheckState.Failed, "SC7_INT 错误只归属中断项目且失败保持");
+        Check(motion["sensor"].State != CheckState.Failed, "SC7_INT 故障不冒充三轴采样故障");
+        var motionBoot = NewSession();
+        Feed(motionBoot, "SC7_INT", "事件 #1" + validMotion);
+        Boot(motionBoot);
+        Feed(motionBoot, "SC7_INT", "事件 #2" + validMotion);
+        Check(motionBoot["sensor_irq"].State != CheckState.Passed, "SC7_INT 丢弃本次启动之前的事件");
+        Boot(motionBoot);
+        Feed(motionBoot, "SC7_INT", "事件 #1" + validMotion);
+        Check(motionBoot["sensor_irq"].State != CheckState.Passed, "SC7_INT 重启后不能拼接旧事件");
+        Feed(motionBoot, "SC7_INT", "事件 #2" + validMotion, seconds: 61);
+        Check(motionBoot["sensor_irq"].State != CheckState.Passed, "SC7_INT 截止后事件不能补成通过");
+
         var good = NewSession();
         GoodLogs(good);
         Feed(good, "i2s_common", "i2s_channel_disable(1262): the channel has not been enabled yet", "E");
@@ -211,8 +349,8 @@ internal static class RegressionTests
         Check(good["frames"].State == CheckState.Passed && good["runtime"].State == CheckState.Waiting && good.Notes.Count == 2,
             "正常丢帧统计和两条兼容日志不会误判失败");
         good.Finish(start.AddSeconds(60));
-        Check(good.Result == "待人工确认" && good.Items.Count(i => i.State == CheckState.Passed) == 14,
-            "完整日志通过14项自动检查，保留4项人工确认");
+        Check(good.Result == "待人工确认" && good.Items.Count(i => i.State == CheckState.Passed) == 15,
+            "完整日志通过15项自动检查，保留4项人工确认");
         foreach (string id in new[] { "view", "hear", "accuracy", "storage" }) Check(good.Confirm(id, true, start.AddSeconds(61)), "人工确认：" + id);
         Check(good.Result == "全部通过", "自动检查与人工确认齐全后才全部通过");
 
@@ -312,9 +450,9 @@ internal static class RegressionTests
         string json = File.ReadAllText(reportPath, Utf8);
         using var report = System.Text.Json.JsonDocument.Parse(json);
         Check(report.RootElement.GetProperty("结果").GetString() == "全部通过" &&
-            report.RootElement.GetProperty("设备MAC").GetString() == good.Mac && report.RootElement.GetProperty("项目").GetArrayLength() == 18 &&
+            report.RootElement.GetProperty("设备MAC").GetString() == good.Mac && report.RootElement.GetProperty("项目").GetArrayLength() == 19 &&
             json.Contains("屏幕画面与背光") && !json.Contains("\\u") && !File.ReadAllBytes(reportPath).Take(3).SequenceEqual(new byte[] { 239, 187, 191 }),
-            "验收报告含MAC、中文状态、18项证据且为UTF-8无BOM");
+            "验收报告含MAC、中文状态、19项证据且为UTF-8无BOM");
         Console.WriteLine("示例验收报告：" + reportPath);
 
         var window = new MainWindow();
@@ -354,8 +492,6 @@ internal static class RegressionTests
         Invoke(window, "RenderAcceptance", null);
         var grid = (System.Windows.Controls.DataGrid)typeof(MainWindow).GetField("AcceptanceGrid", InstanceFields | BindingFlags.Public)!.GetValue(window)!;
         grid.ItemsSource = good.Items;
-        var tabs = (System.Windows.Controls.TabControl)typeof(MainWindow).GetField("DiagnosticsTabs", InstanceFields | BindingFlags.Public)!.GetValue(window)!;
-        tabs.SelectedIndex = 1;
         var root = (System.Windows.FrameworkElement)window.Content;
         root.Measure(new System.Windows.Size(1280, 940));
         root.Arrange(new System.Windows.Rect(0, 0, 1280, 940));

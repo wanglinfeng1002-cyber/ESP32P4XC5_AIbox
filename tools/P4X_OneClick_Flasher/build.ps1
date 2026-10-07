@@ -2,7 +2,9 @@
 param(
     # 独立版 esptool.exe，客户电脑不需要安装 Python。默认放在 third_party（不入库），
     # 从 https://github.com/espressif/esptool/releases 下载 windows-amd64 包解压得到
-    [string]$EsptoolPath = ''
+    [string]$EsptoolPath = '',
+    [ValidatePattern('^[A-Za-z0-9_-]+$')]
+    [string]$OutputName = 'P4X_AIBox_OneClick_Flasher'
 )
 # PowerShell 5.1 在参数默认值里拿不到 $PSScriptRoot，只能在脚本体内补默认路径
 if (-not $EsptoolPath) { $EsptoolPath = Join-Path $PSScriptRoot 'third_party\esptool\esptool.exe' }
@@ -19,12 +21,12 @@ $projectRoot = $PSScriptRoot
 $repoRoot = (Resolve-Path (Join-Path $projectRoot '..\..')).Path
 $buildRoot = Join-Path $repoRoot 'build'
 $distRoot = Join-Path $projectRoot 'dist'
-$packageName = 'P4X_AIBox_OneClick_Flasher'
+$packageName = $OutputName
 $packageRoot = Join-Path $distRoot $packageName
 $payloadRoot = Join-Path $packageRoot 'payload'
 $exeName = 'P4X_AIBox_OneClick_Flasher.exe'
 $zipPath = Join-Path $distRoot ($packageName + '.zip')
-$publishRoot = Join-Path $projectRoot '.publish'
+$publishRoot = Join-Path $projectRoot ('.publish_' + $packageName)
 $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
 
 # ---------- 1. 检查固件构建产物 ----------
@@ -161,6 +163,8 @@ if (-not $zipCreated -or (Get-Item -LiteralPath $zipPath).Length -le 0) {
     throw '交付 ZIP 未正确生成。'
 }
 Remove-Item -LiteralPath $publishRoot -Recurse -Force
+
+& (Join-Path $projectRoot 'cleanup-old-packages.ps1') -LatestName $packageName
 
 Write-Host "烧录器目录：$packageRoot"
 Write-Host "交付压缩包：$zipPath"

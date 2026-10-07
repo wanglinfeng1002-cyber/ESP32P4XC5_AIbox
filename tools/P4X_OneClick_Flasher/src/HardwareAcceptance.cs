@@ -66,6 +66,10 @@ internal sealed class HardwareAcceptance
     private int sensorSamples;
     private bool sensorNonzero;
     private bool observedLog;
+    private uint lastSensorIrqSequence;
+    private int sensorIrqCycles;
+    private DateTimeOffset? keyInterruptAt;
+    private uint lastKeyIrqSequence;
     public IReadOnlyList<HardwareCheck> Items { get; }
     public string Mac { get; }
     public string Port { get; }
@@ -80,6 +84,7 @@ internal sealed class HardwareAcceptance
     public HardwareCheck this[string id] => checks[id];
     public string Result => Items.Any(i => i.State == CheckState.Failed) ? "失败" : Interruption.Length > 0 ? "未完成" :
         !AutomaticFinished ? "验收进行中" : Items.Any(i => i.State == CheckState.TimedOut) ? "超时未确认" :
+        Items.Any(i => i.State == CheckState.Unconfirmed) ? "证据不全" :
         Items.Any(i => i.State != CheckState.Passed) ? "待人工确认" : "全部通过";
 
     public HardwareAcceptance(string mac, string port, DateTimeOffset startedAt, TimeSpan? duration = null, bool requireBootMarker = true)
@@ -96,9 +101,10 @@ internal sealed class HardwareAcceptance
             new("wifi", "WiFi 热点扫描", "测试环境需有可发现的 WiFi 热点"),
             new("sd", "SD 卡挂载 / 扫描", "请在验收前插入测试 SD 卡"),
             new("sensor", "SC7A20 识别 / 采样", "等待芯片识别及至少三组三轴数据"),
+            new("sensor_irq", "SC7_INT（GPIO32）", "有效中断 0/2；晃动后停稳两次，无需接屏；需新版固件"),
             new("pmu", "AXP2101 通信", "等待芯片识别和中断初始化"),
-            new("irq", "电源键中断", "请短按电源键，等待中断及 IRQ 恢复"),
-            new("lcd", "屏幕初始化", "等待屏幕初始化成功日志"),
+            new("irq", "AXP_IRQ（GPIO6）", "短按电源键：验证真实 GPIO 中断及低→高电平恢复，无需接屏"),
+            new("lcd", "屏幕初始化流程", "等待初始化日志；实际屏幕硬件需接屏确认"),
             new("audio", "音频初始化 / 播放流程", "日志只能证明初始化及播放流程执行"),
             new("usb", "USB OTG 枚举", "请另接功能 USB 口，等待 PC 枚举"),
             new("frames", "副屏接收 / 提交", "请运行 PC 扩展屏驱动并显示画面"),
@@ -169,6 +175,11 @@ internal sealed class HardwareAcceptance
         observedLog = true;
 
         bool knownError = HandleFailure(tag, text, match.Groups["level"].Value, evidence);
+        if (knownError && tag == "PMU")
+        {
+            keyInterrupt = false;
+            keyInterruptAt = null;
+        }
         if (match.Groups["level"].Value == "E" && !knownError)
         {
             bool tolerated = tag == "gpio" && text.Contains("gpio_install_isr_service(") && text.Contains("GPIO isr service already installed") ||
@@ -191,7 +202,7 @@ internal sealed class HardwareAcceptance
                 Partial("wifi", "已收到热点扫描结果；未捕获 WiFi 启动响应，初始化尚未确认", evidence);
             if (text.Contains("本次扫描没有发现 WiFi 热点") && this["wifi"].State != CheckState.Passed)
                 this["wifi"].Set(CheckState.Review, "未发现热点，需检查测试环境后重新验收", evidence);
-            if (text.Contains("屏幕初始化成功并开启背光")) Pass("lcd", "屏幕初始化及背光开启流程完成", evidence);
+            if (text.Contains("屏幕初始化成功并开启背光")) Pass("lcd", "初始化及背光控制流程完成；实际屏幕硬件需接屏确认", evidence);
         }
         if (tag == "SD扫描器")
         {
@@ -219,15 +230,62 @@ internal sealed class HardwareAcceptance
                 else this["sensor"].Set(CheckState.Review, "三组数据均为零，需检查传感器及测试环境后重验", evidence);
             }
         }
+        if (tag == "SC7_INT")
+        {
+            if (text.Contains("中断测试就绪"))
+                Partial("sensor_irq", $"INT1 测试已就绪，有效中断 {Math.Min(sensorIrqCycles, 2)}/2；晃动后停稳两次", evidence);
+            Match irq = Regex.Match(text, @"^事件 #(\d+)：来源=(GPIO中断|轮询)，GPIO=(\d+)，INT1_SRC=0x([0-9A-Fa-f]{2})，触发电平=([01])，清除后电平=([01])$");
+            if (irq.Success && uint.TryParse(irq.Groups[1].Value, out uint sequence) && sequence > lastSensorIrqSequence)
+            {
+                lastSensorIrqSequence = sequence;
+                byte source = byte.Parse(irq.Groups[4].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                bool valid = irq.Groups[2].Value == "GPIO中断" && irq.Groups[3].Value == "32" &&
+                    (source & 0xC0) == 0x40 && (source & 0x2A) != 0 &&
+                    irq.Groups[5].Value == "1" && irq.Groups[6].Value == "0";
+                if (valid)
+                {
+                    sensorIrqCycles++;
+                    if (sensorIrqCycles >= 2) Pass("sensor_irq", "已两次确认 GPIO32 真实中断、有效运动状态及高电平清除后恢复为低", evidence);
+                    else if (this["sensor_irq"].State != CheckState.Passed)
+                        this["sensor_irq"].Set(CheckState.Unconfirmed, "有效中断 1/2：GPIO32 高→低已确认，请再次晃动后停稳", evidence);
+                }
+                else
+                {
+                    string reason = irq.Groups[3].Value != "32" ? "日志引脚与 GPIO32 接线不符" :
+                        irq.Groups[2].Value != "GPIO中断" ? "仅有轮询状态，尚未确认 GPIO 中断" :
+                        (source & 0xC0) != 0x40 || (source & 0x2A) == 0 ? "缺少高阈值运动事件；静止低事件不能通过，请更新固件" :
+                        irq.Groups[5].Value != "1" ? "未确认触发高电平" : "清除后仍高，请停稳后重试";
+                    if (this["sensor_irq"].State != CheckState.Passed)
+                        this["sensor_irq"].Set(CheckState.Unconfirmed, $"有效中断 {Math.Min(sensorIrqCycles, 2)}/2；{reason}", evidence);
+                }
+            }
+        }
         if (tag == "PMU")
         {
             pmuReady |= text.Contains("AXP2101 芯片 ID:");
             irqReady |= text.Contains("AXP2101 中断测试就绪");
             if (pmuReady && irqReady) Pass("pmu", "芯片识别成功，中断初始化完成", evidence);
-            keyInterrupt |= Regex.IsMatch(text, @"中断 #\d+：INTSTS=0x[0-9A-Fa-f]+") && text.Contains("按键");
-            if (irqReady && keyInterrupt && Regex.IsMatch(text, @"清除后 AXP_IRQ=1(?:\D|$)")) Pass("irq", "收到电源键中断，清除后 IRQ 已恢复为高", evidence);
-            else if (!RequiresBootMarker && keyInterrupt && Regex.IsMatch(text, @"清除后 AXP_IRQ=1(?:\D|$)"))
-                Partial("irq", "收到按键中断且 IRQ 已恢复；中断初始化日志未确认", evidence);
+            Match key = Regex.Match(text, @"中断 #(\d+)：INTSTS=0x([0-9A-Fa-f]{6}) → (.+)（IRQ 脚=([01])(?:，来源=(GPIO中断|兜底轮询))?）$");
+            if (key.Success)
+            {
+                keyInterrupt = uint.TryParse(key.Groups[1].Value, out uint sequence) && sequence > lastKeyIrqSequence &&
+                    uint.Parse(key.Groups[2].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture) != 0 &&
+                    key.Groups[3].Value.Contains("按键") && key.Groups[4].Value == "0" && key.Groups[5].Value == "GPIO中断";
+                if (uint.TryParse(key.Groups[1].Value, out uint observedSequence)) lastKeyIrqSequence = Math.Max(lastKeyIrqSequence, observedSequence);
+                keyInterruptAt = keyInterrupt ? receivedAt : null;
+                if (keyInterrupt) Partial("irq", "已收到按键 GPIO 中断且 IRQ 为低，等待清除后恢复高电平", evidence);
+                else if (text.Contains("按键")) Partial("irq", "按键状态已响应，但缺少真实 GPIO 中断及低电平证据；旧固件需升级以记录中断来源", evidence);
+            }
+            if (Regex.IsMatch(text, @"清除后 AXP_IRQ=[01](?:\D|$)"))
+            {
+                bool currentKey = keyInterrupt && keyInterruptAt is not null && receivedAt - keyInterruptAt.Value <= TimeSpan.FromSeconds(2);
+                if (currentKey && Regex.IsMatch(text, @"清除后 AXP_IRQ=1(?:\D|$)"))
+                    Pass("irq", "按键触发 GPIO 中断，IRQ 低电平在清除后恢复为高", evidence);
+                else if (currentKey)
+                    Fail("irq", "按键中断清除后 IRQ 仍为低，请检查中断状态和引脚电平", evidence);
+                keyInterrupt = false;
+                keyInterruptAt = null;
+            }
         }
         if (tag == "ES8389_SOUND")
         {
@@ -260,12 +318,15 @@ internal sealed class HardwareAcceptance
     {
         string? id = tag switch
         {
+            "SC7_INT" when level == "E" => "sensor_irq",
             "SC7A20" when level == "E" => "sensor",
             "PMU" when level == "E" || text.Contains("寄存器读取失败") || text.Contains("寄存器写入失败") => "pmu",
             "PMU" when text.Contains("仍为低但未收到 GPIO 中断") => "irq",
             "SD扫描器" when level == "E" || text.Contains("无法打开") || text.Contains("挂载失败") => "sd",
             "ES8389_SOUND" when level == "E" => "audio",
             "axs15260_lcd" when level == "E" => "lcd",
+            "st7701_lcd" when level == "E" => "lcd",
+            "cst826_touch" when level == "E" => "touch",
             "usb_screen_assets" when level == "E" => "assets",
             "usb_screen_touch" when level == "E" || text.Contains("触摸读取持续失败") => "touch",
             "usb_screen_lcd" when level == "E" || Regex.Matches(text, @"(?:解码失败|显示失败)=(\d+)")
@@ -294,6 +355,8 @@ internal sealed class HardwareAcceptance
         EndedAt = now;
         foreach (HardwareCheck item in Items.Where(i => i.State == CheckState.Waiting && i.Id != "runtime"))
             item.Set(Interruption.Length == 0 ? CheckState.TimedOut : CheckState.Interrupted, item.Detail + "；采集结束，缺少通过证据");
+        if (this["sensor_irq"].State == CheckState.TimedOut)
+            this["sensor_irq"].Set(CheckState.TimedOut, "未捕获 SC7_INT 日志；请确认已更新中断测试固件，并在采集期间晃动后停稳两次");
         if (this["runtime"].State == CheckState.Waiting)
             this["runtime"].Set(Interruption.Length > 0 ? CheckState.Interrupted : bootSeen || !RequiresBootMarker && observedLog ? CheckState.Passed : CheckState.TimedOut,
                 Interruption.Length > 0 ? "采集中断，未完成稳定性观察" :
@@ -338,6 +401,10 @@ internal sealed class HardwareAcceptance
         audioReady = soundPlayed = usbReady = usbMounted = touchReady = touchPressed = touchReleased = false;
         receivedFrames = submittedFrames = sdMounted = sdScanned = sensorNonzero = false;
         sensorSamples = 0;
+        sensorIrqCycles = 0;
+        lastSensorIrqSequence = 0;
+        lastKeyIrqSequence = 0;
+        keyInterruptAt = null;
         observedLog = false;
     }
 

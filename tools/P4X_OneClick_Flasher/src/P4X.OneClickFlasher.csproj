@@ -17,9 +17,9 @@
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
-    <Version>1.2.0</Version>
-    <FileVersion>1.2.0.0</FileVersion>
-    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <Version>1.4.2</Version>
+    <FileVersion>1.4.2.0</FileVersion>
+    <AssemblyVersion>1.4.2.0</AssemblyVersion>
     <Product>ESP32-P4X AIBox 一键烧录工具</Product>
     <Description>ESP32-P4X AIBox 日志硬件检测与可选自动烧录工具</Description>
   </PropertyGroup>
