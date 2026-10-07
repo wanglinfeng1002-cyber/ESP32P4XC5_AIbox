@@ -1,10 +1,13 @@
 set(srcs
     "sd_scanner.c"
     "main.c"
+    "board_gpio_isr.c"
     "c5_sdio_flasher.c"
     "sc7a20.c"
     "pmu_axp2101.cpp"
     "axs15260_lcd.c"
+    "st7701_lcd.c"
+    "cst826_touch.c"
     "es8389_sound.c"
 )
 

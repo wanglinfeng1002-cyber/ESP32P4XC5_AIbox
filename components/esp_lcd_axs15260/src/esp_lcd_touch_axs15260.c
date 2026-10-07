@@ -133,8 +133,17 @@ esp_err_t axs15260_touch_new(const axs15260_touch_config_t *config,
             .pull_down_en = GPIO_PULLDOWN_DISABLE,
             .intr_type = GPIO_INTR_NEGEDGE,
         };
-        gpio_config(&int_conf);
-        gpio_install_isr_service(0);
+        esp_err_t gpio_ret = gpio_config(&int_conf);
+        if (gpio_ret == ESP_OK && !config->isr_service_installed) {
+            gpio_ret = gpio_install_isr_service(0);
+            if (gpio_ret == ESP_ERR_INVALID_STATE) gpio_ret = ESP_OK;
+        }
+        if (gpio_ret != ESP_OK) {
+            ESP_LOGE(TAG, "配置触摸中断或安装服务失败：%s", esp_err_to_name(gpio_ret));
+            vSemaphoreDelete(dev->lock);
+            free(dev);
+            return gpio_ret;
+        }
     }
 
     //  初始化 I2C：优先复用调用方传入的总线（同一总线上可能挂有 PMU 等其他设备）
@@ -404,4 +413,3 @@ bool axs15260_touch_is_pressed(axs15260_touch_handle_t handle)
     //  中断引脚低电平表示有触摸
     return gpio_get_level(handle->int_gpio) == 0;
 }
-

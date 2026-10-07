@@ -2,6 +2,7 @@
 // SC7A20 三轴加速度计驱动 + 串口打印测试任务。
 // 寄存器布局与 LIS3DH 一致：多字节连续读需要把子地址最高位置 1（0x80）开启自增。
 #include "sc7a20.h"
+#include "board_gpio_isr.h"
 
 #include <math.h>
 
@@ -10,6 +11,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "SC7A20";
 
@@ -39,6 +41,13 @@ static const char *TAG = "SC7A20";
 static i2c_master_bus_handle_t s_bus = NULL;
 static i2c_master_dev_handle_t s_dev = NULL;
 static uint8_t s_addr = 0;
+static const char *IRQ_TAG = "SC7_INT";
+static TaskHandle_t s_irq_task;
+#ifdef CONFIG_P4_SC7A20_INT_GPIO
+#define SC7_INT_GPIO CONFIG_P4_SC7A20_INT_GPIO
+#else
+#define SC7_INT_GPIO GPIO_NUM_32
+#endif
 
 static esp_err_t sc7a20_write_reg(uint8_t reg, uint8_t val)
 {
@@ -143,11 +152,88 @@ i2c_master_bus_handle_t sc7a20_get_i2c_bus(void)
 }
 
 
+static void sc7a20_irq_isr(void *arg)
+{
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR((TaskHandle_t)arg, &woken);
+    portYIELD_FROM_ISR(woken);
+}
+
+static esp_err_t sc7a20_irq_init(void)
+{
+    // 士兰 SC7A20 说明书 0.4 第12节：HPIS1=1，仅对中断去除重力直流分量，保留原始三轴输出。
+    // INT1_CFG=0x2A 仅启用三轴高事件，256mg/10ms；LIR_INT1 锁存，INT1 高有效。
+    // 当前板卡实测 0x3F 在静止时持续产生 0x55 低事件，不能用于晃动验收。
+    // 原理图：U5 第5脚 INT1 -> SC7_INT -> P4 IO32；INT2 未连接。
+    const uint8_t config[][2] = {
+        {0x22, 0x00}, {0x30, 0x00}, {0x21, 0x01}, {0x24, 0x08},
+        {0x25, 0x00}, {0x32, 0x10}, {0x33, 0x01},
+    };
+    for (size_t i = 0; i < sizeof(config) / sizeof(config[0]); ++i) {
+        uint8_t actual = 0;
+        ESP_RETURN_ON_ERROR(sc7a20_write_reg(config[i][0], config[i][1]), IRQ_TAG, "写中断配置失败");
+        ESP_RETURN_ON_ERROR(sc7a20_read_regs(config[i][0], &actual, 1), IRQ_TAG, "读中断配置失败");
+        ESP_RETURN_ON_FALSE(actual == config[i][1], ESP_ERR_INVALID_RESPONSE, IRQ_TAG, "中断配置回读不一致");
+    }
+    uint8_t ignored;
+    ESP_RETURN_ON_ERROR(sc7a20_read_regs(0x26, &ignored, 1), IRQ_TAG, "复位高通参考失败");
+    ESP_RETURN_ON_ERROR(sc7a20_read_regs(0x31, &ignored, 1), IRQ_TAG, "清除旧中断失败");
+    const gpio_config_t gpio_cfg = {
+        .pin_bit_mask = 1ULL << SC7_INT_GPIO, .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE, .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_POSEDGE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&gpio_cfg), IRQ_TAG, "配置中断输入失败");
+    ESP_RETURN_ON_ERROR(board_gpio_isr_ensure(), IRQ_TAG, "安装 GPIO 中断服务失败");
+    ESP_RETURN_ON_ERROR(gpio_isr_handler_add(SC7_INT_GPIO, sc7a20_irq_isr, s_irq_task), IRQ_TAG, "注册中断回调失败");
+    ESP_RETURN_ON_ERROR(sc7a20_write_reg(0x30, 0x2A), IRQ_TAG, "开启运动中断失败");
+    ESP_RETURN_ON_ERROR(sc7a20_write_reg(0x22, 0x40), IRQ_TAG, "路由运动中断到 INT1 失败");
+    uint8_t route = 0, events = 0;
+    ESP_RETURN_ON_ERROR(sc7a20_read_regs(0x22, &route, 1), IRQ_TAG, "回读 INT1 路由失败");
+    ESP_RETURN_ON_ERROR(sc7a20_read_regs(0x30, &events, 1), IRQ_TAG, "回读运动事件配置失败");
+    ESP_RETURN_ON_FALSE(route == 0x40 && events == 0x2A, ESP_ERR_INVALID_RESPONSE, IRQ_TAG, "运动中断路由回读不一致");
+    ESP_LOGI(IRQ_TAG, "中断测试就绪：INT1 -> IO%d，高有效；请晃动后停稳，重复两次", SC7_INT_GPIO);
+    return ESP_OK;
+}
+
+static void sc7a20_irq_observe(bool notified, uint32_t *sequence)
+{
+    const int before = gpio_get_level(SC7_INT_GPIO);
+    // 超时也读状态用于诊断断线，但轮询证据绝不能当作 GPIO ISR 证据。
+    uint8_t source = 0;
+    esp_err_t err = sc7a20_read_regs(0x31, &source, 1);
+    if (err != ESP_OK) {
+        ESP_LOGE(IRQ_TAG, "读取并清除中断状态失败：%s", esp_err_to_name(err));
+        return;
+    }
+    if (!notified && !before && !(source & 0x40)) return;
+    vTaskDelay(pdMS_TO_TICKS(10));
+    const int after = gpio_get_level(SC7_INT_GPIO);
+    ESP_LOGI(IRQ_TAG, "事件 #%lu：来源=%s，GPIO=%d，INT1_SRC=0x%02X，触发电平=%d，清除后电平=%d",
+             (unsigned long)++*sequence, notified ? "GPIO中断" : "轮询", SC7_INT_GPIO, source, before, after);
+    // 持续运动可能立即重触发，不把清除后仍高直接判成硬件故障。
+    if (after) ESP_LOGW(IRQ_TAG, "中断尚未恢复低电平，请停稳后再晃动；持续异常需检查引脚");
+}
+
 static void sc7a20_test_task(void *arg)
 {
     (void)arg;
     uint32_t fail = 0;
+    uint32_t sequence = 0;
+    s_irq_task = xTaskGetCurrentTaskHandle();
+    const bool irq_ready = sc7a20_irq_init() == ESP_OK;
+    if (!irq_ready) {
+        gpio_intr_disable(SC7_INT_GPIO);
+        gpio_isr_handler_remove(SC7_INT_GPIO);
+        esp_err_t cleanup = sc7a20_write_reg(0x22, 0);
+        ESP_LOGE(IRQ_TAG, "中断测试初始化失败，继续三轴采样；关闭路由结果=%s", esp_err_to_name(cleanup));
+    }
+    TickType_t last_sample = xTaskGetTickCount() - pdMS_TO_TICKS(SC7A20_TEST_PERIOD_MS);
     while (true) {
+        const bool notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SC7A20_TEST_PERIOD_MS)) > 0;
+        if (irq_ready) sc7a20_irq_observe(notified, &sequence);
+        if (xTaskGetTickCount() - last_sample < pdMS_TO_TICKS(SC7A20_TEST_PERIOD_MS)) continue;
+        last_sample = xTaskGetTickCount();
         sc7a20_sample_t s;
         esp_err_t err = sc7a20_read(&s);
         if (err == ESP_OK) {
@@ -159,7 +245,6 @@ static void sc7a20_test_task(void *arg)
         } else if (++fail <= 3 || fail % 20 == 0) {
             ESP_LOGE(TAG, "读取失败：%s（连续 %lu 次）", esp_err_to_name(err), (unsigned long)fail);
         }
-        vTaskDelay(pdMS_TO_TICKS(SC7A20_TEST_PERIOD_MS));
     }
 }
 
@@ -175,6 +260,6 @@ esp_err_t sc7a20_test_start(gpio_num_t sda, gpio_num_t scl)
         ESP_LOGE(TAG, "创建 SC7A20 测试任务失败");
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "🧭 SC7A20 测试任务已启动，每 %d ms 打印一次三轴加速度", SC7A20_TEST_PERIOD_MS);
+    ESP_LOGI(TAG, "📊 SC7A20 测试任务已启动，每 %d ms 打印三轴加速度，同时检测 INT1 中断", SC7A20_TEST_PERIOD_MS);
     return ESP_OK;
 }

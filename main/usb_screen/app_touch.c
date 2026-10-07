@@ -19,6 +19,7 @@
  */
 
 #include "app_touch.h"
+#include "board_gpio_isr.h"
 
 #include <string.h>
 
@@ -27,6 +28,7 @@
 #include "esp_timer.h"
 #include "esp_lcd_touch_axs15260.h"
 #include "panel_select.h"   // PANEL_NAME / 面板分辨率
+#include "cst826_touch.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
@@ -47,7 +49,10 @@
 static const char *TAG = "usb_screen_touch";
 
 #define TOUCH_INT_GPIO        GPIO_NUM_27
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN
+#if CONFIG_APP_PANEL_ST7701_2_8IN
+#define TOUCH_PANEL_H_RES     PANEL_H_RES
+#define TOUCH_PANEL_V_RES     PANEL_V_RES
+#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
 #define TOUCH_PANEL_H_RES     JD9365TX_TOUCH_H_RES   // 面板原生宽（触摸 X 范围）
 #define TOUCH_PANEL_V_RES     JD9365TX_TOUCH_V_RES   // 面板原生高（触摸 Y 范围）
 #else
@@ -86,7 +91,7 @@ typedef struct {
 // In-Cell 触摸不上报接触面积，HID 报文的 width/height 用一个固定值
 #define TOUCH_DEFAULT_SIZE    8
 
-#if !CONFIG_APP_PANEL_JD9365TX_5_08IN
+#if !CONFIG_APP_PANEL_JD9365TX_5_08IN && !CONFIG_APP_PANEL_ST7701_2_8IN
 static axs15260_touch_handle_t s_tp = NULL;
 #endif
 static TaskHandle_t s_touch_task = NULL;
@@ -97,8 +102,8 @@ static touch_filter_state_t s_filter;
 static inline void panel_to_windows(uint16_t px, uint16_t py,
                                     uint16_t *wx, uint16_t *wy)
 {
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN
-    // 5.08 寸方屏显示不旋转（PPA ANGLE_0），触摸也直通
+#if CONFIG_APP_PANEL_JD9365TX_5_08IN || CONFIG_APP_PANEL_ST7701_2_8IN
+    // 方屏显示不旋转，触摸坐标也直通。
     *wx = px;
     *wy = py;
 #else
@@ -278,6 +283,7 @@ static void record_report(bool pressed, const touch_sample_t *sample)
     }
 }
 
+#if !CONFIG_APP_PANEL_ST7701_2_8IN
 static void notify_touch_task(void)
 {
     BaseType_t woken = pdFALSE;
@@ -301,6 +307,8 @@ static void touch_int_cb(axs15260_touch_handle_t handle, void *user_data)
     notify_touch_task();
 }
 #endif
+
+#endif // 非轮询触摸后端
 
 static void send_touch_report(bool pressed, const touch_sample_t *sample)
 {
@@ -329,12 +337,17 @@ static void touch_task(void *arg)
 {
     (void)arg;
     int64_t read_error_since = 0;
+    int64_t last_read_error_log = 0;
 
     while (1) {
         // 会话期（已按下或按下候选确认中）以固定周期跟踪；
         // 真空闲只等 INT，绝不盲读 I2C（避免指针漫游乱帧）。
         const bool session_active =
             s_filter.stable_pressed || s_filter.press_candidate.valid;
+#if CONFIG_APP_PANEL_ST7701_2_8IN
+        // 已验证的 CST826 分支采用轮询，避免依赖 GPIO27 中断极性。
+        vTaskDelay(pdMS_TO_TICKS(TOUCH_PRESSED_POLL_MS));
+#else
         const TickType_t wait = session_active
                                     ? pdMS_TO_TICKS(TOUCH_PRESSED_POLL_MS)
                                     : portMAX_DELAY;
@@ -342,10 +355,20 @@ static void touch_task(void *arg)
         if (!notified && !session_active) {
             continue;
         }
+#endif
 
         touch_sample_t raw = {0};
         bool raw_valid = false;
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN
+#if CONFIG_APP_PANEL_ST7701_2_8IN
+        uint16_t px = 0, py = 0;
+        bool pressed_now = false;
+        esp_err_t read_ret = cst826_touch_read(&px, &py, &pressed_now);
+        if (read_ret == ESP_OK && pressed_now) {
+            raw = (touch_sample_t){ .x = px, .y = py, .size = TOUCH_DEFAULT_SIZE,
+                                    .id = 0, .valid = true };
+            raw_valid = true;
+        }
+#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
         uint16_t px = 0, py = 0;
         bool pressed_now = false;
         esp_err_t read_ret = jd9365tx_touch_read(&px, &py, &pressed_now);
@@ -376,15 +399,22 @@ static void touch_task(void *arg)
         if (read_ret != ESP_OK) {
             const int64_t now = esp_timer_get_time();
             if (!read_error_since) read_error_since = now;
-            if (session_active && now - read_error_since >= 200000) {
-                send_touch_report(false, NULL);
-                memset(&s_filter, 0, sizeof(s_filter));
-                ESP_LOGW(TAG, "触摸读取持续失败：已解除按下状态，等待新中断恢复，原因=%s",
-                         esp_err_to_name(read_ret));
+            if (now - read_error_since >= 200000) {
+                if (session_active) {
+                    send_touch_report(false, NULL);
+                    memset(&s_filter, 0, sizeof(s_filter));
+                }
+                // 空闲轮询也必须报告持续故障，防止之前的触摸事件掩盖后续掉线。
+                if (!last_read_error_log || now - last_read_error_log >= 5000000) {
+                    ESP_LOGW(TAG, "触摸读取持续失败：已解除按下状态或保持空闲，等待通信恢复，原因=%s",
+                             esp_err_to_name(read_ret));
+                    last_read_error_log = now;
+                }
             }
             continue;
         }
         read_error_since = 0;
+        last_read_error_log = 0;
 
         touch_sample_t filtered = {0};
         bool pressed = false;
@@ -413,17 +443,21 @@ esp_err_t app_touch_init(i2c_master_bus_handle_t i2c_bus)
     ESP_RETURN_ON_FALSE(i2c_bus != NULL, ESP_ERR_INVALID_ARG, TAG,
                         "I2C 总线句柄为空");
 
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN
+#if CONFIG_APP_PANEL_ST7701_2_8IN
+    ESP_RETURN_ON_ERROR(cst826_touch_init(i2c_bus), TAG, "创建 CST826 触摸驱动失败");
+#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
     // 复用 AXP2101 所在的 I2C1；复位线与 LCD 共用，由面板初始化统一处理
     ESP_RETURN_ON_ERROR(jd9365tx_touch_new(i2c_bus, TOUCH_INT_GPIO), TAG,
                         "创建 JD9365TX In-Cell 触摸驱动失败");
 #else
+    ESP_RETURN_ON_ERROR(board_gpio_isr_ensure(), TAG, "初始化共享触摸中断服务失败");
     const axs15260_touch_config_t cfg = {
         .i2c_bus = i2c_bus,          // 复用 AXP2101 所在的 I2C1
         .rst_gpio = GPIO_NUM_NC,     // 共享复位线，绝不能由触摸驱动脉冲
         .int_gpio = TOUCH_INT_GPIO,
         .x_max = TOUCH_PANEL_H_RES,
         .y_max = TOUCH_PANEL_V_RES,
+        .isr_service_installed = true,
     };
     ESP_RETURN_ON_ERROR(axs15260_touch_new(&cfg, &s_tp), TAG,
                         "创建 AXS15260 触摸驱动失败");
@@ -436,7 +470,9 @@ esp_err_t app_touch_init(i2c_master_bus_handle_t i2c_bus)
                                 CONFIG_USB_TASK_PRIORITY, &s_touch_task, 1) == pdPASS,
         ESP_ERR_NO_MEM, TAG, "创建触摸任务失败");
 
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN
+#if CONFIG_APP_PANEL_ST7701_2_8IN
+    // 触摸任务已采用轮询，无需注册 GPIO 中断。
+#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
     ESP_RETURN_ON_ERROR(jd9365tx_touch_register_cb(touch_int_cb, NULL),
                         TAG, "注册触摸中断回调失败");
 #else

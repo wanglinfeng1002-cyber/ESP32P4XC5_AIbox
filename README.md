@@ -18,14 +18,20 @@
 
 ## 组件和固件版本
 
-- ESP-IDF：`v5.5.5`（主控为 **ESP32-P4X**，即 ESP32-P4 芯片 v3.x，最低要求 v5.5.3 / v6.0）
-- 屏幕驱动：AXS15260D 6.2 寸 452x1280 MIPI-DSI（2 Lane 1000Mbps，RGB888 全色深，PPA 硬件旋转 90°）
+- ESP-IDF：`v6.1`（主控为 **ESP32-P4X**，即 ESP32-P4 芯片 v3.x）
+- 当前屏幕：AXS15260D 6.2 寸，物理分辨率 452×1280、RGB888、2 Lane 1000Mbps；USB 副屏为 1280×452，PPA 旋转 90°，触摸坐标作对应逆变换。保留 ST7701 2.8 寸作为可选面板。
 - USB 副屏：TinyUSB Vendor Bulk + HID 触摸回传 + MSC 驱动 U 盘（预置 Windows 扩展屏驱动）
 - 音频：ES8389 Codec（I2C0 + I2S，PA 控制 IO31，开机播放提示音）
 - `espressif/esp-serial-flasher`：`2.0.0`（SDIO 首刷，1-bit，默认开启）
 - `espressif/esp_hosted`：`2.12.9`
 - `espressif/esp_wifi_remote`：`1.6.1`
 - C5 Slave：ESP-Hosted-MCU `network_adapter` 2.12.9
+
+2.8 寸参数沿用 `xiaozhi-p4c5` 分支的 `sila-p4c5-2.8in` 板卡：水平后沿/同步/前沿为 40/20/40，垂直为 30/20/30，C7=0x00 修正水平镜像。板卡不保证 DSI 读返回，因此驱动只下发初始化命令，跳过读取屏幕 ID。GPIO26 由 LCD 统一复位，CST826 复用 I2C1 GPIO28/29，20ms 轮询，不再次复位共享引脚。PHY 使用 LDO3 2500mV，时钟源自动按 P4 芯片版本选择。该实现已适配 ESP-IDF 6.1 的 DPI 色彩格式接口。
+
+当前默认配置 `CONFIG_APP_PANEL_AXS15260_6_2IN=y`，USB 产品描述符及 HID 坐标同步为 1280×452。AXS15260 触摸使用 I2C1 地址 0x3B、GPIO27 中断，与 SC7A20/AXP 共用板级 GPIO ISR 服务；不重复复位 GPIO26。如改为 2.8 寸，需同步选择 ST7701 并把 Windows 分辨率改为 480×480。初始化成功日志仅证明主控流程完成，画面和触摸准确性必须接屏实际确认。
+
+板级 GPIO ISR 服务由 `main/board_gpio_isr.c` 串行安装，SC7A20 与 AXP 共用，避免重复安装和并发竞争。AXP 底层回调记录每轮 I2C 错误，状态读取或清除失败时停止生成该轮验收证据；注册 IRQ 失败会回收任务。ES8389 在 Codec 接管前先启用 I2S，并检查音量设置及 PCM 写入结果；写入失败关闭 PA 并报告错误，不输出播放完成。CST826 空闲期间连续读取失败也会上报，每五秒最多一条，防止触摸掉线被先前成功事件掩盖。
 
 
 ## 主控芯片：ESP32-P4X（ESP32-P4 芯片版本 v3.x）
@@ -238,6 +244,10 @@ v5.5.4 共用 `C:\Espressif`，Python 环境同为 `idf5.5_py3.11_env`）。`exp
 
 ### SC7A20（三轴加速度计，无陀螺仪）
 
+SC7_INT 测试已实现：原理图 U5 的 INT1（5脚）经 SC7_INT 接 P4 GPIO32，INT2 悬空，不依赖屏幕。晃动主板后停稳，再重复一次。独立 `SC7_INT` 日志记录递增事件号、GPIO ISR 或轮询来源、INT1_SRC、读取前高电平和清除后低电平；上位机要求两次不同事件号的有效闭环才通过，三轴采样通过不能替代中断引脚通过。当前板卡实测三轴高低事件全开（0x3F）会在静止时连续产生 0x55，已改为三轴高事件（0x2A），保留中断高通滤波与 256mg 阈值。
+
+寄存器依据为[士兰 SC7A20 说明书 0.4 第12节](https://linux-chenxing.org/silan/SC7A20-SilanMicroelectronics.pdf)：CTRL2=0x01（仅中断高通，不滤掉三轴输出中的重力），CTRL3=0x40（AOI1 到 INT1），CTRL5=0x08（锁存），CTRL6=0（高有效），INT1_CFG=0x2A（三轴高事件或逻辑），THS=0x10（256mg），DURATION=1（100Hz 下约10ms）。配置逐项回读；GPIO 回调仅通知任务，任务读 INT1_SRC 并观察电平恢复。持续运动可能马上重触发，仍高只提示停稳，不直接宣告硬件故障。未触发保持未确认，轮询事件及仅低事件不能通过。此配置已构建、烧录，并确认静止时不再持续中断，运动阈值仍需实际晃动验收。
+
 `main/sc7a20.c`：I2C0（SDA=IO7，SCL=IO8，400 kHz）上探测 0x18/0x19（SA0 决定），核对
 `WHO_AM_I=0x11`，配成 100 Hz / ±2g / 高分辨率 / BDU，任务每 500 ms 打印：
 
@@ -249,6 +259,8 @@ SC7A20: X=     3 mg  Y=   -12 mg  Z=  1002 mg  |a|=1.00 g
 板子平放时 Z≈±1000 mg、|a|≈1.00 g，翻转板子数值随之变化即为正常。寄存器布局与 LIS3DH 兼容。
 
 ### AXP2101 中断（`main/pmu_axp2101.cpp` + `components/XPowersLib`）
+
+上位机“AXP_IRQ 引脚”验收不依赖屏幕。短按电源键后，必须捕获同轮 `来源=GPIO中断`、`IRQ 脚=0` 及随后 `清除后 AXP_IRQ=1` 才通过。固件用任务通知区分 GPIO ISR 与兜底轮询；轮询读到按键状态不证明中断线正常。旧固件没有来源字段时仅显示证据不全，需要更新固件才能执行此严格判定。
 
 从 `dual-panel-dual-camera` 分支移植，**去掉了全部 ALDO 设压/使能代码**：本分支对 DCDC/LDO
 一个寄存器都不写，开机只读一遍并打印各路开关/电压、VBUS/电池/充电状态。I2C1（SDA=IO28，

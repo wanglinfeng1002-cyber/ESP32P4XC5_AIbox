@@ -2,6 +2,7 @@
 // AXP2101 中断测试：I2C 读写回调与芯片识别沿用摄像头分支的 pmu_axp2101.cpp，
 // 删除了 ALDO2/3/4 供电配置——本分支不对任何电源轨写电压/使能。
 #include "pmu_axp2101.h"
+#include "board_gpio_isr.h"
 
 #include <string.h>
 
@@ -29,6 +30,8 @@ static i2c_master_dev_handle_t s_dev = NULL;
 static XPowersAXP2101 *s_pmu = nullptr;
 static TaskHandle_t s_irq_task = NULL;
 static gpio_num_t s_irq_gpio = GPIO_NUM_NC;
+// XPowers 的状态读取/清除接口不返回 I2C 错误，由底层回调记录本轮失败。
+static esp_err_t s_io_error = ESP_OK;
 
 static int pmu_component_read(uint8_t dev_addr, uint8_t reg_addr, uint8_t *data, uint8_t len)
 {
@@ -37,6 +40,7 @@ static int pmu_component_read(uint8_t dev_addr, uint8_t reg_addr, uint8_t *data,
     }
     esp_err_t ret = i2c_master_transmit_receive(s_dev, &reg_addr, 1, data, len, PMU_I2C_TIMEOUT_MS);
     if (ret != ESP_OK) {
+        s_io_error = ret;
         ESP_LOGW(TAG, "⚠️ PMU 寄存器读取失败 addr=0x%02X reg=0x%02X len=%u err=%s",
                  dev_addr, reg_addr, len, esp_err_to_name(ret));
         return -1;
@@ -58,6 +62,7 @@ static int pmu_component_write(uint8_t dev_addr, uint8_t reg_addr, uint8_t *data
     memcpy(&buffer[1], data, len);
     esp_err_t ret = i2c_master_transmit(s_dev, buffer, len + 1, PMU_I2C_TIMEOUT_MS);
     if (ret != ESP_OK) {
+        s_io_error = ret;
         ESP_LOGE(TAG, "❌ PMU 寄存器写入失败 addr=0x%02X reg=0x%02X len=%u err=%s",
                  dev_addr, reg_addr, len, esp_err_to_name(ret));
         return -1;
@@ -157,12 +162,24 @@ static void pmu_irq_task(void *arg)
             }
         }
 
+        s_io_error = ESP_OK;
         const uint32_t status = (uint32_t)s_pmu->getIrqStatus();
+        if (s_io_error != ESP_OK) {
+            ESP_LOGE(TAG, "读取 AXP 中断状态失败，本轮不生成中断验收证据：%s", esp_err_to_name(s_io_error));
+            continue;
+        }
         char text[256];
         pmu_decode_irq(status, text, sizeof(text));
-        ESP_LOGI(TAG, "🔔 中断 #%lu：INTSTS=0x%06lX → %s（IRQ 脚=%d）",
-                 (unsigned long)++count, (unsigned long)status, text, level);
+        // 轮询也能读到按键状态，必须标明来源，避免把寄存器响应误判为 IRQ 引脚连通。
+        ESP_LOGI(TAG, "📡 中断 #%lu：INTSTS=0x%06lX → %s（IRQ 脚=%d，来源=%s）",
+                 (unsigned long)++count, (unsigned long)status, text, level,
+                 got ? "GPIO中断" : "兜底轮询");
+        s_io_error = ESP_OK;
         s_pmu->clearIrqStatus();
+        if (s_io_error != ESP_OK) {
+            ESP_LOGE(TAG, "清除 AXP 中断状态失败，本轮不生成电平恢复证据：%s", esp_err_to_name(s_io_error));
+            continue;
+        }
         // 清完状态后 IRQ 脚应回到高电平；仍为低说明还有未处理/未使能解码的标志
         vTaskDelay(pdMS_TO_TICKS(2));
         ESP_LOGI(TAG, "   清除后 AXP_IRQ=%d", gpio_get_level(s_irq_gpio));
@@ -207,8 +224,10 @@ extern "C" esp_err_t axp2101_irq_test_start(gpio_num_t sda, gpio_num_t scl, gpio
     pmu_dump_status();
 
     // 3. 中断源：先全关并清掉残留状态，再只打开测试关心的几类
-    s_pmu->disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+    s_io_error = ESP_OK;
+    ESP_RETURN_ON_FALSE(s_pmu->disableIRQ(XPOWERS_AXP2101_ALL_IRQ), ESP_FAIL, TAG, "关闭旧 IRQ 使能失败");
     s_pmu->clearIrqStatus();
+    ESP_RETURN_ON_ERROR(s_io_error, TAG, "清除旧 AXP 中断状态失败");
     const uint64_t irq_mask = XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_LONG_IRQ |
                               XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ |
                               XPOWERS_AXP2101_VBUS_INSERT_IRQ | XPOWERS_AXP2101_VBUS_REMOVE_IRQ |
@@ -218,9 +237,6 @@ extern "C" esp_err_t axp2101_irq_test_start(gpio_num_t sda, gpio_num_t scl, gpio
     ESP_LOGI(TAG, "已使能中断：按键短按/长按/按下/松开、VBUS 插拔、电池插拔、充电开始/完成");
 
     // 4. AXP_IRQ 脚：开漏低有效，上拉 + 下降沿触发；ISR 只发通知，读寄存器在任务里做
-    if (xTaskCreate(pmu_irq_task, "pmu_irq", PMU_IRQ_TASK_STACK, NULL, PMU_IRQ_TASK_PRIO, &s_irq_task) != pdPASS) {
-        return ESP_ERR_NO_MEM;
-    }
     gpio_config_t irq_cfg = {};   // C++ 下用值初始化，避免 hys_ctrl_mode 等新成员的缺省告警
     irq_cfg.pin_bit_mask = 1ULL << irq_gpio;
     irq_cfg.mode = GPIO_MODE_INPUT;
@@ -228,8 +244,19 @@ extern "C" esp_err_t axp2101_irq_test_start(gpio_num_t sda, gpio_num_t scl, gpio
     irq_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
     irq_cfg.intr_type = GPIO_INTR_NEGEDGE;
     ESP_RETURN_ON_ERROR(gpio_config(&irq_cfg), TAG, "配置 AXP_IRQ 脚失败");
-    gpio_install_isr_service(0);   // 已安装则返回 INVALID_STATE，忽略
-    ESP_RETURN_ON_ERROR(gpio_isr_handler_add(irq_gpio, pmu_irq_isr, NULL), TAG, "注册 AXP_IRQ 中断失败");
+    ESP_RETURN_ON_ERROR(board_gpio_isr_ensure(), TAG, "安装 GPIO 中断服务失败");
+    if (xTaskCreate(pmu_irq_task, "pmu_irq", PMU_IRQ_TASK_STACK, NULL, PMU_IRQ_TASK_PRIO, &s_irq_task) != pdPASS) {
+        ESP_LOGE(TAG, "创建 AXP 中断任务失败");
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t add_ret = gpio_isr_handler_add(irq_gpio, pmu_irq_isr, NULL);
+    if (add_ret != ESP_OK) {
+        gpio_intr_disable(irq_gpio);
+        vTaskDelete(s_irq_task);
+        s_irq_task = NULL;
+        ESP_LOGE(TAG, "注册 AXP_IRQ 中断失败：%s", esp_err_to_name(add_ret));
+        return add_ret;
+    }
 
     ESP_LOGI(TAG, "🔔 AXP2101 中断测试就绪：AXP_IRQ=IO%d 当前电平=%d。按一下电源键 / 插拔 USB 看是否打印中断",
              irq_gpio, gpio_get_level(irq_gpio));
@@ -240,4 +267,3 @@ i2c_master_bus_handle_t pmu_axp2101_get_i2c_bus(void)
 {
     return s_bus;
 }
-

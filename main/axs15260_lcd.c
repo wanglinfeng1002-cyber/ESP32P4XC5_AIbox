@@ -8,6 +8,8 @@
 
 #include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_idf_version.h"
+
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_ldo_regulator.h"
@@ -82,13 +84,22 @@ esp_err_t axs15260_lcd_init(esp_lcd_panel_handle_t *out_panel,
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_cfg, &io), TAG,
                         "创建 MIPI DBI 命令接口失败");
 
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
     esp_lcd_dpi_panel_config_t dpi_cfg =
         AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB888);
     dpi_cfg.num_fbs = PANEL_FRAMEBUFFERS;
     dpi_cfg.in_color_format = LCD_COLOR_FMT_RGB888;
     dpi_cfg.out_color_format = LCD_COLOR_FMT_RGB888;
-    // 已知可用的 6.2 寸工程禁用 DMA2D 拷贝，避免 PSRAM 条带地址触发 cache_msync 异常。
     dpi_cfg.flags.use_dma2d = false;
+#else
+    esp_lcd_dpi_panel_config_t dpi_cfg =
+        AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB888);
+    dpi_cfg.num_fbs = PANEL_FRAMEBUFFERS;
+    dpi_cfg.in_color_format = LCD_COLOR_FMT_RGB888;
+    dpi_cfg.out_color_format = LCD_COLOR_FMT_RGB888;
+#endif
+
+
 
     axs15260_vendor_config_t vendor_cfg = {
         .mipi_config = {

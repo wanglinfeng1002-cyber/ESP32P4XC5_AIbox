@@ -53,7 +53,8 @@ i2c_master_bus_handle_t sc7a20_get_i2c_bus(void);
 
 
 /**
- * @brief 启动测试任务：初始化后每 500 ms 打印一次三轴 mg 值和合加速度。
+ * @brief 启动测试任务：每 500 ms 打印三轴数据，并测试 INT1 到 IO32 的运动中断。
+ *        晃动后停稳，重复两次；GPIO 回调只通知任务，任务读取状态并检查高电平恢复为低。
  *        失败只打印错误并返回，不影响其他模块。
  */
 esp_err_t sc7a20_test_start(gpio_num_t sda, gpio_num_t scl);

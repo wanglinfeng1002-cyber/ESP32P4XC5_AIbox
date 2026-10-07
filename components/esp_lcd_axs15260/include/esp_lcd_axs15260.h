@@ -13,8 +13,10 @@
 
 #include <stdint.h>
 #include "esp_err.h"
+#include "esp_idf_version.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_lcd_mipi_dsi.h"
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -75,6 +77,7 @@ extern "C" {
  * @brief  AXS15260 452x1280 60Hz DPI 面板配置
  * @param px_format 像素格式 (如 LCD_COLOR_PIXEL_FORMAT_RGB888)
  */
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
 #define AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(px_format)  \
     {                                                       \
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,        \
@@ -96,6 +99,30 @@ extern "C" {
             .use_dma2d = true,                              \
         },                                                  \
     }
+#else
+#define AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(px_format)  \
+    {                                                       \
+        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,        \
+        .dpi_clock_freq_mhz = AXS15260_DCLK_MHZ,            \
+        .virtual_channel = 0,                               \
+        .in_color_format = px_format,                       \
+        .out_color_format = px_format,                      \
+        .num_fbs = 1,                                       \
+        .video_timing = {                                   \
+            .h_size = AXS15260_LCD_H_RES,                   \
+            .v_size = AXS15260_LCD_V_RES,                   \
+            .hsync_back_porch = AXS15260_HBP,               \
+            .hsync_pulse_width = AXS15260_HSW,              \
+            .hsync_front_porch = AXS15260_HFP,              \
+            .vsync_back_porch = AXS15260_VBP,               \
+            .vsync_pulse_width = AXS15260_VSW,              \
+            .vsync_front_porch = AXS15260_VFP,              \
+        },                                                  \
+    }
+#endif
+
+
+
 
 // ============================================================================
 //  初始化命令结构体

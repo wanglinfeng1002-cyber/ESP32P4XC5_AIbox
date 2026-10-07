@@ -92,6 +92,7 @@ typedef struct {
         uint8_t mirror_x: 1;    //  镜像 X 坐标
         uint8_t mirror_y: 1;    //  镜像 Y 坐标
     } flags;
+    bool isr_service_installed; // 调用方已安装共享 GPIO ISR 服务时跳过重复安装
 } axs15260_touch_config_t;
 
 /**
@@ -205,4 +206,3 @@ bool axs15260_touch_is_pressed(axs15260_touch_handle_t handle);
 #ifdef __cplusplus
 }
 #endif
-

@@ -3,17 +3,28 @@
 // 其余代码（main.c / usb_screen/*）只认这套名字，不出现具体型号。
 //
 // 选屏在 menuconfig：Sila USB 副屏 → 面板型号，或直接改 sdkconfig 的
-// CONFIG_APP_PANEL_AXS15260_6_2IN / CONFIG_APP_PANEL_JD9365TX_5_08IN。
+// CONFIG_APP_PANEL_AXS15260_6_2IN / CONFIG_APP_PANEL_ST7701_2_8IN。
 //
 // 两块屏的关键差异（决定了 PANEL_USB_ROTATION 为什么不同）：
 //   6.2 寸 AXS15260D：面板原生竖屏 452x1280，Windows 侧要横屏 1280x452，
 //                     所以每帧要 PPA 旋转 90°。
-//   5.08 寸 JD9365TX：720x720 正方形，Windows 侧同样 720x720，无需旋转。
+//   2.8 寸 ST7701：480x480 正方形，Windows 侧同样 480x480，无需旋转。
 #pragma once
 
 #include "sdkconfig.h"
 
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN
+#if CONFIG_APP_PANEL_ST7701_2_8IN
+
+#include "st7701_lcd.h"
+#define PANEL_NAME             "ST7701 2.8 寸"
+#define PANEL_COLOR_BYTES      2
+#define PANEL_H_RES            480
+#define PANEL_V_RES            480
+#define panel_lcd_init         st7701_lcd_init
+#define panel_lcd_set_backlight st7701_lcd_set_backlight
+#define PANEL_USB_ROTATION     PPA_SRM_ROTATION_ANGLE_0
+
+#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
 
 #include "jd9365tx_lcd.h"
 
@@ -58,7 +69,7 @@
 
 // 旋转 90/270 时，Windows 帧的宽高与面板宽高是互换关系。
 // 供显示层按输入帧尺寸算 PPA 缩放比用。
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN
+#if CONFIG_APP_PANEL_JD9365TX_5_08IN || CONFIG_APP_PANEL_ST7701_2_8IN
 #define PANEL_WIN_W  PANEL_H_RES
 #define PANEL_WIN_H  PANEL_V_RES
 #else

@@ -87,6 +87,14 @@ menu "ESP32P4 Hosted WiFi 扫描 Host"
         range 0 54
         depends on P4_SC7A20_TEST_ENABLE
 
+    config P4_SC7A20_INT_GPIO
+        int "SC7A20 INT1 中断引脚"
+        default 32
+        range 32 32
+        depends on P4_SC7A20_TEST_ENABLE
+        help
+            当前板固定接线：SC7A20 INT1（第5脚）连接 P4 IO32，INT2 未连接。
+
     config P4_AXP2101_IRQ_TEST_ENABLE
         bool "启动时运行 AXP2101 中断测试"
         default y
@@ -149,11 +157,14 @@ menu "USB 扩展副屏配置"
         default y
         help
             使能后开机把本机作为 Windows USB 扩展显示器（副屏），
-            走 TinyUSB Vendor Bulk + 硬件 JPEG 解码 + AXS15260D RGB888 直显。
+            走 TinyUSB Vendor Bulk + 硬件 JPEG 解码及所选面板显示。
 
     choice APP_PANEL_MODEL
         prompt "MIPI-DSI 面板型号"
         default APP_PANEL_AXS15260_6_2IN
+
+        config APP_PANEL_ST7701_2_8IN
+            bool "ST7701 2.8 寸圆屏 480x480（RGB565，同向显示）"
 
         config APP_PANEL_AXS15260_6_2IN
             bool "AXS15260D 6.2 寸 452x1280（Windows 横屏 1280x452，需旋转 90°）"
@@ -185,10 +196,12 @@ menu "USB 扩展副屏配置"
 
     config USB_EXTEND_SCREEN_HEIGHT
         int "Windows 侧高度"
+        default 480 if APP_PANEL_ST7701_2_8IN
         default 452
 
     config USB_EXTEND_SCREEN_WIDTH
         int "Windows 侧宽度"
+        default 480 if APP_PANEL_ST7701_2_8IN
         default 1280
 
     config USB_EXTEND_SCREEN_JPEG_QUALITY
@@ -222,4 +235,3 @@ menu "USB 扩展副屏配置"
         range 1 15
 
 endmenu
-

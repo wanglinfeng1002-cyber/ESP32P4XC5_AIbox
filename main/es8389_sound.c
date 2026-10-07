@@ -83,7 +83,15 @@ static esp_err_t i2s_tx_init(void)
             .invert_flags = { false, false, false },
         },
     };
-    return i2s_channel_init_std_mode(s_tx_chan, &std_cfg);
+    esp_err_t ret = i2s_channel_init_std_mode(s_tx_chan, &std_cfg);
+    // esp_codec_dev 1.5.11 的数据接口接管时会先禁用通道；沿用组件示例先启用的时序。
+    if (ret == ESP_OK) ret = i2s_channel_enable(s_tx_chan);
+    if (ret != ESP_OK) {
+        i2s_del_channel(s_tx_chan);
+        s_tx_chan = NULL;
+        ESP_LOGE(TAG, "初始化或启用 I2S 标准模式失败：%s", esp_err_to_name(ret));
+    }
+    return ret;
 }
 
 esp_err_t es8389_sound_init(i2c_master_bus_handle_t i2c0_bus)
@@ -141,7 +149,8 @@ esp_err_t es8389_sound_init(i2c_master_bus_handle_t i2c0_bus)
     const int open_ret = esp_codec_dev_open(s_codec, &fs);
     ESP_RETURN_ON_FALSE(open_ret == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "❌ 打开 Codec 设备失败: %d", open_ret);
 
-    esp_codec_dev_set_out_vol(s_codec, 75);
+    const int volume_ret = esp_codec_dev_set_out_vol(s_codec, 75);
+    ESP_RETURN_ON_FALSE(volume_ret == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "设置提示音音量失败：%d", volume_ret);
     s_inited = true;
 
     ESP_LOGI(TAG, "✅ ES8389 音频初始化完成（BCLK=%d WS=%d DOUT=%d PA=%d）",
@@ -184,8 +193,14 @@ esp_err_t es8389_sound_play_boot_sound(void)
     pa_ctrl_enable(true);
     vTaskDelay(pdMS_TO_TICKS(15)); // 等 PA 偏置稳定
 
-    ESP_LOGI(TAG, "🔊 播放开机提示音...");
-    esp_codec_dev_write(s_codec, pcm, total_samples * 2 * sizeof(int16_t));
+    ESP_LOGI(TAG, "开始播放开机提示音...");
+    const int write_ret = esp_codec_dev_write(s_codec, pcm, total_samples * 2 * sizeof(int16_t));
+    if (write_ret != ESP_CODEC_DEV_OK) {
+        pa_ctrl_enable(false);
+        free(pcm);
+        ESP_LOGE(TAG, "写入开机提示音失败：%d", write_ret);
+        return ESP_FAIL;
+    }
     vTaskDelay(pdMS_TO_TICKS(80)); // 保证 DMA 缓冲播完
 
     pa_ctrl_enable(false); // 提示音播毕关闭 PA，避免静止底噪

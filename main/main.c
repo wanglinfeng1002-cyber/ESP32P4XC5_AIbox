@@ -259,14 +259,14 @@ void app_main(void)
     }
 #endif
 
-    // 初始化 AXS15260D 6.2 寸屏幕
+    // 按工程配置初始化面板。
     esp_lcd_panel_handle_t lcd_panel = NULL;
     esp_lcd_panel_io_handle_t lcd_io = NULL;
     if (panel_lcd_init(&lcd_panel, &lcd_io) != ESP_OK) {
-        ESP_LOGE(TAG, "❌ AXS15260D 6.2 寸屏幕初始化失败");
+        ESP_LOGE(TAG, "❌ " PANEL_NAME "屏幕初始化失败");
     } else {
         panel_lcd_set_backlight(true);
-        ESP_LOGI(TAG, "🖥️ AXS15260D 6.2 寸屏幕初始化成功并开启背光");
+        ESP_LOGI(TAG, "🖥️ " PANEL_NAME "屏幕初始化成功并开启背光");
     }
 
 #if CONFIG_APP_USB_SCREEN_MODE
