@@ -282,10 +282,10 @@ void app_main(void)
 #endif
 
 
-    // 方案A：ROM SDIO 首刷在本硬件不可用（C5 GPIO25/MTDI 采样沿 strap 悬空），
-    // 默认关闭首刷，c5_sdio_flash_if_needed 只负责把 C5 BOOT/GPIO28 释放为高。
-    // 空片 C5 经 U14 排针用 UART 烧录底固件，后续升级走 Hosted OTA。
-    // 即使打开首刷且失败，也只警告并继续：C5 里可能已有可用固件。
+    // P4X 板上 C5 ROM SDIO 下载模式可用（旧 v1.x 板因 C5 GPIO25/MTDI strap 悬空不通），
+    // 默认开启首刷：NVS 指纹缺失或不匹配时以 1-bit / 10 MHz 烧入内嵌 C5 镜像，
+    // 随后把 C5 BOOT/GPIO28 释放为高。U14 排针 UART 烧录保留为备用手段。
+    // 首刷失败只警告并继续：C5 里可能已有可用固件。
     bool c5_was_flashed = false;
     esp_err_t err = c5_sdio_flash_if_needed(&c5_was_flashed);
     if (err != ESP_OK) {

@@ -39,9 +39,6 @@
 //   面板相关 —— 后端创建 / 读一帧 / 面板坐标→Windows 坐标（下面的 #if 分叉）
 //   面板无关 —— 滤波状态机、should_send_report、touch_task、HID 组包
 // 新增面板只需在分叉里补三段，不要复制整套滤波逻辑。
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN
-#include "jd9365tx_touch.h"
-#endif
 
 #if CFG_TUD_HID
 
@@ -52,9 +49,6 @@ static const char *TAG = "usb_screen_touch";
 #if CONFIG_APP_PANEL_ST7701_2_8IN
 #define TOUCH_PANEL_H_RES     PANEL_H_RES
 #define TOUCH_PANEL_V_RES     PANEL_V_RES
-#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
-#define TOUCH_PANEL_H_RES     JD9365TX_TOUCH_H_RES   // 面板原生宽（触摸 X 范围）
-#define TOUCH_PANEL_V_RES     JD9365TX_TOUCH_V_RES   // 面板原生高（触摸 Y 范围）
 #else
 #define TOUCH_PANEL_H_RES     AXS15260_TOUCH_H_RES
 #define TOUCH_PANEL_V_RES     AXS15260_TOUCH_V_RES
@@ -88,10 +82,10 @@ typedef struct {
     touch_sample_t last_report_sample;
 } touch_filter_state_t;
 
-// In-Cell 触摸不上报接触面积，HID 报文的 width/height 用一个固定值
+// CST826 不上报接触面积，HID 报文的 width/height 用一个固定值
 #define TOUCH_DEFAULT_SIZE    8
 
-#if !CONFIG_APP_PANEL_JD9365TX_5_08IN && !CONFIG_APP_PANEL_ST7701_2_8IN
+#if !CONFIG_APP_PANEL_ST7701_2_8IN
 static axs15260_touch_handle_t s_tp = NULL;
 #endif
 static TaskHandle_t s_touch_task = NULL;
@@ -102,7 +96,7 @@ static touch_filter_state_t s_filter;
 static inline void panel_to_windows(uint16_t px, uint16_t py,
                                     uint16_t *wx, uint16_t *wy)
 {
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN || CONFIG_APP_PANEL_ST7701_2_8IN
+#if CONFIG_APP_PANEL_ST7701_2_8IN
     // 方屏显示不旋转，触摸坐标也直通。
     *wx = px;
     *wy = py;
@@ -293,20 +287,12 @@ static void notify_touch_task(void)
     portYIELD_FROM_ISR(woken);
 }
 
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN
-static void touch_int_cb(void *user_data)
-{
-    (void)user_data;
-    notify_touch_task();
-}
-#else
 static void touch_int_cb(axs15260_touch_handle_t handle, void *user_data)
 {
     (void)handle;
     (void)user_data;
     notify_touch_task();
 }
-#endif
 
 #endif // 非轮询触摸后端
 
@@ -366,18 +352,6 @@ static void touch_task(void *arg)
         if (read_ret == ESP_OK && pressed_now) {
             raw = (touch_sample_t){ .x = px, .y = py, .size = TOUCH_DEFAULT_SIZE,
                                     .id = 0, .valid = true };
-            raw_valid = true;
-        }
-#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
-        uint16_t px = 0, py = 0;
-        bool pressed_now = false;
-        esp_err_t read_ret = jd9365tx_touch_read(&px, &py, &pressed_now);
-        if (read_ret == ESP_OK && pressed_now && px < TOUCH_PANEL_H_RES && py < TOUCH_PANEL_V_RES) {
-            raw.x = px;
-            raw.y = py;
-            raw.size = TOUCH_DEFAULT_SIZE;   // In-Cell 不上报接触面积
-            raw.id = 0;
-            raw.valid = true;
             raw_valid = true;
         }
 #else
@@ -445,10 +419,6 @@ esp_err_t app_touch_init(i2c_master_bus_handle_t i2c_bus)
 
 #if CONFIG_APP_PANEL_ST7701_2_8IN
     ESP_RETURN_ON_ERROR(cst826_touch_init(i2c_bus), TAG, "创建 CST826 触摸驱动失败");
-#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
-    // 复用 AXP2101 所在的 I2C1；复位线与 LCD 共用，由面板初始化统一处理
-    ESP_RETURN_ON_ERROR(jd9365tx_touch_new(i2c_bus, TOUCH_INT_GPIO), TAG,
-                        "创建 JD9365TX In-Cell 触摸驱动失败");
 #else
     ESP_RETURN_ON_ERROR(board_gpio_isr_ensure(), TAG, "初始化共享触摸中断服务失败");
     const axs15260_touch_config_t cfg = {
@@ -472,9 +442,6 @@ esp_err_t app_touch_init(i2c_master_bus_handle_t i2c_bus)
 
 #if CONFIG_APP_PANEL_ST7701_2_8IN
     // 触摸任务已采用轮询，无需注册 GPIO 中断。
-#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
-    ESP_RETURN_ON_ERROR(jd9365tx_touch_register_cb(touch_int_cb, NULL),
-                        TAG, "注册触摸中断回调失败");
 #else
     ESP_RETURN_ON_ERROR(axs15260_touch_register_cb(s_tp, touch_int_cb, NULL),
                         TAG, "注册触摸中断回调失败");

@@ -24,21 +24,6 @@
 #define panel_lcd_set_backlight st7701_lcd_set_backlight
 #define PANEL_USB_ROTATION     PPA_SRM_ROTATION_ANGLE_0
 
-#elif CONFIG_APP_PANEL_JD9365TX_5_08IN
-
-#include "jd9365tx_lcd.h"
-
-#define PANEL_NAME            "JD9365TX 5.08in"
-// 色深由面板自己声明（见 jd9365tx_lcd.h），改那一处即可全链路生效：
-// DPI 格式、DSI lane 速率、JPEG 解码格式、PPA 色彩模式、framebuffer 大小。
-#define PANEL_COLOR_BYTES     JD9365TX_LCD_COLOR_BYTES
-#define PANEL_H_RES           JD9365TX_LCD_H_RES
-#define PANEL_V_RES           JD9365TX_LCD_V_RES
-#define panel_lcd_init        jd9365tx_lcd_init
-#define panel_lcd_set_backlight jd9365tx_lcd_set_backlight
-// 正方形屏，Windows 帧与面板同向，不旋转
-#define PANEL_USB_ROTATION    PPA_SRM_ROTATION_ANGLE_0
-
 #else   // 默认 6.2 寸
 
 #include "axs15260_lcd.h"
@@ -69,7 +54,7 @@
 
 // 旋转 90/270 时，Windows 帧的宽高与面板宽高是互换关系。
 // 供显示层按输入帧尺寸算 PPA 缩放比用。
-#if CONFIG_APP_PANEL_JD9365TX_5_08IN || CONFIG_APP_PANEL_ST7701_2_8IN
+#if CONFIG_APP_PANEL_ST7701_2_8IN
 #define PANEL_WIN_W  PANEL_H_RES
 #define PANEL_WIN_H  PANEL_V_RES
 #else

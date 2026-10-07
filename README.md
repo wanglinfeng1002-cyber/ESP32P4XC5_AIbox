@@ -1,8 +1,15 @@
-# ESP32-P4X + ESP32-C5 Hosted WiFi（P4 经 SDIO 首刷 C5 + SDIO 运行）
+# ESP32-P4X AIBox 主板固件（C5 Hosted WiFi + 屏幕 + USB 副屏 + 板级验收）
 
-本工程让 **ESP32-P4X（ESP32-P4 芯片 v3.x）作为 Host**，第一次上电时经 SDIO ROM 下载模式给
-空白 ESP32-C5 烧入 ESP-Hosted-MCU Slave 2.12.9，随后通过同一组 SDIO 引脚运行 ESP-Hosted，
-启动 `esp_wifi_remote_*` WiFi 扫描测试，并在同一 SDMMC Host 的 Slot 0 上挂载 SD 卡。
+本工程是 **ESP32-P4X（ESP32-P4 芯片 v3.x，本批板子为 v3.2）** AIBox 主板的主线固件：
+
+- **C5 Hosted WiFi**：第一次上电时经 SDIO ROM 下载模式给空白 ESP32-C5 烧入 ESP-Hosted-MCU
+  Slave 2.12.9，随后通过同一组 SDIO 引脚运行 ESP-Hosted，启动 `esp_wifi_remote_*` WiFi 扫描测试；
+- **SD 卡**：与 C5 共用同一个 SDMMC Host，挂在 Slot 0；
+- **显示与 USB 副屏**：默认 AXS15260D 6.2 寸 MIPI-DSI 屏，作为 Windows USB 扩展屏
+  （显示 + HID 触摸 + MSC U 盘），详见 [main/usb_screen/README.md](main/usb_screen/README.md)；
+- **音频**：ES8389 Codec，开机播放提示音；
+- **板级验收**：SC7A20 加速度计（含 SC7_INT 中断）、AXP2101（含 AXP_IRQ 中断）日志，
+  配合 [一键烧录工具](tools/P4X_OneClick_Flasher/README.md) 做量产烧录和硬件验收。
 
 > **P4X 板实测结论（2026-09-19）**：
 >
@@ -18,13 +25,15 @@
 
 ## 组件和固件版本
 
-- ESP-IDF：`v6.1`（主控为 **ESP32-P4X**，即 ESP32-P4 芯片 v3.x）
+- ESP-IDF：`v6.1`（主控为 **ESP32-P4X**，即 ESP32-P4 芯片 v3.x；`idf_component.yml` 最低要求 v5.5.3，
+  2026-10-07 起按 6.1 重新生成 `sdkconfig` 并以 6.1 构建验证）
 - 当前屏幕：AXS15260D 6.2 寸，物理分辨率 452×1280、RGB888、2 Lane 1000Mbps；USB 副屏为 1280×452，PPA 旋转 90°，触摸坐标作对应逆变换。保留 ST7701 2.8 寸作为可选面板。
 - USB 副屏：TinyUSB Vendor Bulk + HID 触摸回传 + MSC 驱动 U 盘（预置 Windows 扩展屏驱动）
 - 音频：ES8389 Codec（I2C0 + I2S，PA 控制 IO31，开机播放提示音）
 - `espressif/esp-serial-flasher`：`2.0.0`（SDIO 首刷，1-bit，默认开启）
 - `espressif/esp_hosted`：`2.12.9`
 - `espressif/esp_wifi_remote`：`1.6.1`
+- `espressif/tinyusb`：`0.21.0~1`；`espressif/esp_codec_dev`：`~1.5.0`
 - C5 Slave：ESP-Hosted-MCU `network_adapter` 2.12.9
 
 2.8 寸参数沿用 `xiaozhi-p4c5` 分支的 `sila-p4c5-2.8in` 板卡：水平后沿/同步/前沿为 40/20/40，垂直为 30/20/30，C7=0x00 修正水平镜像。板卡不保证 DSI 读返回，因此驱动只下发初始化命令，跳过读取屏幕 ID。GPIO26 由 LCD 统一复位，CST826 复用 I2C1 GPIO28/29，20ms 轮询，不再次复位共享引脚。PHY 使用 LDO3 2500mV，时钟源自动按 P4 芯片版本选择。该实现已适配 ESP-IDF 6.1 的 DPI 色彩格式接口。
@@ -53,6 +62,11 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y  # v3.x 才有 400 MHz 档
 GPIO 编号（含 IO53/IO54、IO14–19、IO39–44）在 v3.x 上不变；用户指南里"封装 Pin 54
 由 NC 改为 VDD_HP_1"指的是封装引脚，不是 GPIO54，P4X 板子需按新参考设计供电。
 
+**烧录工具版本要求**：本批板子是 P4 **v3.2（ECO7）**，其 ROM 存在缺陷——板子跑过一次固件后，经
+USB-Serial-JTAG 复位再进下载模式时首次写 Flash 会报 `Serial data stream stopped`。esptool
+**v5.3.0 / v4.12.0** 起修复。ESP-IDF 6.1 自带 esptool 5.4.0、v5.5.5 自带 4.12.0，均可用；
+不要用桌面版 `flash_download_tool` 里更旧的 esptool。空白板首次烧录不会暴露此问题，容易被忽略。
+
 ## 接线和 Strap
 
 ### P4 ↔ C5 SDIO（SDMMC Slot 1）
@@ -76,13 +90,13 @@ GPIO 编号（含 IO53/IO54、IO14–19、IO39–44）在 v3.x 上不变；用�
 | CMD | IO44 |
 | D0–D3 | IO39–IO42 |
 
-### C5 侧 strap 现状（本板实测）
+### C5 侧 strap 现状
 
 - GPIO26/GPIO27：10 kΩ 下拉 ✅（可压住 ROM 内部 ~45 kΩ 上拉）
 - GPIO28：R11 5.1 kΩ 上拉 + P4 IO53 推挽控制 ✅
 - CMD/D0–D3：51 kΩ 上拉 ✅
-- **GPIO25/MTDI：悬空 ❌**——ROM SDIO 下载模式的采样/驱动时钟沿由它们决定
-  （C5 数据手册 Table 3-4），悬空导致 ROM 下载不通。**硬件改版需加固定电阻。**
+- GPIO25/MTDI：ROM SDIO 下载模式的采样/驱动时钟沿由它们决定（C5 数据手册 Table 3-4）。
+  **旧 v1.x 板**上二者悬空，ROM 下载不通；**P4X 板**实测 ROM SDIO 首刷正常（2026-09-19）。
 
 ## 空白 C5 的首刷（备用：U14 UART）
 
@@ -104,14 +118,22 @@ python -m esptool --chip esp32c5 -p COMx -b 460800 write_flash 0x2000 main/c5_fi
 ## 启动流程（当前默认配置）
 
 1. P4 初始化 NVS。
-2. `c5_sdio_flash_if_needed()`：NVS 无指纹或指纹与内嵌镜像不符时，拉低 C5 GPIO28 并复位
+2. 板级外设（各项失败只报错，不阻塞后续流程）：
+   - SC7A20 加速度计与 SC7_INT 中断测试（I2C0 IO7/IO8，INT1=IO32）；
+   - AXP2101 只读状态与 AXP_IRQ 中断测试（I2C1 IO28/IO29，IRQ=IO6）；
+   - ES8389 音频（复用 I2C0，I2S，PA=IO31），播放开机提示音。
+3. 按 `CONFIG_APP_PANEL_*` 初始化屏幕并开背光；`CONFIG_APP_USB_SCREEN_MODE=y` 时启动 USB 副屏
+   （触摸复用 AXP2101 所在的 I2C1 总线）。
+4. `c5_sdio_flash_if_needed()`：NVS 无指纹或指纹与内嵌镜像不符时，拉低 C5 GPIO28 并复位
    C5 进 SDIO 下载模式，以 1-bit / 10 MHz 逐段烧录并 MD5 校验；失败只警告并继续，
    然后把 GPIO28 释放为高、按正常模式复位 C5。
-3. 显式 `esp_hosted_init()`：复位 C5，在 Slot 1 上建立 SDIO 传输
+5. 显式 `esp_hosted_init()`：复位 C5，在 Slot 1 上建立 SDIO 传输
    （40 MHz **1-bit**，D1=IO15 作中断线），识别 Slave `esp32c5`。
-4. 启动远程 WiFi（STA），创建周期扫描任务。
-5. 在 Slot 0 上挂载 SD 卡（片内 LDO4 供电）并扫描文件；卸载时靠
+6. 启动远程 WiFi（STA）。Hosted 或 WiFi 启动失败时 `app_main` 直接返回，不复位重试，
+   此时屏幕/USB 副屏/外设测试任务仍在运行。
+7. 在 Slot 0 上挂载 SD 卡（片内 LDO4 供电）并扫描文件；卸载时靠
    `SDMMC_HOST_FLAG_DEINIT_ARG` 只释放 Slot 0，不影响 Slot 1 的 Hosted。
+8. 创建周期 WiFi 扫描任务（默认 30 s 一次）。
 
 ESP-Hosted 原有的自动构造初始化已在根 `CMakeLists.txt` 中关闭，由
 `main.c` 显式控制初始化顺序。
@@ -211,20 +233,27 @@ SDIO 链路最先就绪；SD 卡随后加入只动 Slot 0 的资源。运行期�
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
 $OutputEncoding = [System.Text.Encoding]::UTF8;
 $env:IDF_TOOLS_PATH = 'C:\Espressif';
-$env:IDF_PYTHON_ENV_PATH = 'C:\Espressif\python_env\idf5.5_py3.11_env';
-cmd /c "`"C:\Espressif\frameworks\esp-idf-v5.5.5\export.bat`" && idf.py build flash monitor"
+$env:IDF_PYTHON_ENV_PATH = 'C:\Espressif\python_env\idf6.1_py3.13_env';
+$env:IDF_COMPONENT_STORAGE_URL = 'https://components-file.espressif.cn';
+cmd /c "`"C:\Espressif\frameworks\esp-idf-v6.1\export.bat`" && idf.py build flash monitor"
 ```
 
-ESP-IDF v5.5.5 装在 `C:\Espressif\frameworks\esp-idf-v5.5.5`（官方发布包解压，工具链与
-v5.5.4 共用 `C:\Espressif`，Python 环境同为 `idf5.5_py3.11_env`）。`export.bat` 会优先拿 PATH
-里的系统 Python，所以上面必须显式给 `IDF_PYTHON_ENV_PATH`。
+ESP-IDF v6.1 装在 `C:\Espressif\frameworks\esp-idf-v6.1`，Python 环境为 `idf6.1_py3.13_env`；
+`.vscode/settings.json` 的 `idf.currentSetup` 也指向它。`export.bat` 会优先拿 PATH 里的系统 Python，
+所以上面必须显式给 `IDF_PYTHON_ENV_PATH`。
+
+旧的 v5.5.5（`esp-idf-v5.5.5` + `idf5.5_py3.11_env`）仍保留在本机，供其他尚未迁移到 6.1 的分支使用；
+本分支的 `sdkconfig` 已按 6.1 生成，不要再用 5.5.5 构建。
+
+量产或批量烧录请用 [tools/P4X_OneClick_Flasher](tools/P4X_OneClick_Flasher/README.md)：
+它从 `build/flasher_args.json` 打包固件，内置 esptool v5.4.0，并按串口日志做硬件验收。
 
 ### 构建环境注意（Windows）
 
 - **VS Code 扩展**：扩展把 `C:\Espressif\esp_idf.json` 里的 `version` 字段原样导出为 `ESP_IDF_VERSION`，
-  而 `esp_wifi_remote` 的 Kconfig 按它找 `Kconfig.idf_v$ESP_IDF_VERSION.in`，只认 `5.5` 这种 major.minor。
-  若写成 `5.5.5`，Wi-Fi Remote 配置整段消失（`CONFIG_WIFI_RMT_*` 未定义报错，且 `sdkconfig` 会被重写成
-  SPI/ESP32-H2）。保险做法：`.vscode/settings.json` 的 `idf.customExtraVars` 里加 `"ESP_IDF_VERSION": "5.5"`。
+  而 `esp_wifi_remote` 的 Kconfig 按它找 `idf_v$ESP_IDF_VERSION/Kconfig.*`，只认 `6.1` 这种 major.minor。
+  若写成 `6.1.0`，Wi-Fi Remote 配置整段消失（`CONFIG_WIFI_RMT_*` 未定义报错，且 `sdkconfig` 可能被重写成
+  错误目标）。保险做法：`.vscode/settings.json` 的 `idf.customExtraVars` 里加 `"ESP_IDF_VERSION": "6.1"`（当前已配置）。
 - **组件仓库镜像**：若 `idf.py build` 报 `Cannot establish a connection to the component registry`
   （`components-file.espressif.com` 不通），在构建前加
   `$env:IDF_COMPONENT_STORAGE_URL = 'https://components-file.espressif.cn'`。
@@ -283,6 +312,8 @@ IRQ 脚或缺上拉；若心跳报 `AXP_IRQ 仍为低但未收到 GPIO 中断`�
 ## 正常日志
 
 ```text
+🖥️ AXS15260D 6.2in屏幕初始化成功并开启背光
+🔌 USB 副屏服务已就绪（PC 识别扩展屏/HID触摸/MSC U盘）
 已释放 C5 BOOT/GPIO28
 Identified slave [esp32c5]
 Base transport is set-up, TRANSPORT_TX_ACTIVE
@@ -316,11 +347,19 @@ P4 Hosted WiFi 已启动，C5 已响应 Req_WifiStart
 
 ## 目录结构
 
-- `main/main.c`：Hosted 启动、WiFi 扫描、SD 卡挂载总流程。
+- `main/main.c`：启动总流程（外设测试、屏幕/USB 副屏、C5 首刷、Hosted、WiFi 扫描、SD 卡）。
 - `main/c5_sdio_flasher.c`：C5 SDIO 首刷（1-bit / 10 MHz，NVS 指纹判重）与 BOOT 脚释放。
 - `main/sd_scanner.c`：SD 卡 Slot 0 挂载与文件扫描（与 Slot 1 Hosted 共存）。
-- `main/sc7a20.c`：SC7A20 加速度计探测/配置/打印任务（I2C0）。
-- `main/pmu_axp2101.cpp`：AXP2101 只读状态 + 中断测试（I2C1，`components/XPowersLib`）。
+- `main/sc7a20.c`：SC7A20 加速度计探测/配置/打印与 SC7_INT 中断验收（I2C0）。
+- `main/pmu_axp2101.cpp`：AXP2101 只读状态 + AXP_IRQ 中断测试（I2C1，`components/XPowersLib`）。
+- `main/board_gpio_isr.c`：板级 GPIO ISR 服务统一安装（SC7A20、AXP2101、AXS15260 触摸共用）。
+- `main/es8389_sound.c`：ES8389 Codec 初始化与开机提示音。
+- `main/panel_select.h`：按 `CONFIG_APP_PANEL_*` 选择面板驱动与分辨率。
+- `main/axs15260_lcd.c`：AXS15260D 6.2 寸屏（默认，驱动在 `components/esp_lcd_axs15260`）。
+- `main/st7701_lcd.c`、`main/cst826_touch.c`：ST7701 2.8 寸圆屏与 CST826 触摸（可选）。
+- `main/usb_screen/`：USB 副屏（Vendor Bulk 显示 + HID 触摸 + MSC U 盘），见该目录 README。
 - `main/c5_firmware/`：内嵌的四段 C5 二进制（也用于 U14 UART 手动烧录）。
-- `main/idf_component.yml`：官方下载器、Hosted 和 WiFi Remote 组件版本。
+- `main/idf_component.yml`：官方下载器、Hosted、WiFi Remote、TinyUSB、Codec 组件版本。
+- `partitions.csv`：`factory` 6 MB（内嵌 C5 镜像）+ `assets` FAT 分区（USB 副屏 U 盘内容）。
 - `c5_hosted_slave/`：C5 ESP-Hosted-MCU Slave 2.12.9 完整源码工程。
+- `tools/P4X_OneClick_Flasher/`：Windows 一键烧录与日志硬件验收工具（.NET 8 WPF）。
