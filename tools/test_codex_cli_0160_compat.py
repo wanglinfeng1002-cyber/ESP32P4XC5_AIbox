@@ -229,6 +229,7 @@ class EffortLevelTest(IsolatedCodexHome):
         with self.assertRaises(ValueError):
             tail.set_codex_reasoning_effort("turbo", config)
 
+    @unittest.skipUnless(FIRMWARE_LINK.is_file(), "上位机单独部署时没有 ESP32 固件源码")
     def test_firmware_covers_every_id_and_desktop_label(self) -> None:
         table = self.firmware_table()
         for key in set(tail.CODEX_EFFORT_LEVELS) | {"persistent"} | set(tail.CODEX_EFFORT_LABEL_IDS):
@@ -239,6 +240,7 @@ class EffortLevelTest(IsolatedCodexHome):
             with self.subTest(label=label):
                 self.assertEqual(table[label], table[effort_id])
 
+    @unittest.skipUnless(FIRMWARE_LINK.is_file(), "上位机单独部署时没有 ESP32 固件源码")
     def test_top_three_levels_stay_distinct(self) -> None:
         table = self.firmware_table()
         levels = [table[key][1] for key in ("high", "xhigh", "max", "ultra")]
