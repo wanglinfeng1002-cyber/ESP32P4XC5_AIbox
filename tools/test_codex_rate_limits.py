@@ -192,12 +192,14 @@ class CodexRateLimitTest(unittest.TestCase):
             cfg = Path(tmp) / "config.toml"
             cfg.write_text('model = "gpt-5.6-sol"\n[features]\nmemories = true\n',
                            encoding="utf-8")
-            # 新版 Codex 第 5 档 id 是 ultra, 旧名 xhigh 作为别名写成 ultra
-            self.assertEqual(codex_tail.set_codex_reasoning_effort("xhigh", cfg), "ultra")
+            # CLI 0.160 起 xhigh / max / ultra 是三个独立档位, 原样写入, 不再合并成 ultra
+            self.assertEqual(codex_tail.set_codex_reasoning_effort("xhigh", cfg), "xhigh")
             lines = cfg.read_text(encoding="utf-8").splitlines()
             self.assertEqual(lines[0], 'model = "gpt-5.6-sol"')
-            self.assertEqual(lines[1], 'model_reasoning_effort = "ultra"')
+            self.assertEqual(lines[1], 'model_reasoning_effort = "xhigh"')
             self.assertEqual(lines[2], "[features]")
+            self.assertEqual(codex_tail.set_codex_reasoning_effort("Max", cfg), "max")
+            self.assertEqual(codex_tail.set_codex_reasoning_effort("ultra", cfg), "ultra")
 
     def test_restore_missing_top_level_key_removes_only_top_level_value(self) -> None:
         import tempfile

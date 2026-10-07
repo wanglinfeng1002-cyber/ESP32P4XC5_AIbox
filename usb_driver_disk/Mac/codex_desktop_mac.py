@@ -23,6 +23,8 @@ macOS 实测要点 (Codex Desktop 152.x, ChatGPT.app, bundle com.openai.codex, 2
   选择器打开期间自身改名 "Select effort"。五档 (gpt-6-astra 实测, config=high 时停在第 3 项,
   按钮短标签 高): 轻度=low, 标准=medium, 深度=high, 极高=xhigh, Ultra=ultra; 与 Windows
   版按 minimal 起算的假设差一档, 这里按实测顺序 EFFORT_SLOTS 定位并用档位文案复核。
+  Desktop 26.930 起为六档, 极高与 Ultra 之间新增 Max (文案取自安装包 zh-CN 资源,
+  中/高 取代了旧的 标准/深度, 两套文案都收录)。
   Desktop 改选择器不会回写 config.toml。
 - 动作: AXPress 代替鼠标点击 (不抢前台、不动鼠标); 方向键/ESC 通过 CGEventPostToPid
   只发给 Codex 进程, 不影响当前前台应用。
@@ -46,17 +48,23 @@ import time
 
 LOG = logging.getLogger("codex_desktop_mac")
 
-# 菜单五档的实际顺序 (第 N 项 -> id); 上位机/固件把 xhigh 与 ultra 都显示为 Ultra
-EFFORT_SLOTS = ("low", "medium", "high", "xhigh", "ultra")
+# 菜单档位的实际顺序 (第 N 项 -> id)。Desktop 26.930 主力模型为六档, Max 位于极高与
+# Ultra 之间; 档位少的模型 (如 gpt-6-luna 无 Ultra) 是同一顺序的前缀, 下标仍然对齐。
+EFFORT_SLOTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 EFFORT_ORDER = EFFORT_SLOTS  # 与 Windows 后端同名导出, 供上层/测试引用
-EFFORT_ALIASES = {"minimal": "low", "max": "ultra"}
-# 档位文案 -> id, 用于复核方向键真的停在目标档
+# 菜单不提供 minimal 时就近落到最低一档
+EFFORT_ALIASES = {"minimal": "low"}
+# 档位文案 -> id, 用于复核方向键真的停在目标档; 与 codex_tail.CODEX_EFFORT_LABEL_IDS 一致
 EFFORT_LABEL_IDS = {
-    "轻度": "low", "低": "low", "最低": "low",
-    "标准": "medium", "中": "medium",
-    "深度": "high", "高": "high",
+    "无": "none",
+    "极低": "minimal", "最低": "minimal",
+    "轻度": "low", "低": "low",
+    "中": "medium", "标准": "medium",
+    "高": "high", "深度": "high",
     "极高": "xhigh",
+    "Max": "max",
     "Ultra": "ultra", "超高": "ultra",
+    "持续": "persistent",
 }
 EFFORT_LABELS = tuple(EFFORT_LABEL_IDS)
 # 空态 "选择强度", 或 "<模型名若干词> <档位文案>"; 模型名不限定格式

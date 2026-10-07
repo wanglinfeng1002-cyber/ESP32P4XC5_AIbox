@@ -1,7 +1,8 @@
 """Codex Desktop (Windows) 选择器自动化: 用 UI Automation 改推理强度与倍速。
 
 Desktop 启动后只读一次 config.toml, 不监视外部改动; 屏幕上的切换要真正作用到
-正在开的窗口, 只能操作它自己的选择器。实测要点 (Codex Desktop 26.8):
+正在开的窗口, 只能操作它自己的选择器。实测要点 (Codex Desktop 26.8; 26.930 已从
+安装包 zh-CN 资源核对锚点文案未变, 档位增加 Max 共六档):
 
 - 主窗口标题 "ChatGPT", 类名 Chrome_WidgetWin_1, 进程 ChatGPT.exe。
 - Chromium 默认不开无障碍树 (UIA 只看到 7 个 Pane); 对根 IAccessible 做一次
@@ -27,9 +28,17 @@ import time
 
 LOG = logging.getLogger("codex_desktop_ui")
 
-# 按钮可访问名要么是 "选择强度"，要么以版本号开头、档位文案结尾；模型名
-# 可能由多个单词组成（例如 "5.3 Codex Spark 极高"），不能按固定三段解析。
-PICKER_NAME_RE = re.compile(r"^(?:选择强度|Select effort|选择模型|Select model|(?:GPT-)?\d+(?:\.\d+)?(?:\s+\S+)+\s+(?:轻度|标准|深度|极高|Ultra|最低|低|中|高))$")
+# 档位文案取自 Desktop 26.930 的 zh-CN 资源 (composer.mode.local.reasoning.*.label):
+# 极低/轻度/中/高/极高/Max/Ultra/持续/无；另保留 26.8 的旧文案。与 codex_tail.CODEX_EFFORT_LABEL_IDS
+# 保持一致 (test_codex_controls 校验)。
+EFFORT_LABELS = ("无", "极低", "最低", "轻度", "低", "中", "标准", "高", "深度",
+                 "极高", "Max", "Ultra", "超高", "持续")
+# 按钮可访问名要么是 "选择强度"，要么是 "<模型名> <档位文案>"。模型名可能多词
+# ("5.3 Codex Spark 极高") 或带连字符 ("GPT-5.6-Sol 中")，只要求首词含字母或数字，
+# 避免把以 " 高" 结尾的普通中文按钮误认成选择器。
+PICKER_NAME_RE = re.compile(
+    r"^(?:选择强度|Select effort|选择模型|Select model|"
+    r"(?=\S*[A-Za-z0-9]).+\s(?:" + "|".join(map(re.escape, EFFORT_LABELS)) + r"))$")
 POSITION_RE = re.compile(r"(.+?)，第 (\d+) 项，共 (\d+) 项")
 # 当前 Desktop 会混用英文菜单名与中文条目，兼容两种无障碍名称。
 MENU_NAMES = ("选择强度", "Select effort", "选择模型", "Select model")

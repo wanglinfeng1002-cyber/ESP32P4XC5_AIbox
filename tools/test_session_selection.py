@@ -16,13 +16,19 @@ class SessionSelectionTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.root_patch = patch.object(tail, 'SESS_ROOT', self.root)
         self.root_patch.start()
+        # 不读本机真实的 state_5.sqlite, 否则线程活动时间会干扰排序
+        self.db_patch = patch.object(tail, 'STATE_DB', self.root / 'state_5.sqlite')
+        self.db_patch.start()
         tail._LATEST_SESSION_CACHE = None
+        tail._SESSION_ACTIVITY_CACHE = None
         tail._RECENT_SESSIONS_CACHE.clear()
         tail._SESSION_META_CACHE.clear()
 
     def tearDown(self):
+        self.db_patch.stop()
         self.root_patch.stop()
         tail._LATEST_SESSION_CACHE = None
+        tail._SESSION_ACTIVITY_CACHE = None
         tail._RECENT_SESSIONS_CACHE.clear()
         tail._SESSION_META_CACHE.clear()
         self.directory.cleanup()

@@ -448,18 +448,40 @@ static void update_usage(const ui_event_t *ev) {
              ev->plan && ev->plan[0] ? ev->plan : "--");
 }
 
-/* 推理强度统一成短标签, 免得 "medium" 把 88px 的 label 挤成省略号。 */
+/* 推理强度: 档位 id (session_status) 或 Desktop 选择器文案 (control_state) -> 屏幕短标签
+ * 与额度条能量档。文案取自 Codex Desktop 26.930 安装包 zh-CN 资源, 同时兼容 26.8 的
+ * 旧文案 (最低/标准/深度/超高)。CLI 0.160 起 xhigh、max、ultra 是三个独立档位,
+ * 不能再合并显示成 Ultra。短标签避免 "medium" 把 88px 的 label 挤成省略号。 */
+typedef struct {
+    const char *key;
+    const char *label;
+    int level;   /* 0..CODEX_QUOTA_BAR_ENERGY_MAX, 仅影响动效 */
+} effort_entry_t;
+
+static const effort_entry_t EFFORT_TABLE[] = {
+    {"none", "无", 0},          {"无", "无", 0},
+    {"minimal", "极低", 0},     {"极低", "极低", 0},   {"最低", "极低", 0},
+    {"low", "轻度", 1},         {"轻度", "轻度", 1},   {"低", "轻度", 1},
+    {"medium", "中", 2},        {"中", "中", 2},       {"标准", "中", 2},
+    {"high", "高", 3},          {"高", "高", 3},       {"深度", "高", 3},
+    {"persistent", "持续", 3},  {"持续", "持续", 3},
+    {"xhigh", "极高", 4},       {"极高", "极高", 4},
+    {"max", "Max", 5},          {"Max", "Max", 5},
+    {"ultra", "Ultra", 6},      {"Ultra", "Ultra", 6}, {"超高", "Ultra", 6},
+};
+
+static const effort_entry_t *find_effort(const char *effort) {
+    if (!effort || !effort[0]) return NULL;
+    for (size_t i = 0; i < sizeof(EFFORT_TABLE) / sizeof(EFFORT_TABLE[0]); ++i) {
+        if (strcmp(effort, EFFORT_TABLE[i].key) == 0) return &EFFORT_TABLE[i];
+    }
+    return NULL;
+}
+
 static const char *effort_label(const char *effort) {
     if (!effort || !effort[0]) return "--";
-    if (strcmp(effort, "minimal") == 0) return "最低";
-    if (strcmp(effort, "low") == 0) return "低";
-    if (strcmp(effort, "medium") == 0) return "中";
-    if (strcmp(effort, "high") == 0) return "高";
-    if (strcmp(effort, "xhigh") == 0 || strcmp(effort, "ultra") == 0 ||
-        strcmp(effort, "max") == 0) {
-        return "Ultra";
-    }
-    return effort;
+    const effort_entry_t *entry = find_effort(effort);
+    return entry ? entry->label : effort;
 }
 
 /* 底部仅展示桌面当前任务经确认的选择器状态。 */
@@ -469,17 +491,8 @@ static const char *preferred_effort(void) {
 
 /* 动效映射只影响视觉，不用于推断或发送 Desktop 的控制档位。 */
 static int energy_level(void) {
-    static const char *const ORDER[] = {"minimal", "low", "medium", "high", "xhigh"};
-    const char *effort = preferred_effort();
-    if (strcmp(effort, "Ultra") == 0 || strcmp(effort, "ultra") == 0 ||
-        strcmp(effort, "max") == 0 || strcmp(effort, "极高") == 0) return 4;
-    if (strcmp(effort, "高") == 0 || strcmp(effort, "深度") == 0) return 3;
-    if (strcmp(effort, "中") == 0 || strcmp(effort, "标准") == 0) return 2;
-    if (strcmp(effort, "低") == 0) return 1;
-    for (int i = 0; i < 5; ++i) {
-        if (strcmp(effort, ORDER[i]) == 0) return i;
-    }
-    return 0;
+    const effort_entry_t *entry = find_effort(preferred_effort());
+    return entry ? entry->level : 0;
 }
 
 /* 额度条动效 = 能量档位 (强度) + 倍速: 强度越高越快, Ultra 狂暴配色。 */
@@ -500,7 +513,7 @@ static void refresh_fast_label(void) {
                          s_control_ready && (s_fast_known || s_fast_pending) ? LV_OPA_COVER : LV_OPA_40, 0);
 }
 
-/* 强度标签只显示档位本身 (最低/低/中/高/Ultra), 待定时加省略号。 */
+/* 强度标签只显示档位本身 (极低/轻度/中/高/极高/Max/Ultra), 待定时加省略号。 */
 static void refresh_effort_label(void) {
     if (!s_ui.session_effort_label) return;
     lv_label_set_text_fmt(s_ui.session_effort_label, "%s%s",

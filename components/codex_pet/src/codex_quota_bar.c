@@ -10,21 +10,22 @@
 #define QBAR_BOOST_SWEEP_DELAY_MS 1400
 #define QBAR_DOT_COUNT 3
 #define QBAR_DOT_SIZE 4
-#define QBAR_ENERGY_MAX 4
+#define QBAR_ENERGY_MAX CODEX_QUOTA_BAR_ENERGY_MAX
 
 typedef struct {
     lv_obj_t *shine;
     lv_obj_t *dots[QBAR_DOT_COUNT];
     int32_t fill_w;
     int value;
-    int level;   /* 0 静态, 1..4 越高越快, 4 = 狂暴配色 */
+    int level;   /* 0 静态, 1..6 越高越快, 6 (Ultra) = 狂暴配色 */
     bool fast;
 } qbar_ctx_t;
 
 static const uint32_t DOT_PERIOD_MS[QBAR_DOT_COUNT] = {2600, 3400, 4300};
 static const int32_t DOT_Y[QBAR_DOT_COUNT] = {2, QBAR_H - QBAR_DOT_SIZE - 2, 4};
-/* 各档速度系数 (千分比): 时长 = 基准 × 系数 / 1000。0 表示不做常驻动效。 */
-static const uint16_t LEVEL_SPEED_PERMILLE[QBAR_ENERGY_MAX + 1] = {0, 1600, 1000, 650, 380};
+/* 各档速度系数 (千分比): 时长 = 基准 × 系数 / 1000。0 表示不做常驻动效。
+ * 前四档沿用原值; 极高/Max/Ultra 依次加快, Ultra 保持原最高档 380 的观感再快一点。 */
+static const uint16_t LEVEL_SPEED_PERMILLE[QBAR_ENERGY_MAX + 1] = {0, 1600, 1000, 650, 480, 380, 300};
 
 static uint32_t scaled_ms(const qbar_ctx_t *ctx, uint32_t base_ms) {
     uint32_t permille = LEVEL_SPEED_PERMILLE[ctx->level < 0 ? 0 :

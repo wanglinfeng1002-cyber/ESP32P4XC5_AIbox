@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import codex_desktop_ui
 import codex_host_ui
+import codex_tail
 
 
 class DesktopControlTest(unittest.TestCase):
@@ -57,6 +58,21 @@ class DesktopControlTest(unittest.TestCase):
         self.assertIsNotNone(
             codex_desktop_ui.PICKER_NAME_RE.match("5.3 Codex Spark 极高"))
         self.assertIsNone(codex_desktop_ui.PICKER_NAME_RE.match("普通按钮"))
+
+    def test_picker_name_accepts_desktop_26_930_labels(self) -> None:
+        """26.930: 模型名带连字符, 新增 Max 档, 中/高 取代 标准/深度。"""
+        for name in ("GPT-5.6-Sol 中", "GPT-5.6-Sol Max", "GPT-6.1-Sol Ultra",
+                     "GPT-6-Luna 极高", "GPT-5.5 高", "GPT-6.1-Sol 极低"):
+            with self.subTest(name=name):
+                self.assertIsNotNone(codex_desktop_ui.PICKER_NAME_RE.match(name))
+        # 普通中文按钮即使以档位字结尾也不能被当成选择器
+        for name in ("提交或推送", "优先级 高", "聊天操作", "GPT-5.6-Sol"):
+            with self.subTest(name=name):
+                self.assertIsNone(codex_desktop_ui.PICKER_NAME_RE.match(name))
+
+    def test_effort_labels_cover_shared_definition(self) -> None:
+        self.assertEqual(set(codex_desktop_ui.EFFORT_LABELS),
+                         set(codex_tail.CODEX_EFFORT_LABEL_IDS))
 
     @unittest.skipUnless(sys.platform.startswith("win"), "pywinauto 只在 Windows 安装")
     def test_desktop_automation_dependency_is_available_on_windows(self) -> None:

@@ -5,10 +5,12 @@
     python tools/codex_tail.py --port COM7
 
 会话路径: %USERPROFILE%\\.codex\\sessions\\YYYY\\MM\\DD\\rollout-*.jsonl
-自动按 rollout 文件名时间选择最新会话, 检测到新文件就切换.
+当前会话优先按 state_5.sqlite 的 threads.updated_at 选择 (Windows 上 Codex 持续写入时
+rollout 的 mtime 不刷新), 读不到数据库时退回文件 mtime + 文件名时间.
 
 支持的事件 → P4 端协议:
     user_message    → {type: user_message, text} 只更新宠物任务卡
+                      (CLI 0.160 起来自 event_msg.item_completed / UserMessage)
     reasoning       → {type: reasoning, text}      只更新宠物任务卡
     function_call   → {type: function_call, text}  只更新宠物任务卡
     tool_result     → {type: tool_result, text}    只更新宠物任务卡
@@ -22,7 +24,9 @@
                       primary_percent 为账号级短窗口(Plus 的 5 小时)剩余, 无则 -1,
                       primary_window_minutes 为短窗口时长(分钟), 板端据此命名该行,
                       plan 为订阅类型 planType (plus/pro/prolite/...), 未知为空串
-    turn_context    → {type: session_status, model, effort, tps_tenths, fast, config_effort}
+    turn_context / thread_settings_applied
+                    → {type: session_status, model, effort, tps_tenths, fast, config_effort}
+                      effort 为档位 id: none/minimal/low/medium/high/xhigh/max/ultra
                       tps_tenths = 输出 token/秒 ×10 取整, 负值 = 未知
                       fast = config.toml service_tier == "priority" (Desktop 倍速开关)
                       config_effort = config.toml model_reasoning_effort (Desktop 选择器默认值)
@@ -88,6 +92,9 @@ ROOT = _resource_root()
 SESS_ROOT = CODEX_HOME / "sessions"
 STATE_DB = CODEX_HOME / "state_5.sqlite"
 CODEX_CONFIG = CODEX_HOME / "config.toml"
+CODEX_GLOBAL_STATE = CODEX_HOME / ".codex-global-state.json"
+# Desktop 26.9x 起把本地自定义宠物迁到云端, config 只留 pet_<hex>; 迁移表记在全局状态里
+CLOUD_PET_MIGRATION_KEY = "migrated-cloud-pet-ids-v1"
 CODEX_USB_VID = 0x303A
 CODEX_USB_PID = 0x4001
 PROTOCOL_VERSION = 5
@@ -129,7 +136,9 @@ PROJECT_COLORS = [
 _SESSION_META_CACHE: dict[str, dict] = {}
 _RECENT_SESSIONS_CACHE: dict[tuple[int, int], tuple[float, list[Path]]] = {}
 _LATEST_SESSION_CACHE: tuple[float, Path | None] | None = None
-_SELECTED_AVATAR_CACHE: tuple[int | None, str | None] | None = None
+_SESSION_ACTIVITY_CACHE: tuple[float, dict[str, float]] | None = None
+_SELECTED_AVATAR_CACHE: tuple[tuple | None, str | None] | None = None
+_CLOUD_PET_ALIAS_CACHE: tuple[int, dict[str, str]] | None = None
 _CUMULATIVE_TOKENS_CACHE: tuple[float, int] | None = None
 _ACCOUNT_RATE_LIMIT_CACHE: tuple[float, dict | None] | None = None
 _RATE_LIMIT_BACKGROUND = False
@@ -140,6 +149,7 @@ _UNAVAILABLE_AVATAR_WARNED: set[str] = set()
 SESSION_META_SCAN_LINES = 200
 SESSION_META_CACHE_LIMIT = 128
 SESSION_SCAN_CACHE_SECONDS = 3.0
+SESSION_ACTIVITY_ROW_LIMIT = 256
 CUMULATIVE_TOKENS_CACHE_SECONDS = 10.0
 ACCOUNT_RATE_LIMIT_CACHE_SECONDS = 60.0
 CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60
@@ -363,9 +373,24 @@ def find_nested_key(data: Any, key: str) -> Any:
     return None
 
 
-# 新版 Codex 第 5 档 id 为 ultra (turn_context 实测), 旧版为 xhigh; 写入时统一用 ultra
-CODEX_EFFORT_LEVELS = ("minimal", "low", "medium", "high", "ultra")
-CODEX_EFFORT_ALIASES = {"xhigh": "ultra", "max": "ultra"}
+# Codex Desktop 26.930 / CLI 0.160 的 models_cache.json: 主力模型支持
+# low/medium/high/xhigh/max/ultra 六档, xhigh、max、ultra 是三个不同档位, 不能合并。
+# none/minimal 仍是合法 id (Desktop 文案 "无"/"极低"), 当前模型列表里未出现。
+CODEX_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+CODEX_EFFORT_ALIASES: dict[str, str] = {}
+# Desktop zh-CN 文案 (app.asar 中 composer.mode.local.reasoning.*.label) -> 档位 id;
+# 同时收录 26.8 时代的旧文案 (最低/标准/深度/超高), 便于新旧版本 Desktop 共存。
+CODEX_EFFORT_LABEL_IDS = {
+    "无": "none",
+    "极低": "minimal", "最低": "minimal",
+    "轻度": "low", "低": "low",
+    "中": "medium", "标准": "medium",
+    "高": "high", "深度": "high",
+    "极高": "xhigh",
+    "Max": "max",
+    "Ultra": "ultra", "超高": "ultra",
+    "持续": "persistent",
+}
 # Desktop 的"倍速"开关写入 config.toml 的值; 关闭时写回 default。
 CODEX_FAST_SERVICE_TIER = "priority"
 CODEX_DEFAULT_SERVICE_TIER = "default"
@@ -510,15 +535,60 @@ def set_codex_reasoning_effort(effort: str, path: Path | None = None) -> str:
     return normalized
 
 
+def cloud_pet_aliases() -> dict[str, str]:
+    """云端宠物 ID -> 迁移前的本地形象 ID, 例如 pet_6abc… -> custom:doraemon。
+
+    迁移表位于 electron-persisted-atom-state 之下 (26.930 实测), 按账号分组:
+    {"[账号ID, 用户ID]": {"custom:doraemon": "pet_6abc…"}}。按键名递归查找,
+    不依赖嵌套层级。全局状态文件约 1 MiB, 只在 mtime 变化时重新解析。"""
+    global _CLOUD_PET_ALIAS_CACHE
+    try:
+        signature = CODEX_GLOBAL_STATE.stat().st_mtime_ns
+    except OSError:
+        return {}
+    if _CLOUD_PET_ALIAS_CACHE and _CLOUD_PET_ALIAS_CACHE[0] == signature:
+        return _CLOUD_PET_ALIAS_CACHE[1]
+    aliases: dict[str, str] = {}
+    try:
+        data = json.loads(CODEX_GLOBAL_STATE.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        data = None
+    migrated = find_nested_key(data, CLOUD_PET_MIGRATION_KEY)
+    if isinstance(migrated, dict):
+        for per_account in migrated.values():
+            if not isinstance(per_account, dict):
+                continue
+            for local_id, cloud_id in per_account.items():
+                if isinstance(local_id, str) and isinstance(cloud_id, str) and cloud_id.strip():
+                    aliases[cloud_id.strip().lower()] = local_id
+    _CLOUD_PET_ALIAS_CACHE = (signature, aliases)
+    return aliases
+
+
+def resolve_codex_avatar_id(avatar_id: str | None) -> str | None:
+    """把 config 里的云端宠物 ID 还原成本地形象 ID; 必须在 normalize 之前调用,
+    normalize 会把 pet_ 改写成 pet-。没有迁移记录的云端宠物原样返回。"""
+    if not avatar_id:
+        return avatar_id
+    return cloud_pet_aliases().get(avatar_id.strip().lower(), avatar_id)
+
+
+def _file_signature(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def selected_avatar_from_codex_config() -> str | None:
     """读取 Codex 客户端当前选择的宠物形象."""
     global _SELECTED_AVATAR_CACHE
-    try:
-        stat = CODEX_CONFIG.stat()
-        signature = stat.st_mtime_ns
-    except OSError:
+    config_signature = _file_signature(CODEX_CONFIG)
+    if config_signature is None:
         _SELECTED_AVATAR_CACHE = (None, None)
         return None
+    # 迁移表可能晚于 config 写入, 两个文件任一变化都要重新解析
+    signature = (config_signature, _file_signature(CODEX_GLOBAL_STATE))
     if _SELECTED_AVATAR_CACHE and _SELECTED_AVATAR_CACHE[0] == signature:
         return _SELECTED_AVATAR_CACHE[1]
 
@@ -528,7 +598,7 @@ def selected_avatar_from_codex_config() -> str | None:
                 text_for_toml = CODEX_CONFIG.read_text(encoding="utf-8-sig")
                 value = find_nested_key(tomllib.loads(text_for_toml), "selected-avatar-id")
                 if isinstance(value, str):
-                    avatar = normalize_avatar_id(value)
+                    avatar = normalize_avatar_id(resolve_codex_avatar_id(value))
                     _SELECTED_AVATAR_CACHE = (signature, avatar)
                     return avatar
             except tomllib.TOMLDecodeError:
@@ -542,7 +612,7 @@ def selected_avatar_from_codex_config() -> str | None:
     if not match:
         _SELECTED_AVATAR_CACHE = (signature, None)
         return None
-    avatar = normalize_avatar_id(match.group(1))
+    avatar = normalize_avatar_id(resolve_codex_avatar_id(match.group(1)))
     _SELECTED_AVATAR_CACHE = (signature, avatar)
     return avatar
 
@@ -717,11 +787,8 @@ def recent_session_files(limit: int = 6, max_age_seconds: int = 12 * 60 * 60) ->
     now = time.time()
     cands = []
     for path in SESS_ROOT.glob("**/rollout-*.jsonl"):
-        try:
-            if now - path.stat().st_mtime <= max_age_seconds:
-                cands.append(path)
-        except FileNotFoundError:
-            continue
+        if now - session_last_activity(path) <= max_age_seconds:
+            cands.append(path)
     cands.sort(key=session_sort_key, reverse=True)
     result = []
     for path in cands:
@@ -733,15 +800,72 @@ def recent_session_files(limit: int = 6, max_age_seconds: int = 12 * 60 * 60) ->
     return list(result)
 
 
-def session_sort_key(path: Path) -> tuple[float, str]:
+def _session_path_key(path: str | Path) -> str:
+    text = str(path)
+    if text.startswith("\\\\?\\"):
+        text = text[4:]
+    return os.path.normcase(os.path.abspath(text))
+
+
+def _epoch_seconds(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    # 兼容毫秒时间戳: 2001 年以后的秒级时间戳不会超过 1e11
+    return number / 1000.0 if number > 1e11 else number
+
+
+def session_activity_times() -> dict[str, float]:
+    """state_5.sqlite 中各线程 rollout 的最后活动时间 (秒), 键为规范化后的文件路径。
+
+    Windows 上 Codex 一直持有 rollout 句柄追加写入, 文件 mtime 可能停留在打开时刻
+    (实测线程 10:52 仍在写, mtime 停在 07:44), 只按 mtime 会选错当前会话。
+    数据库不可用时返回空表, 调用方退回 mtime。"""
+    global _SESSION_ACTIVITY_CACHE
+    now = time.monotonic()
+    if (_SESSION_ACTIVITY_CACHE and
+            now - _SESSION_ACTIVITY_CACHE[0] < SESSION_SCAN_CACHE_SECONDS):
+        return _SESSION_ACTIVITY_CACHE[1]
+    times: dict[str, float] = {}
+    if STATE_DB.exists():
+        try:
+            con = sqlite3.connect(f"file:{STATE_DB.as_posix()}?mode=ro", uri=True, timeout=0.2)
+            try:
+                columns = {row[1] for row in con.execute("PRAGMA table_info(threads)")}
+                if {"rollout_path", "updated_at"} <= columns:
+                    rows = con.execute(
+                        "SELECT rollout_path, updated_at FROM threads "
+                        "WHERE rollout_path IS NOT NULL AND rollout_path != '' "
+                        "ORDER BY updated_at DESC LIMIT ?",
+                        (SESSION_ACTIVITY_ROW_LIMIT,)).fetchall()
+                    for rollout_path, updated_at in rows:
+                        stamp = _epoch_seconds(updated_at)
+                        if stamp > 0:
+                            times[_session_path_key(rollout_path)] = stamp
+            finally:
+                con.close()
+        except sqlite3.Error as exc:
+            LOG.debug("读取会话活动时间失败, 退回文件 mtime: %s", exc)
+    _SESSION_ACTIVITY_CACHE = (now, times)
+    return times
+
+
+def session_last_activity(path: Path) -> float:
+    """会话最后活动时间: 文件 mtime 与数据库 updated_at 取较新者, 新建线程尚未入库也不会漏掉。"""
     try:
         mtime = path.stat().st_mtime
     except FileNotFoundError:
         mtime = 0.0
+    return max(mtime, session_activity_times().get(_session_path_key(path), 0.0))
+
+
+def session_sort_key(path: Path) -> tuple[float, str]:
+    activity = session_last_activity(path)
     match = SESSION_NAME_RE.match(path.name)
     if match:
-        return mtime, match.group(1)
-    return mtime, ""
+        return activity, match.group(1)
+    return activity, ""
 
 
 def recent_start_offset(path: Path, max_bytes: int = SESSION_BACKFILL_BYTES) -> int:
@@ -1570,6 +1694,22 @@ class SessionStatusTracker:
             changed = True
         return changed
 
+    def _observe_thread_settings(self, raw: dict) -> bool:
+        """CLI 0.160 起切换模型/强度会立即写 thread_settings_applied, 不必等下一轮 turn_context。"""
+        settings = (raw.get("payload") or {}).get("thread_settings") or {}
+        mode_settings = (settings.get("collaboration_mode") or {}).get("settings") or {}
+        model = str(settings.get("model") or mode_settings.get("model") or "")
+        effort = str(settings.get("reasoning_effort") or
+                     mode_settings.get("reasoning_effort") or "")
+        changed = False
+        if model and model != self.model:
+            self.model = model
+            changed = True
+        if effort and effort != self.effort:
+            self.effort = effort
+            changed = True
+        return changed
+
     def _observe_token_count(self, raw: dict) -> bool:
         payload = raw.get("payload") or {}
         info = payload.get("info")
@@ -1615,10 +1755,12 @@ class SessionStatusTracker:
         if not isinstance(raw, dict):
             return None
         kind = raw.get("type")
+        payload_type = (raw.get("payload") or {}).get("type") if kind == "event_msg" else None
         if kind == "turn_context":
             changed = self._observe_turn_context(raw)
-        elif (kind == "event_msg" and
-              (raw.get("payload") or {}).get("type") == "token_count"):
+        elif payload_type == "thread_settings_applied":
+            changed = self._observe_thread_settings(raw)
+        elif payload_type == "token_count":
             changed = self._observe_token_count(raw)
         else:
             return None
@@ -1716,6 +1858,17 @@ def seed_session_status(path: Path | None,
         event_id=f"session-status-{stable_hash(str(path)):08x}")
 
 
+def item_content_text(item: dict) -> str:
+    """拼接 item.content 中的文本段; 新格式类型名大小写不一 (text / Text)。"""
+    parts = []
+    for part in item.get("content") or []:
+        if isinstance(part, dict) and str(part.get("type") or "").lower() == "text":
+            text = part.get("text")
+            if isinstance(text, str) and text.strip():
+                parts.append(text)
+    return "\n".join(parts)
+
+
 def parse_event(raw: dict, project_meta: dict | None = None) -> dict | None:
     """从 codex 一行 → 我们的协议. 返回 None 表示忽略."""
     if raw.get("type") != "event_msg":
@@ -1725,6 +1878,22 @@ def parse_event(raw: dict, project_meta: dict | None = None) -> dict | None:
     event_time = event_time_label(raw)
     if t == "user_message":
         text = task_title(payload.get("message") or "")
+        return with_project({
+            "type": "user_message",
+            "text": text,
+            "time": event_time,
+            "event_id": event_id_label(raw),
+        }, project_meta)
+    if t == "item_completed":
+        # CLI 0.160 起不再写 event_msg.user_message, 用户输入改由 item_completed/UserMessage
+        # 承载。response_item 里 role=user 的消息混有 environment_context、IDE/浏览器上下文
+        # 等注入内容, 不能拿来当用户提问。AgentMessage 已由 response_item.message 推送, 这里忽略。
+        item = payload.get("item") or {}
+        if str(item.get("type") or "").lower() != "usermessage":
+            return None
+        text = task_title(item_content_text(item))
+        if not text:
+            return None
         return with_project({
             "type": "user_message",
             "text": text,

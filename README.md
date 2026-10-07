@@ -170,7 +170,7 @@ Windows 上位机通过 UI Automation 操作选择器，按窗口、项目、任
 
 **应答语义**：底部只接受与在途请求编号及原上下文匹配的 `control_result`，旧版 `effort_set` / `fast_set` 不再改变底部状态。上位机拒绝旧版设置命令并提示更新固件，避免不带上下文的操作修改错误任务。
 
-**macOS**：`tools/codex_desktop_mac.py` 用 Accessibility API 实现与 Windows 对等的接口（`available / DesktopPicker / apply_dictation / diagnose / access_hint`），上位机按平台由 `desktop_backend()` 选择后端。已在 Codex Desktop 152.x（`ChatGPT.app`，bundle `com.openai.codex`）上核对控件树：Chromium 默认只暴露两个 `AXMenuBar`，给应用元素设 `AXManualAccessibility` / `AXEnhancedUserInterface` 后才出现 `AXWindow → AXWebArea`，判定就绪必须看到窗口和网页区域而不能数节点总数（菜单栏本身就有两百多项）；主窗口在其它桌面空间或被最小化时 `AXWindows` 为空，后端明确报"窗口不可访问"。选择器是输入框右下的 `AXPopUpButton`，标题为 `<模型名> <档位>`（如 `GPT-6 Astra 高`，模型名不限定格式，空态为 `选择强度`）；听写按钮 `AXButton "听写" / "停止听写" / "转录并发送"` 与 Windows 同名。菜单实测为 `AXGroup "Select effort"`（英文 aria-label）内的 `AXMenuItem "强度"`、带 `AXValue` 的 `AXMenuItem "启用快速模式/启用标准模式"` 倍速开关和 `AXStaticText "<模型> <档位>，第 N 项，共 5 项。"`，名字全在 `AXDescription` 上，所以按名字而非角色匹配，搜索范围限定在窗口内以跳过菜单栏。五档顺序按真机实测为 `EFFORT_SLOTS = (low, medium, high, xhigh, ultra)`，文案 轻度/标准/深度/极高/Ultra，config 为 high 时选择器停在第 3 项、按钮短标签为"高"；到达目标项后再用文案复核。这与 Windows 后端按 minimal 起算的 `EFFORT_ORDER` 差一档，Windows 侧尚未用同样方法实测。Desktop 改选择器不回写 config.toml，所以上位机写 config 与驱动选择器两步都要做。在 gpt-6-astra 上实测：切 中/Ultra/高 各 2~3 秒，倍速开关和听写开始/取消均成功。用 `AXPress` 代替鼠标点击，方向键/ESC 通过 `CGEventPostToPid` 只发给 Codex 进程（不抢前台、不动鼠标）。前置条件是授予"辅助功能"权限：TCC 按解释器真实路径记账，`venv/bin/python` 是符号链接，要放行的是 `accessibility_target_path()` 解析出的 Homebrew/python.org 可执行文件；`python3 codex_desktop_mac.py grant` 会打开设置页并在 Finder 里选中该文件，`trust` 查看状态，系统提示框每个进程只弹一次。未授权时后端返回失败并通过 `access_hint()` 让上位机日志写明原因（每分钟最多一次）。诊断命令：`read` 分步自检、`dump` 导出窗口控件树、`menu` 打开选择器菜单并导出新增节点。依赖 `pyobjc-framework-Cocoa/ApplicationServices/Quartz`（requirements-host.txt 的 darwin 条件），U 盘 `Mac/install.command` 会一并复制、安装、清理旧模块并在结尾检查授权状态。
+**macOS**：`tools/codex_desktop_mac.py` 用 Accessibility API 实现与 Windows 对等的接口（`available / DesktopPicker / apply_dictation / diagnose / access_hint`），上位机按平台由 `desktop_backend()` 选择后端。已在 Codex Desktop 152.x（`ChatGPT.app`，bundle `com.openai.codex`）上核对控件树：Chromium 默认只暴露两个 `AXMenuBar`，给应用元素设 `AXManualAccessibility` / `AXEnhancedUserInterface` 后才出现 `AXWindow → AXWebArea`，判定就绪必须看到窗口和网页区域而不能数节点总数（菜单栏本身就有两百多项）；主窗口在其它桌面空间或被最小化时 `AXWindows` 为空，后端明确报"窗口不可访问"。选择器是输入框右下的 `AXPopUpButton`，标题为 `<模型名> <档位>`（如 `GPT-6 Astra 高`，模型名不限定格式，空态为 `选择强度`）；听写按钮 `AXButton "听写" / "停止听写" / "转录并发送"` 与 Windows 同名。菜单实测为 `AXGroup "Select effort"`（英文 aria-label）内的 `AXMenuItem "强度"`、带 `AXValue` 的 `AXMenuItem "启用快速模式/启用标准模式"` 倍速开关和 `AXStaticText "<模型> <档位>，第 N 项，共 5 项。"`，名字全在 `AXDescription` 上，所以按名字而非角色匹配，搜索范围限定在窗口内以跳过菜单栏。26.8 时按真机实测为五档 轻度/标准/深度/极高/Ultra，config 为 high 时选择器停在第 3 项、按钮短标签为"高"；Desktop 26.930 在极高与 Ultra 之间新增 Max，`EFFORT_SLOTS` 改为 `(low, medium, high, xhigh, max, ultra)`，档位少的模型是同一顺序的前缀，到达目标项后再用文案复核（新旧文案都收录）。这与 Windows 后端按 minimal 起算的 `EFFORT_ORDER` 差一档，Windows 侧尚未用同样方法实测。Desktop 改选择器不回写 config.toml，所以上位机写 config 与驱动选择器两步都要做。在 gpt-6-astra 上实测：切 中/Ultra/高 各 2~3 秒，倍速开关和听写开始/取消均成功。用 `AXPress` 代替鼠标点击，方向键/ESC 通过 `CGEventPostToPid` 只发给 Codex 进程（不抢前台、不动鼠标）。前置条件是授予"辅助功能"权限：TCC 按解释器真实路径记账，`venv/bin/python` 是符号链接，要放行的是 `accessibility_target_path()` 解析出的 Homebrew/python.org 可执行文件；`python3 codex_desktop_mac.py grant` 会打开设置页并在 Finder 里选中该文件，`trust` 查看状态，系统提示框每个进程只弹一次。未授权时后端返回失败并通过 `access_hint()` 让上位机日志写明原因（每分钟最多一次）。诊断命令：`read` 分步自检、`dump` 导出窗口控件树、`menu` 打开选择器菜单并导出新增节点。依赖 `pyobjc-framework-Cocoa/ApplicationServices/Quartz`（requirements-host.txt 的 darwin 条件），U 盘 `Mac/install.command` 会一并复制、安装、清理旧模块并在结尾检查授权状态。
 
 **macOS 与底部控制**：底部强度/倍速已改为带上下文确认的 `control_snapshot / control_action` 协议（见"可靠性修复"），Mac 后端的 `set_effort / set_fast / read_state` 尚未接到这套协议上，所以 Mac 上底部等级和快速模式显示未就绪、点按不生效，不退回修改全局 config；听写、诊断与授权提示不受影响。接入方式是在 `DesktopPicker` 上补 `control_snapshot()`（读选择器按钮标题，不开菜单）与 `control_action()`（开菜单按实际项数移动/切换后回读），`ControlCoordinator` 即可自动启用。
 
@@ -187,7 +187,7 @@ Windows 上位机通过 UI Automation 操作选择器，按窗口、项目、任
 | 字段 | 来源 | 说明 |
 | :--- | :--- | :--- |
 | `model` | `turn_context.payload.model`，缺失时回退 `collaboration_mode.settings.model` | 例如 `gpt-5.6-sol` |
-| `effort` | `turn_context.payload.collaboration_mode.settings.reasoning_effort` | 板端映射为 `最低/低/中/高/极高` |
+| `effort` | `turn_context.payload.collaboration_mode.settings.reasoning_effort`；CLI 0.160 起中途切换时另读 `thread_settings_applied.thread_settings.reasoning_effort` | 板端映射为 `极低/轻度/中/高/极高/Max/Ultra`（另有 `无`、`持续`），`xhigh`、`max`、`ultra` 是三个独立档位 |
 | `tps_tenths` | 相邻两次 `token_count` 的 `total_token_usage.output_tokens` 增量 ÷ 时间差 | 输出 token/秒 ×10，负值表示未知 |
 
 上位机只把当前活跃会话的行喂给会话状态跟踪器；其它被监听的会话文件不参与，避免两个会话的 `output_tokens` 相减得出假速度。`info` 为空的 `token_count`（只更新限额）不动速度基线。`session_status` 不附带用量快照，不会触发额度刷新或低额度提示音。
@@ -258,8 +258,9 @@ for t in tools/test_*.py; do ~/.codex_pet_host/venv/bin/python "$t"; done
 | `test_control_coordinator.py` | 底部控制协调器：上下文令牌、过期/重复请求、菜单档位循环、Ultra 权限弹窗 |
 | `test_device_stream.py` | 串口分段行解析、事件邮箱、短写、握手失败关端口、额度查询后台化 |
 | `test_session_selection.py` | 审批(guardian)会话不占用最近任务名额 |
+| `test_codex_cli_0160_compat.py` | 用 `tools/testdata/` 中真实 rollout 脱敏样本校验新版格式解析；云端宠物 ID、六档强度（含与固件 `EFFORT_TABLE` 一致性）、按数据库活动时间选会话 |
 | `test_codex_host_macos.py` | macOS 进程识别与安全终止、venv 解释器保留 |
-| `test_codex_desktop_mac.py` | Mac 后端五档映射、按钮名匹配、档位文案解析 |
+| `test_codex_desktop_mac.py` | Mac 后端六档映射、按钮名匹配、档位文案解析 |
 | `test_host_bugfixes.py` | 配置键保留、素材包缓存、Windows 进程查询、听写失败原因透出 |
 | `test_driver_disk_mirror.py` | U 盘 `Mac/` 与 `tools/` 逐字节一致 |
 
@@ -306,6 +307,22 @@ python3 tools/build_pet_assets.py --user --pets pikachu trump ikun
 - 副屏驱动只匹配 `USB\VID_303A&PID_2987` 或 `USB\VID_303A&PID_2986&MI_00`；当前 Codex Pet 的 `PID_4001` 使用 Windows 内置 CDC/MSC 驱动，不会绑定副屏驱动。
 - 一周剩余额度由上位机调用 Codex 官方 app-server 的 `account/rateLimits/read` 获取，只采用 `limitId=codex` 且窗口为 10080 分钟的账号周额度；模型专属额度不会再被误显示为账号周额度。
 - Windows 商店版 Codex 升级后，上位机优先从当前用户的 AppX 注册信息定位最新 `codex.exe`，不依赖 PM2 启动时固化的旧 `PATH`；WindowsApps 核心程序会复制为带版本指纹的缓存，并在请求失败时重新发现、切换新版重试。VS Code 扩展和上一版有效缓存作为兜底，因此 Codex Desktop 常规升级后无需手工修改路径。
+
+## Codex 版本兼容（Desktop 26.930 / CLI 0.160，2026-10-07）
+
+上位机最初按 Codex Desktop 26.8 适配，原有测试全部基于手写数据，Codex 升级后不会报错。用本机 Desktop `26.930.7945.0`、内置 CLI `0.160.1` 调用上位机自身函数实测后，修复了以下变化：
+
+| 变化 | 影响 | 处理 |
+| :--- | :--- | :--- |
+| 本地自定义宠物迁到云端，`config.toml` 的 `selected-avatar-id` 变成 `pet_<hex>` | 形象回退成 Codex | 从 `.codex-global-state.json` 中 `electron-persisted-atom-state → migrated-cloud-pet-ids-v1` 反查 `custom:<名字>`，按键名递归查找；没有迁移记录的云端宠物仍回退 Codex |
+| 推理强度变为 `low/medium/high/xhigh/max/ultra` 六档（`models_cache.json`） | `xhigh`、`max` 被合并显示成 Ultra，固件不认 `max` | 上位机、两个 Desktop 后端与固件 `EFFORT_TABLE` 统一六档；额度条能量档扩展为 0～6，仅 Ultra 用狂暴配色 |
+| Desktop 中文档位文案改为 极低/轻度/中/高/极高/Max/Ultra/持续/无，型号名带连字符（`GPT-5.6-Sol`） | Windows 选择器正则匹配不上 | 文案取自安装包 `app.asar` 的 zh-CN 资源，新旧两套文案都收录；正则只要求首词含字母或数字 |
+| 不再写 `event_msg.user_message`，用户输入改由 `item_completed` 的 `UserMessage` 承载 | 宠物任务卡不更新、听写呼吸不结束 | 解析 `UserMessage`；`response_item` 中 `role=user` 混有环境、IDE、浏览器上下文注入，不采用 |
+| Windows 上 Codex 持续追加写 rollout 时文件 mtime 不刷新 | 多会话时可能选错当前会话 | 排序取 `max(文件 mtime, state_5.sqlite threads.updated_at)`，数据库不可用时退回 mtime |
+
+界面自动化依赖的其余锚点（"选择强度"、"强度"、"{档位}，第 N 项，共 M 项。"、"启用快速模式/启用标准模式"、"聊天操作"、"提交或推送"）已在 26.930 安装包资源中核对仍存在，但切换强度、快速模式和听写尚未在真机界面上点测。账号额度 `account/rateLimits/read` 实测正常，当前套餐只有 10080 分钟周窗口，按"仅周额度"路径显示。
+
+Codex 再次升级后，先从新版 rollout 按同样方式（每类记录一条、去掉正文与账号标识）替换 `tools/testdata/codex_cli_0_160_rollout.jsonl` 并运行 `test_codex_cli_0160_compat.py`。
 
 ## 验证状态
 
