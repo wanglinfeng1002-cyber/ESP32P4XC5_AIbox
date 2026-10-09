@@ -9,6 +9,7 @@
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
 #include "demos/lv_demos.h"
+#include "lcd_display.h"
 #include "piano_audio.h"
 #include "rotate_key.h"
 #include "ui_piano.h"
@@ -72,62 +73,33 @@ esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
         return ESP_FAIL;
     }
 
-    // 接入 MIPI DSI 显示（参数全部来自面板描述）
-    const lvgl_port_display_cfg_t disp_cfg = {
-        .io_handle = io,
-        .panel_handle = panel,
-        .control_handle = control_panel,
-        .buffer_size = pd->buffer_px,
-        .double_buffer = pd->double_buffer,
-        .hres = pd->h_res,
-        .vres = pd->v_res,
-        .monochrome = false,
-        .color_format = pd->color_format,
-        .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
-        .flags = {
-            .buff_dma = pd->buff_dma,
-            .buff_spiram = pd->buff_spiram,
-            .sw_rotate = pd->sw_rotate,
-            .direct_mode = pd->direct_mode,
-        },
-    };
-    const lvgl_port_display_dsi_cfg_t dpi_cfg = {
-        .flags = { .avoid_tearing = pd->avoid_tearing },
-    };
-    lv_display_t *disp = lvgl_port_add_disp_dsi(&disp_cfg, &dpi_cfg);
-    if (disp == NULL) {
-        ESP_LOGE(TAG, "❌ lvgl_port_add_disp_dsi 失败");
-        return ESP_FAIL;
-    }
-
+    // 接入 MIPI DSI 显示：防撕裂整帧双缓冲（lcd_display.c），esp_lvgl_port 只负责任务/心跳/锁。
+    // panel 必须是 DPI 面板对象；io / control_panel 仅面板初始化阶段使用。
+    (void)io;
+    (void)control_panel;
     // ⚠️ 所有 LVGL API 必须在 lvgl_port 锁内调用，否则与渲染任务竞态，命中
     //    lv_inv_area 的 rendering_in_progress 断言导致死锁（白屏/看门狗）。
+    lv_display_t *disp = NULL;
     if (lvgl_port_lock(0)) {
-        lv_display_set_rotation(disp, pd->init_rotation);
+        disp = lcd_display_create(panel, pd->h_res, pd->v_res, pd->color_format);
+        if (disp) {
+            lv_display_set_rotation(disp, pd->init_rotation);
+        }
         lvgl_port_unlock();
     }
-    ESP_LOGI(TAG, "🖥️ LVGL 逻辑分辨率 %lux%lu",
+    if (disp == NULL) {
+        ESP_LOGE(TAG, "❌ 防撕裂显示创建失败");
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "🖥️ LVGL 逻辑分辨率 %lux%lu，初始旋转 %d°",
              (unsigned long)lv_display_get_horizontal_resolution(disp),
-             (unsigned long)lv_display_get_vertical_resolution(disp));
+             (unsigned long)lv_display_get_vertical_resolution(disp),
+             (int)pd->init_rotation * 90);
 
     // 触摸（非致命，各屏自带实现）
     if (pd->touch_attach) {
         pd->touch_attach(disp, tp_pins, pd->h_res, pd->v_res);
     }
-
-    // 打印本次跑分对应的缓冲配置：跑分数据必须能对应到具体配置才有意义
-    ESP_LOGI(TAG,
-             "📊 基准配置 | 缓冲 %lu px ×%d | %s | dma=%d spiram=%d | direct=%d 避撕裂=%d | 旋转 %d° sw_rotate=%d PPA=%s",
-             (unsigned long)pd->buffer_px, pd->double_buffer ? 2 : 1,
-             pd->color_format == LV_COLOR_FORMAT_RGB888 ? "RGB888" : "RGB565",
-             pd->buff_dma, pd->buff_spiram, pd->direct_mode, pd->avoid_tearing,
-             pd->init_rotation * 90, pd->sw_rotate,
-#if CONFIG_LVGL_PORT_ENABLE_PPA
-             pd->sw_rotate && pd->init_rotation != LV_DISPLAY_ROTATION_0 ? "硬件旋转" : "已启用但本屏不旋转"
-#else
-             "未启用(CPU 软旋转)"
-#endif
-            );
 
     // 加载界面（LVGL API 调用需加锁）
     if (lvgl_port_lock(0)) {

@@ -122,7 +122,7 @@ static esp_err_t gx610_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 
     // 5. DPI 视频时序（140x1920 50Hz, RGB565）
     esp_lcd_dpi_panel_config_t dpi_config =
-        GX610_140_1920_PANEL_50HZ_DPI_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB565);
+        GX610_140_1920_PANEL_50HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB565);
     dpi_config.num_fbs = 2;
     dpi_config.in_color_format = LCD_COLOR_FMT_RGB565;
     dpi_config.out_color_format = LCD_COLOR_FMT_RGB565;
@@ -152,7 +152,7 @@ static esp_err_t gx610_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     // 7. 开背光
     gpio_set_level(pin_bl, 1);
 
-    // 8. 对外返回底层 DPI 面板句柄：lvgl_port_add_disp_dsi 需要真正的 DPI 面板
+    // 8. 对外返回底层 DPI 面板句柄：防撕裂显示要从真正的 DPI 面板取帧缓冲（lcd_display.c）
     //    来注册色彩传输完成回调；若返回 vendor 包装句柄会解引用空指针崩溃。
     esp_lcd_panel_handle_t dpi_panel = esp_lcd_gx610_get_dpi_panel(panel);
     *out_panel = dpi_panel ? dpi_panel : panel;
@@ -284,13 +284,6 @@ const lcd_panel_desc_t lcd_panel_gx610_12in = {
     .h_res = GX610_LCD_H_RES,
     .v_res = GX610_LCD_V_RES,
     .color_format = LV_COLOR_FORMAT_RGB565,
-    .buffer_px = GX610_LCD_H_RES * GX610_LCD_V_RES / 4,
-    .double_buffer = true,
-    .buff_dma = false,
-    .buff_spiram = true,
-    .sw_rotate = true,
-    .direct_mode = false,
-    .avoid_tearing = false,
     .init_rotation = LV_DISPLAY_ROTATION_90,
     .task_stack = 16384,
     .lcd_init = gx610_lcd_init,
@@ -318,13 +311,6 @@ const lcd_panel_desc_t lcd_panel_gx610_12in_notouch = {
     .h_res = GX610_LCD_H_RES,
     .v_res = GX610_LCD_V_RES,
     .color_format = LV_COLOR_FORMAT_RGB565,
-    .buffer_px = GX610_LCD_H_RES * GX610_LCD_V_RES / 4,
-    .double_buffer = true,
-    .buff_dma = false,
-    .buff_spiram = true,
-    .sw_rotate = true,
-    .direct_mode = false,
-    .avoid_tearing = false,
     .init_rotation = LV_DISPLAY_ROTATION_90,
     .task_stack = 16384,
     .lcd_init = gx610_lcd_init_notouch,

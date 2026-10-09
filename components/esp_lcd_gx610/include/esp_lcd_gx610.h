@@ -73,15 +73,16 @@ extern "C" {
 
 /**
  * @brief 🔧 GX610 140x1920 50Hz DPI 面板配置
- * @param px_format 像素格式 (如 LCD_COLOR_PIXEL_FORMAT_RGB888)
+ * @param px_format 像素格式 (如 LCD_COLOR_FMT_RGB888)
  */
 #define GX610_140_1920_PANEL_50HZ_DPI_CONFIG(px_format)  \
     {                                                       \
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,        \
         .dpi_clock_freq_mhz = GX610_DCLK_MHZ,            \
         .virtual_channel = 0,                               \
-        .pixel_format = px_format,                          \
-        .num_fbs = 1,                                       \
+        .in_color_format = px_format,                       \
+        .out_color_format = px_format,                      \
+        .num_fbs = 2,                                       \
         .video_timing = {                                   \
             .h_size = GX610_LCD_H_RES,                   \
             .v_size = GX610_LCD_V_RES,                   \
@@ -91,9 +92,6 @@ extern "C" {
             .vsync_back_porch = GX610_VBP,               \
             .vsync_pulse_width = GX610_VSW,              \
             .vsync_front_porch = GX610_VFP,              \
-        },                                                  \
-        .flags = {                                          \
-            .use_dma2d = true,                              \
         },                                                  \
     }
 

@@ -57,12 +57,10 @@ static const char *TAG = "jd9366tc_10_25in";
 #endif
 #if JD9366TC_RGB888
 #define LCD_BITS_PER_PIXEL              24
-#define LCD_DPI_PIXEL_FORMAT            LCD_COLOR_PIXEL_FORMAT_RGB888
 #define LCD_IO_COLOR_FORMAT             LCD_COLOR_FMT_RGB888
 #define LCD_LV_COLOR_FORMAT             LV_COLOR_FORMAT_RGB888
 #else
 #define LCD_BITS_PER_PIXEL              16
-#define LCD_DPI_PIXEL_FORMAT            LCD_COLOR_PIXEL_FORMAT_RGB565
 #define LCD_IO_COLOR_FORMAT             LCD_COLOR_FMT_RGB565
 #define LCD_LV_COLOR_FORMAT             LV_COLOR_FORMAT_RGB565
 #endif
@@ -288,7 +286,6 @@ static esp_err_t jd9366tc_10_25in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
         .dpi_clock_freq_mhz = DPI_CLK_FREQ_MHZ,
-        .pixel_format = LCD_DPI_PIXEL_FORMAT,
         // P4 v1.x 的 DSI bridge 不做 RGB565/RGB888 转换，输入输出必须使用同一格式。
         .in_color_format = LCD_IO_COLOR_FORMAT,
         .out_color_format = LCD_IO_COLOR_FORMAT,
@@ -303,7 +300,6 @@ static esp_err_t jd9366tc_10_25in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl
             .vsync_back_porch  = LCD_VSYNC_BACK_PORCH,
             .vsync_front_porch = LCD_VSYNC_FRONT_PORCH,
         },
-        .flags.use_dma2d = true,
 #if JD9366TC_DISABLE_LP
         .flags.disable_lp = true,   // 消隐期保持连续 HS，不降 LP
 #endif
@@ -447,14 +443,6 @@ const lcd_panel_desc_t lcd_panel_jd9366tc_10_25in = {
     .h_res = JD9366TC_10_25IN_H_RES,
     .v_res = JD9366TC_10_25IN_V_RES,
     .color_format = LCD_LV_COLOR_FORMAT,
-    // 720x1920 全屏 1.38M 像素，取 1/4 做绘制缓冲（RGB888 约 1MB x2，走 PSRAM）
-    .buffer_px = JD9366TC_10_25IN_H_RES * JD9366TC_10_25IN_V_RES / 4,
-    .double_buffer = true,
-    .buff_dma = false,
-    .buff_spiram = true,
-    .sw_rotate = true,
-    .direct_mode = false,
-    .avoid_tearing = false,
     // 开机为竖屏；横屏由 BOOT 键(GPIO35)切换，见 rotate_key.c。
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,

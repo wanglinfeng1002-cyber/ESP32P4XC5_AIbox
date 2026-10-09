@@ -2,12 +2,9 @@
 // BOOT 按键（本板为 GPIO35）切换横屏/竖屏。与面板无关，靠 lcd_panel_desc_t 里的
 // 物理长宽判定方向，任何屏选中后都可用。
 //
-// ⚠️ 旋转必须在 lvgl_port 锁内改：lv_display_set_rotation 会派发
-//    LV_EVENT_RESOLUTION_CHANGED，esp_lvgl_port 在该事件里同步自己的
-//    current_rotation（flush 回调按它决定是否走 PPA 旋转）。不加锁会与渲染任务竞态。
-//
-// 📝 sw_rotate=false 的面板走的是 esp_lcd_panel_swap_xy/mirror 硬件旋转，同样由
-//    上面那个事件处理，所以本模块对两类面板都有效。
+// ⚠️ 旋转必须在 lvgl_port 锁内改：lv_display_set_rotation 会改 LVGL 逻辑分辨率并
+//    重排界面，不加锁会与渲染任务竞态。lcd_display.c 的 flush 每帧读取当前旋转，
+//    由 PPA 整帧旋转写入 DPI 后台帧缓冲，所以本模块对所有面板都有效。
 //
 // 📝 lv_demo_widgets 的布局档位（SMALL/MEDIUM/LARGE）是创建时按当时宽度定死的，
 //    旋转后控件会跟着新分辨率拉伸重排，但不会重新选档。要让两个方向都拿到各自
@@ -93,9 +90,8 @@ esp_err_t rotate_key_start(lv_display_t *disp, uint32_t h_res, uint32_t v_res)
 
     s_disp = disp;
     // 物理竖屏的面板：0° 就是竖屏；物理横屏的面板反过来。
-    // ⚠️ 只在 0/90 之间切，不用 180/270：这两个角度要靠 PPA 做整块翻转，而
-    //    esp_lvgl_port 在 PPA 失败时会静默拿未旋转的原图去刷，看起来就是"设了
-    //    却没反应"。屏幕上下装反应该在面板侧解决（扫描方向寄存器），别叠 180。
+    // ⚠️ 只在 0/90 之间切，不用 180/270：屏幕上下装反应该在面板侧解决
+    //    （扫描方向寄存器），别靠叠 180° 软件旋转掩盖。
     if (h_res <= v_res) {
         s_portrait = LV_DISPLAY_ROTATION_0;
         s_landscape = LV_DISPLAY_ROTATION_90;

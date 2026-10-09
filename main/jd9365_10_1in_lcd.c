@@ -72,8 +72,8 @@ static esp_err_t jd9365_10_1in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 
     // 4. DPI 视频时序（800x1280 60Hz, RGB565, DPI 80MHz）
     esp_lcd_dpi_panel_config_t dpi_config =
-        JD9365_800_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB565);
-    // LVGL DSI 避撕裂模式要求至少 2 个 DPI 帧缓冲
+        JD9365_800_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB565);
+    // 整帧双缓冲防撕裂需要 2 个 DPI 帧缓冲（见 lcd_display.c）
     dpi_config.num_fbs = 2;
 
     // 5. 创建 JD9365 面板（init_cmds=NULL 用组件内置的厂家默认序列）
@@ -128,14 +128,6 @@ const lcd_panel_desc_t lcd_panel_jd9365_10_1in = {
     .h_res = JD9365_10_1IN_H_RES,
     .v_res = JD9365_10_1IN_V_RES,
     .color_format = LV_COLOR_FORMAT_RGB565,
-    // direct mode 要求整屏缓冲，双缓冲共约 4MB，放 PSRAM
-    .buffer_px = JD9365_10_1IN_H_RES * JD9365_10_1IN_V_RES,
-    .double_buffer = true,
-    .buff_dma = false,
-    .buff_spiram = true,
-    .sw_rotate = false,
-    .direct_mode = true,
-    .avoid_tearing = true,
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,
     .lcd_init = jd9365_10_1in_lcd_init,

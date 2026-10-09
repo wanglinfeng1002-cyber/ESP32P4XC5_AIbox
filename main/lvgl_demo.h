@@ -13,14 +13,12 @@
 extern "C" {
 #endif
 
-// ====== 📊 缓冲基准测试开关（改为 1 后重新编译）======
-// 1 = 跑 lv_demo_benchmark（固定场景跑分，用于横向对比缓冲配置 / PPA 开关）
+// ====== 📊 基准测试开关（改为 1 后重新编译）======
+// 1 = 跑 lv_demo_benchmark（固定场景跑分）
 // 0 = 跑 lv_demo_widgets（日常默认界面）
 //
-// 调参对比方法：改 lcd_panel_desc_t 里的 buffer_px / double_buffer / buff_spiram /
-// direct_mode / sw_rotate，或开关 CONFIG_LVGL_PORT_ENABLE_PPA，重新编译烧录，
-// 对比串口打印的「基准配置」行 + 屏幕右下角 FPS/CPU 悬浮层（LV_USE_PERF_MONITOR）。
-// 注意：跑分对比必须固定同一块屏、同一份 demo，只改一个变量。
+// 显示链路已统一为防撕裂整帧双缓冲（lcd_display.c），帧率上限即面板 DPI 刷新率；
+// 跑分时看屏幕右下角 FPS/CPU 悬浮层（LV_USE_PERF_MONITOR），对比须固定同一块屏。
 #ifndef LVGL_DEMO_BENCHMARK
 #define LVGL_DEMO_BENCHMARK  0
 #endif

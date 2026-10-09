@@ -4,7 +4,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 
 ## 架构：面板描述表
 
-一块屏 = 一份 `lcd_panel_desc_t`（见 `main/lcd_panel.h`）：把显示接入参数（分辨率 / 色彩格式 / 缓冲 / 旋转 / 任务栈）+ 面板初始化函数 + 触摸挂载函数打包成一个结构体。每块屏在自己的 `.c` 里填一份并导出，通用代码只认这个结构体，**没有分散的 `#if`**。
+一块屏 = 一份 `lcd_panel_desc_t`（见 `main/lcd_panel.h`）：把显示接入参数（分辨率 / 色彩格式 / 初始旋转 / 任务栈）+ 面板初始化函数 + 触摸挂载函数打包成一个结构体。每块屏在自己的 `.c` 里填一份并导出，通用代码只认这个结构体，**没有分散的 `#if`**。
 
 | 文件 | 作用 |
 | :--- | :--- |
@@ -28,7 +28,8 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 | `main/rotate_key.c/.h` | BOOT 键（GPIO35）横竖屏切换，面板无关的通用模块 |
 | `main/ui_piano.c/.h` + `main/piano_audio.c/.h` | 条形屏桌面钢琴 UI + ES8389 实时合成发声（`LVGL_APP_PIANO` 开关） |
 | `main/ui_strip.c/.h` | 无触摸条形屏展示界面（`LVGL_APP_STRIP` 开关） |
-| `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`；仅 `LVGL_DEMO_BENCHMARK`/`LVGL_APP_PIANO`/`LVGL_APP_STRIP` 三个应用级开关，无面板相关 `#if` |
+| `main/lcd_display.c/.h` | 防撕裂显示（所有屏共用）：LVGL 整屏 DIRECT 渲染 + PPA 整帧旋转 + DPI 双帧缓冲场同步切换，见下文「防撕裂显示链路」 |
+| `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表创建防撕裂显示 + 触摸 + `lv_demo_widgets`；仅 `LVGL_DEMO_BENCHMARK`/`LVGL_APP_PIANO`/`LVGL_APP_STRIP` 三个应用级开关，无面板相关 `#if` |
 | `main/lcd_panel_select.h` | 用 `#define LCD_PANEL_ACTIVE lcd_panel_xxx` 选当前屏 |
 | `main/main.c` | 统一配置 6 个信号 → `pd->lcd_init` → 可选 `touch_prepare` → `lvgl_start` |
 
@@ -37,7 +38,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 - **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_gx610_12in_notouch` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in` / `lcd_panel_st7703_4in_round` / `lcd_panel_fl7707n_9_2in` / `lcd_panel_jd9365da_3_4in` / `lcd_panel_jd9365da_4in` / `lcd_panel_jd9365tn_9_3in` / `lcd_panel_jd9366tc_10_25in`，重新编译。
 - **加新屏**：① 写一个 `xxx_lcd.c`（实现 `lcd_init`/`touch_attach`，填一份 `lcd_panel_desc_t`）；② 在 `main/lcd_panel.h` 加一行 `extern`；③ 在 `lcd_panel_select.h` 指向它。**其他文件一律不动。**
 
-依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、本地 `components/esp_lcd_gx610`、本地 `components/esp_lcd_jd9366` + `components/esp_lcd_touch_jd9366`、本地 `components/esp_lcd_jd9365`、本地 `components/esp_lcd_fl7703` + `components/esp_lcd_touch_ft6336u`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_codec_dev ~1.5`（钢琴发声）和各屏触摸组件。FL7707N（9.2 寸）复用 `components/esp_lcd_fl7703` 组件（同族命令通道，只换初始化表与时序）。LVGL 由 `esp_lvgl_port` 后台任务驱动。
+依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、本地 `components/esp_lcd_gx610`、本地 `components/esp_lcd_jd9366` + `components/esp_lcd_touch_jd9366`、本地 `components/esp_lcd_jd9365`、本地 `components/esp_lcd_fl7703` + `components/esp_lcd_touch_ft6336u`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_codec_dev ~1.5`（钢琴发声）和各屏触摸组件。FL7707N（9.2 寸）复用 `components/esp_lcd_fl7703` 组件（同族命令通道，只换初始化表与时序）。LVGL 由 `esp_lvgl_port` 后台任务驱动（只用其任务 / 心跳 / 锁），显示由 `main/lcd_display.c` 自管。
 
 ## 引脚（本板 AIbox，各屏共用，统一在 `main.c` 配置）
 
@@ -60,9 +61,8 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 | DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 480Mbps，DPI 49MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz | 2-lane / 1000Mbps，DPI 80MHz | 2-lane / 1500Mbps，DPI 80MHz | 2-lane / 750Mbps，DPI 50MHz | 2-lane / 750Mbps，DPI 40MHz | 2-lane / 750Mbps，DPI 80MHz（≈56.7Hz） | 2-lane / 750Mbps，DPI 48MHz（≈60.0Hz） | 2-lane / 750Mbps，DPI 40MHz（≈59.8Hz） | 2-lane / 750Mbps，DPI 80MHz（≈60.0Hz） | 2-lane / 1000Mbps，DPI 80MHz（≈47.23Hz） |
 | 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 |
 | 触摸 | GT911 | 无 | AXS15260（内置） | TW31xx（内置） | JD9366T（I2C1，地址 0x68） | 无 | FT6336U（地址 0x48） | Jadard In-Cell（I2C0，地址 0x68） | 无 | GT911 | GT911 | 无 | 无 |
-| LVGL 缓冲 | 局部缓冲 `h×50`，DMA 缓冲 | 内部 RAM 单局部缓冲 `h×50`，DMA 缓冲 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 300 行） | PSRAM 双整屏缓冲，direct mode + 避撕裂 | 内部 RAM 双局部缓冲 `h×50` | 内部 RAM 单局部缓冲 `h×50` | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | 内部 RAM 双局部缓冲 `h×50` | 内部 RAM 双局部缓冲 `h×50` | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 | PSRAM 双局部缓冲（各 ¼ 屏），软件旋转 |
 
-> AXS15260 软件旋转模式下禁止直接用 DPI framebuffer + `avoid_tearing`（行宽变化会越界花屏）；LVGL 接入同时保留 DPI 数据面板与 vendor 控制面板。
+> 所有屏统一用防撕裂显示链路：PSRAM 中一块 LVGL 整屏缓冲 + DPI 双帧缓冲（各屏 `num_fbs = 2`），旋转一律由 PPA 整帧完成。面板 `lcd_init` 交出的 `panel` 必须是 DPI 面板对象（AXS15260 / GX610 通过 `get_dpi_panel` 取底层句柄，其余厂商驱动原地挂钩，返回的就是 DPI 对象）。
 
 > FL7703（4 寸）与 ST7703（4 寸）同为 720×720，但**面板与触摸芯片都不同，互不通用**，各自一份描述。FL7703 模组的 FT6336U 为定制 I2C 地址 0x48（通用件多为 0x38）；驱动已使用新版 `i2c_master` API。
 
@@ -116,8 +116,10 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 ## 构建与烧录
 
 ```powershell
-cd E:\ESP32P4\ESP32P4C5_AIbox
-cmd /c "call `"C:\Espressif\frameworks\esp-idf-v5.5.5\export.bat`" && idf.py set-target esp32p4 && idf.py -p <串口> flash monitor"
+$env:IDF_TOOLS_PATH = 'C:\Espressif'
+$env:IDF_PYTHON_ENV_PATH = 'C:\Espressif\python_env\idf6.1_py3.13_env'
+$env:IDF_COMPONENT_STORAGE_URL = 'https://components-file.espressif.cn'
+cmd /c "call `"C:\Espressif\frameworks\esp-idf-v6.1\export.bat`" && idf.py -p <串口> flash monitor"
 ```
 
 ### 主控为 ESP32-P4X（ESP32-P4 芯片 v3.x）
@@ -131,6 +133,16 @@ v3.x 与 v1.x 固件互不兼容，旧 v1.x 板改回 `=y / REV_MIN_100 / 360 MH
 （`esp_lcd_new_dsi_bus → _mipi_dsi_ll_set_phy_pllref_clock_source`）。全部 16 块屏的
 `esp_lcd_dsi_bus_config_t.phy_clk_src` 已改为 `0`，由驱动按编译目标芯片版本自动选
 （v1.x → PLL_F20M，v3.x → XTAL）。各屏在 P4X 上的点亮效果仍需逐块实机验证。
+
+### ESP-IDF 6.1 迁移要点
+
+本分支 `sdkconfig` 已按 ESP-IDF 6.1.0 生成，以 6.1 构建；代码保持对 5.5.3+ 的源码兼容，但 5.x 未再验证。
+
+- DPI 配置去掉 `pixel_format` 与 `flags.use_dma2d`，统一改用 `in_color_format` / `out_color_format`（5.5 中 `in_color_format` 会覆盖 `pixel_format`，同一写法两版通用）；组件宏的参数改为 `LCD_COLOR_FMT_RGB565/888`。
+- `esp_lcd_panel_dev_config_t.color_space` 在 6.x 删除，本地 jd9365 / jd9366 / fl7703 驱动改读 `rgb_ele_order`（5.5 中二者是同一 union）。
+- `driver` 组件在 6.x 不再传递 GPIO / I2C master / PPA，各组件 CMake 改为显式依赖 `esp_driver_gpio` / `esp_driver_i2c` / `esp_driver_ppa`。
+- DPI 帧完成回调 6.x 名为 `on_frame_buf_complete`（5.x 为 `on_refresh_done`，6.x 中两者是同一 union 成员），`lcd_display.c` 按版本选择。
+- 托管组件版本在 `main/idf_component.yml` 中锁定（`dependencies.lock` 不入库）。
 
 ## 关键配置（血泪坑，缺一不显示）
 
@@ -151,28 +163,27 @@ v3.x 与 v1.x 固件互不兼容，旧 v1.x 板改回 `=y / REV_MIN_100 / 360 MH
 - **所有 LVGL API 必须在 `lvgl_port_lock()` 内调用**（`set_rotation` / indev 创建 / `lv_demo_widgets`）：否则与 esp_lvgl_port 渲染任务竞态，命中 `lv_inv_area` 的 `rendering_in_progress` 断言 → 死锁（白屏 / 看门狗）。
 - **不要自己调 `lv_init()`**：`esp_lvgl_port` 会在它自己的 `taskLVGL` 里调用，并用任务通知阻塞 `lvgl_port_init()` 直到初始化完成（超时 5s）。抢先调只会让 port 那次变成空操作并打印 `lv_init: already initialized` 警告，还把初始化上下文挪到了 app_main 任务。`lvgl_port_init()` 返回后 LVGL 即已就绪，可直接用。
 
-## 🚀 PPA 硬件旋转
+## 🛡️ 防撕裂显示链路
 
-`CONFIG_LVGL_PORT_ENABLE_PPA=y`：`esp_lvgl_port` 在 **`sw_rotate` 且旋转角 > 0** 时，改用 P4 的 PPA 外设做旋转，替代 CPU 逐像素软旋转；色彩格式按 RGB565 / RGB888 自动选择，两种我们都在用。
+旧版用 `esp_lvgl_port` 局部刷新（多数屏 `avoid_tearing=false`，横屏再叠 `sw_rotate`）：每个局部区域经 `draw_bitmap` 拷进 DPI **正在扫描**的帧缓冲（IDF 5.5.5 / 6.1 的 `dpi_panel_draw_bitmap` 都写 `fbs[cur_fb_index]`），扫描与改写同时发生，拖动/动画时撕裂。现由 `main/lcd_display.c` 统一处理：
 
-- **受益的屏**：AXS15260（6.2 寸）、GX610（12 寸）——只有这两块是 90° 旋转。
-- **不受益**：JD9366 / JD9365 / FL7703 / ST7701 不旋转；ST7703 虽然 `sw_rotate = true` 但旋转角为 0，只会白占一块 PPA 缓冲。
-- **内存**：开启后 `esp_lvgl_port` 不再分配 CPU 旋转用的 `draw_buffs[2]`，改由 PPA 自己的缓冲承担，占用基本持平。
-- 官方文档建议配合 `LV_DRAW_SW_DRAW_UNIT_CNT=1`，本工程仍保持 `2`，孰优需实测。
+1. LVGL 用 DIRECT 模式渲染到一块逻辑分辨率整屏缓冲（PSRAM），BOOT 键旋转后 LVGL 自动换宽高；
+2. 每帧最后一个脏区 flush 时，PPA 把整帧按当前旋转写入 DPI 后台帧缓冲（0° 为整帧搬运，90° 映射与旧 `esp_lvgl_port` 一致，朝向和触摸不变）；
+3. `draw_bitmap` 传帧缓冲自身指针，驱动只切换下一帧扫描地址，不拷贝；
+4. 被换下的缓冲须再经过 2 次 DPI 帧完成回调才可再写，覆盖提交与 DMA 换址同时发生的竞争；等待超过 100ms 打印「显示同步」告警，但不改写扫描中的缓冲。
 
-## 📊 缓冲基准测试
+代价与限制：
 
-改 `main/lvgl_demo.h` 的 `LVGL_DEMO_BENCHMARK` 为 `1` 重新编译，即用 `lv_demo_benchmark` 替代 `lv_demo_widgets` 跑固定场景分数。
+- **内存**：每屏 3 份整屏缓冲（DPI ×2 + LVGL ×1）全在 PSRAM，最大为 JD9366TC 720×1920 RGB888，约 3×4.1MB；
+- **帧率**：上限为面板 DPI 刷新率（见上表），每帧多一次整屏 PPA；
+- **对齐**：PPA 直写要求帧缓冲大小按 128B（L2 Cache 行）对齐，现有各屏分辨率均满足，新增屏时 `lcd_display_create` 会检查；
+- `CONFIG_LVGL_PORT_ENABLE_PPA` 只影响 `esp_lvgl_port` 自己的显示路径，本工程已不使用该路径。
 
-启动时串口会打印一行**基准配置**，把跑分对应到具体缓冲参数：
+## 📊 基准测试
 
-```text
-I lvgl: 📊 基准配置 | 缓冲 245760 px ×2 | RGB565 | dma=0 spiram=1 | direct=0 避撕裂=0 | 旋转 90° sw_rotate=1 PPA=硬件旋转
-```
+改 `main/lvgl_demo.h` 的 `LVGL_DEMO_BENCHMARK` 为 `1` 重新编译，即用 `lv_demo_benchmark` 替代 `lv_demo_widgets` 跑固定场景分数。显示链路对所有屏一致，跑分差异主要来自分辨率、色深和面板刷新率；对比时固定同一块屏、同一份 demo。
 
-调参对比：改 `lcd_panel_desc_t` 的 `buffer_px` / `double_buffer` / `buff_spiram` / `direct_mode` / `sw_rotate`，或开关 `CONFIG_LVGL_PORT_ENABLE_PPA`，重新编译烧录对比。**每次只改一个变量，且固定同一块屏、同一份 demo**，否则数据不可比。
-
-> `CONFIG_LV_USE_PERF_MONITOR=y` 会在屏幕右下角常驻 FPS/CPU 悬浮层——**跑日常 widgets demo 时也会显示**，不需要就把它和 `LV_USE_SYSMON` 关掉。`CONFIG_LV_USE_DEMO_BENCHMARK=y` 会让固件固定增大约 70KB（当前分区仍余 72%），不跑基准可关闭。
+> `CONFIG_LV_USE_PERF_MONITOR=y` 会在屏幕右下角常驻 FPS/CPU 悬浮层——**跑日常 widgets demo 时也会显示**，不需要就把它和 `LV_USE_SYSMON` 关掉。`CONFIG_LV_USE_DEMO_BENCHMARK=y` 会让固件固定增大约 70KB（当前分区仍余约 71%），不跑基准可关闭。
 
 > 日志默认走 USB-JTAG（删 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` 可回到 UART 控制台）。
 > ESP-Hosted WiFi 相关代码在 `main`/`p4-hosted-wifi-scan` 分支，本分支已移除。

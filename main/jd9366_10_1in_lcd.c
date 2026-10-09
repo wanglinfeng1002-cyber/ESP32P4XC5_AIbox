@@ -148,7 +148,7 @@ static esp_err_t jd9366_10_1in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
                         "新建 DBI IO 失败");
 
     const esp_lcd_dpi_panel_config_t dpi_config =
-        JD9366_800_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB565);
+        JD9366_800_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB565);
     const jd9366_vendor_config_t vendor_config = {
         .init_cmds = NULL,
         .init_cmds_size = 0,
@@ -192,14 +192,6 @@ const lcd_panel_desc_t lcd_panel_jd9366_10_1in = {
     .h_res = JD9366_10_1IN_H_RES,
     .v_res = JD9366_10_1IN_V_RES,
     .color_format = LV_COLOR_FORMAT_RGB565,
-    // 保持范例的 300 行 PSRAM 双绘制缓冲，先验证面板再做全屏直刷调优。
-    .buffer_px = JD9366_10_1IN_H_RES * 300,
-    .double_buffer = true,
-    .buff_dma = false,
-    .buff_spiram = true,
-    .sw_rotate = false,
-    .direct_mode = false,
-    .avoid_tearing = false,
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,
     .lcd_init = jd9366_10_1in_lcd_init,

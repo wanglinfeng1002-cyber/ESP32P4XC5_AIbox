@@ -147,7 +147,8 @@ static esp_err_t fl7707n_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
         .dpi_clock_freq_mhz = FL7707N_DPI_CLK_MHZ,
         .virtual_channel = 0,
-        .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
+        .in_color_format = LCD_COLOR_FMT_RGB565,
+        .out_color_format = LCD_COLOR_FMT_RGB565,
         .num_fbs = 2,
         .video_timing = {
             .h_size = FL7707N_9_2IN_H_RES,
@@ -159,7 +160,6 @@ static esp_err_t fl7707n_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
             .vsync_back_porch  = 20,
             .vsync_front_porch = 16,    // vtotal = 1960
         },
-        .flags.use_dma2d = false,
     };
 
     // 5. 创建面板（复用 FL7703 驱动，喂本屏自己的命令表）
@@ -209,14 +209,6 @@ const lcd_panel_desc_t lcd_panel_fl7707n_9_2in = {
     .h_res = FL7707N_9_2IN_H_RES,
     .v_res = FL7707N_9_2IN_V_RES,
     .color_format = LV_COLOR_FORMAT_RGB565,
-    // 462x1920 全屏 887k 像素，取 1/4 做绘制缓冲（RGB565 约 433KB ×2，走 PSRAM）
-    .buffer_px = FL7707N_9_2IN_H_RES * FL7707N_9_2IN_V_RES / 4,
-    .double_buffer = true,
-    .buff_dma = false,
-    .buff_spiram = true,
-    .sw_rotate = true,
-    .direct_mode = false,
-    .avoid_tearing = false,
     // 开机为竖屏。上下方向由面板扫描方向(0xCC)解决，这里不需要再叠 LVGL 旋转。
     // 横屏由 BOOT 键(GPIO35)切换，见 rotate_key.c。
     .init_rotation = LV_DISPLAY_ROTATION_0,

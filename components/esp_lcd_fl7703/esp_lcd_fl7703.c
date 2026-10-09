@@ -64,7 +64,7 @@ esp_err_t esp_lcd_new_panel_fl7703(const esp_lcd_panel_io_handle_t io, const esp
     }
 
     // Set RGB/BGR order
-    switch (panel_dev_config->color_space)
+    switch (panel_dev_config->rgb_ele_order)
     {
     case LCD_RGB_ELEMENT_ORDER_RGB:
         fl7703->madctl_val = 0;

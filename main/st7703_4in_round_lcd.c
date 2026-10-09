@@ -127,7 +127,8 @@ static esp_err_t st7703_4in_round_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
         .dpi_clock_freq_mhz = DPI_CLK_FREQ_MHZ,
-        .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
+        .in_color_format = LCD_COLOR_FMT_RGB565,
+        .out_color_format = LCD_COLOR_FMT_RGB565,
         .num_fbs = 2,
         .video_timing = {
             .h_size = ST7703_4IN_ROUND_H_RES,
@@ -139,7 +140,6 @@ static esp_err_t st7703_4in_round_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl
             .vsync_back_porch = 16,
             .vsync_front_porch = 16,
         },
-        .flags = { .use_dma2d = true },
     };
 
     // 5. 创建 ST7703 面板（带厂家专用 init_cmds，不用组件内置默认序列）
@@ -188,13 +188,6 @@ const lcd_panel_desc_t lcd_panel_st7703_4in_round = {
     .h_res = ST7703_4IN_ROUND_H_RES,
     .v_res = ST7703_4IN_ROUND_V_RES,
     .color_format = LV_COLOR_FORMAT_RGB565,
-    .buffer_px = ST7703_4IN_ROUND_H_RES * 50,
-    .double_buffer = false,
-    .buff_dma = true,
-    .buff_spiram = false,
-    .sw_rotate = true,
-    .direct_mode = false,
-    .avoid_tearing = false,
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,
     .lcd_init = st7703_4in_round_lcd_init,

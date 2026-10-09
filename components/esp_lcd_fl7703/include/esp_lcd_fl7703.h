@@ -50,8 +50,9 @@ extern "C" {
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,     \
         .dpi_clock_freq_mhz = 50,                        \
         .virtual_channel = 0,                            \
-        .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,   \
-        .num_fbs = 1,                                    \
+        .in_color_format = LCD_COLOR_FMT_RGB565,         \
+        .out_color_format = LCD_COLOR_FMT_RGB565,        \
+        .num_fbs = 2,                                    \
         .video_timing = {                                \
             .h_size = 720,                               \
             .v_size = 720,                               \
@@ -62,7 +63,6 @@ extern "C" {
             .vsync_pulse_width = 4,                      \
             .vsync_front_porch = 20,                     \
         },                                               \
-        .flags.use_dma2d = false,                        \
     }
 
 /**

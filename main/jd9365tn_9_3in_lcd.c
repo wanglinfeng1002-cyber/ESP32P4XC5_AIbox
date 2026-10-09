@@ -257,7 +257,8 @@ static esp_err_t jd9365tn_9_3in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .dpi_clock_freq_mhz = DPI_CLK_FREQ_MHZ,
         // ESP32-P4 v1.x 的 DSI bridge 输入/输出共用像素格式字段，本工程统一走
         // LVGL / framebuffer / DSI 全链路 RGB565。
-        .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
+        .in_color_format = LCD_COLOR_FMT_RGB565,
+        .out_color_format = LCD_COLOR_FMT_RGB565,
         .num_fbs = 2,
         .video_timing = {
             .h_size = JD9365TN_9_3IN_H_RES,
@@ -269,7 +270,6 @@ static esp_err_t jd9365tn_9_3in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
             .vsync_back_porch  = LCD_VSYNC_BACK_PORCH,
             .vsync_front_porch = LCD_VSYNC_FRONT_PORCH,
         },
-        .flags.use_dma2d = true,
     };
     esp_lcd_panel_handle_t panel = NULL;
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_dpi(dsi_bus, &dpi_config, &panel), TAG, "新建 DPI 面板失败");
@@ -334,14 +334,6 @@ const lcd_panel_desc_t lcd_panel_jd9365tn_9_3in = {
     .h_res = JD9365TN_9_3IN_H_RES,
     .v_res = JD9365TN_9_3IN_V_RES,
     .color_format = LV_COLOR_FORMAT_RGB565,
-    // 600x1600 全屏 960k 像素，取 1/4 做绘制缓冲（RGB565 约 469KB x2，走 PSRAM）
-    .buffer_px = JD9365TN_9_3IN_H_RES * JD9365TN_9_3IN_V_RES / 4,
-    .double_buffer = true,
-    .buff_dma = false,
-    .buff_spiram = true,
-    .sw_rotate = true,
-    .direct_mode = false,
-    .avoid_tearing = false,
     // 开机为竖屏；横屏由 BOOT 键(GPIO35)切换，见 rotate_key.c。
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,

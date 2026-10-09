@@ -305,13 +305,12 @@ static esp_err_t jd9365_5in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
         .dpi_clock_freq_mhz = DPI_CLK_FREQ_MHZ,
-        .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
-        // 📝 排查蓝屏时从 2 改成 1，但改完仍然蓝屏——真正解决问题的是后面的
-        //    DPI 时钟/porch 调整，**这里改 1 并非必需**。保持 1 只是因为本屏
-        //    走非 direct 的分块刷新、单缓冲已够用。
-        //    （本仓库 st7703_4in / axs15260_6_2in / fl7703_4in / gx610_12in
-        //      同样是非 direct 模式但用 num_fbs=2，均工作正常。）
-        .num_fbs = 1,
+        .in_color_format = LCD_COLOR_FMT_RGB565,
+        .out_color_format = LCD_COLOR_FMT_RGB565,
+        // 📝 排查蓝屏时曾从 2 改成 1，但改完仍然蓝屏——真正解决问题的是后面的
+        //    DPI 时钟/porch 调整，帧缓冲数量与蓝屏无关。现在整帧双缓冲防撕裂
+        //    需要 2 个 DPI 帧缓冲（见 lcd_display.c）。
+        .num_fbs = 2,
         .video_timing = {
             .h_size = JD9365_5IN_H_RES,
             .v_size = JD9365_5IN_V_RES,
@@ -324,7 +323,6 @@ static esp_err_t jd9365_5in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
             .vsync_back_porch = 24,
             .vsync_front_porch = 16,
         },
-        .flags.use_dma2d = true,
     };
 
     // 5. 创建 JD9365 面板（带厂家专用 init_cmds，不用组件内置默认序列）
@@ -372,24 +370,17 @@ static esp_err_t jd9365_5in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 // ------------------------------------------------------------------
 // 面板描述（竖屏 720x1280）
 //
-// ⚠️ 不要开 direct_mode + avoid_tearing：实测该组合下 esp_lvgl_port 靠
-//    DPI 的 on_refresh_done 回调给信号量，回调不来时 LVGL 任务会握着
-//    LVGL 互斥锁卡在 flush，app_main 里随后的 lvgl_port_lock 一并死锁
-//    （现象：日志停在 "Starting LVGL task"，屏幕停留在未初始化的蓝屏）。
-//    改用分块缓冲 + 内部 RAM DMA，不依赖 VSYNC 回调。
+// 📝 历史：DPI 时序修正前，esp_lvgl_port 的 direct_mode + avoid_tearing 组合在本屏
+//    上等不到 on_refresh_done，LVGL 任务握锁卡在 flush（日志停在 "Starting LVGL
+//    task"，屏幕停在蓝屏）。根因是当时 DPI 时序不对、视频流没跑起来。现在显示统一
+//    由 lcd_display.c 做整帧双缓冲场同步，同样依赖 DPI 帧完成回调；回调超过 100ms
+//    未到会打印"显示同步"告警，上板时若看到该告警优先复核本屏 DPI 时序。
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_jd9365_5in = {
     .name = "JD9365 5in",
     .h_res = JD9365_5IN_H_RES,
     .v_res = JD9365_5IN_V_RES,
     .color_format = LV_COLOR_FORMAT_RGB565,
-    .buffer_px = JD9365_5IN_H_RES * 50,
-    .double_buffer = false,
-    .buff_dma = true,
-    .buff_spiram = false,
-    .sw_rotate = true,
-    .direct_mode = false,
-    .avoid_tearing = false,
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,
     .lcd_init = jd9365_5in_lcd_init,

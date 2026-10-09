@@ -234,11 +234,10 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         // framebuffer 转成 RGB888 视频流，否则 framebuffer 会被错按 24 位解释。
         // 本屏已实机验证 LVGL、framebuffer 与 DSI 全链路 RGB565 显示正常；
         // 2 Lane、视频时序和厂家初始化序列保持不变。
-        .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
         .in_color_format = LCD_COLOR_FMT_RGB565,
         .out_color_format = LCD_COLOR_FMT_RGB565,
-        // 非 direct 分块刷新单缓冲即可（非硬性要求）
-        .num_fbs = 1,
+        // 整帧双缓冲防撕裂需要 2 个 DPI 帧缓冲（见 lcd_display.c）
+        .num_fbs = 2,
         .video_timing = {
             .h_size = JD9365TX_5_08IN_H_RES,
             .v_size = JD9365TX_5_08IN_V_RES,
@@ -249,7 +248,6 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
             .vsync_back_porch = 19,
             .vsync_front_porch = 120,  // vtotal = 861
         },
-        .flags.use_dma2d = true,
         .flags.disable_lp = true,  // 对齐厂家 SSD_MODE(0,1) 的连续 HS 视频模式
     };
     esp_lcd_panel_handle_t panel = NULL;
@@ -893,13 +891,6 @@ const lcd_panel_desc_t lcd_panel_jd9365tx_5_08in = {
     .h_res = JD9365TX_5_08IN_H_RES,
     .v_res = JD9365TX_5_08IN_V_RES,
     .color_format = LV_COLOR_FORMAT_RGB565,
-    .buffer_px = JD9365TX_5_08IN_H_RES * 50,
-    .double_buffer = false,
-    .buff_dma = true,
-    .buff_spiram = false,
-    .sw_rotate = true,
-    .direct_mode = false,
-    .avoid_tearing = false,
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,
     .lcd_init = jd9365tx_5_08in_lcd_init,

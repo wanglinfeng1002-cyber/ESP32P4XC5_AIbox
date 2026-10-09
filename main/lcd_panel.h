@@ -46,15 +46,10 @@ typedef struct {
     uint32_t h_res;                   // 物理水平分辨率
     uint32_t v_res;                   // 物理垂直分辨率
 
-    // ---- LVGL 显示接入参数（对应 lvgl_port_display_cfg_t）----
+    // ---- LVGL 显示接入参数 ----
+    // 缓冲、旋转与防撕裂统一由 lcd_display.c 处理（整屏 DIRECT 渲染 + PPA 整帧旋转 +
+    // DPI 双帧缓冲场同步），面板只需保证 DPI num_fbs = 2，并把真正的 DPI 句柄交出来。
     lv_color_format_t color_format;   // 必须与面板 DPI 输入一致（RGB565/RGB888）
-    uint32_t buffer_px;               // LVGL 绘制缓冲像素数
-    bool double_buffer;
-    bool buff_dma;                    // 仅 RGB565 可用
-    bool buff_spiram;
-    bool sw_rotate;
-    bool direct_mode;
-    bool avoid_tearing;
     lv_display_rotation_t init_rotation;  // 初始旋转（横屏用 LV_DISPLAY_ROTATION_90）
     uint32_t task_stack;              // lvgl_port 任务栈（图表 printf 吃栈，≥16K 稳）
 

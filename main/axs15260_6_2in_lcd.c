@@ -90,7 +90,7 @@ static esp_err_t axs15260_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 
     // 5. DPI 视频时序（452x1280 60Hz, RGB888，全链路 24bpp）
     esp_lcd_dpi_panel_config_t dpi_config =
-        AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB888);
+        AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB888);
     dpi_config.num_fbs = 2;
     dpi_config.in_color_format = LCD_COLOR_FMT_RGB888;
     dpi_config.out_color_format = LCD_COLOR_FMT_RGB888;
@@ -118,7 +118,7 @@ static esp_err_t axs15260_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     // 7. 开背光
     gpio_set_level(pin_bl, 1);
 
-    // 8. 对外返回底层 DPI 面板句柄：lvgl_port_add_disp_dsi 需要真正的 DPI 面板
+    // 8. 对外返回底层 DPI 面板句柄：防撕裂显示要从真正的 DPI 面板取帧缓冲（lcd_display.c）
     //    来注册色彩传输完成回调；若返回 vendor 包装句柄会解引用空指针崩溃。
     esp_lcd_panel_handle_t dpi_panel = esp_lcd_axs15260_get_dpi_panel(panel);
     *out_panel = dpi_panel ? dpi_panel : panel;
@@ -253,13 +253,6 @@ const lcd_panel_desc_t lcd_panel_axs15260_6_2in = {
     .h_res = AXS15260_LCD_HOR_RES,
     .v_res = AXS15260_LCD_VER_RES,
     .color_format = LV_COLOR_FORMAT_RGB888,
-    .buffer_px = AXS15260_LCD_HOR_RES * AXS15260_LCD_VER_RES / 4,
-    .double_buffer = true,
-    .buff_dma = false,
-    .buff_spiram = true,
-    .sw_rotate = true,
-    .direct_mode = false,
-    .avoid_tearing = false,
     .init_rotation = LV_DISPLAY_ROTATION_90,
     .task_stack = 16384,
     .lcd_init = axs15260_lcd_init,
