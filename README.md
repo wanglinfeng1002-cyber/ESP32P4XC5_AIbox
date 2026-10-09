@@ -1,6 +1,6 @@
 # ESP32-P4 MIPI-DSI 屏幕 + LVGL
 
-ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD9366TC、JD9365、JD9365DA、JD9365TN、FL7703 和 FL7707N 等 MIPI-DSI 屏，用 LVGL 显示 `lv_demo_widgets`（可切换为条形屏桌面钢琴）。各屏共用同一 DSI 接口与 AIbox 控制引脚，编译期选择一块屏；BOOT 键（GPIO35）运行时切换横竖屏。
+ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD9366TC、JD9365、JD9365DA、JD9365TN、FL7703 和 FL7707N 等 MIPI-DSI 屏，用 LVGL 显示 `lv_demo_widgets`（12 寸 GX610 条形屏带触摸时为桌面钢琴，无触摸时为条形屏展示界面）。各屏共用同一 DSI 接口与 AIbox 控制引脚，编译期选择一块屏；BOOT 键（GPIO35）运行时切换横竖屏。
 
 ## 架构：面板描述表
 
@@ -13,7 +13,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 | `main/axs15260_6_2in_lcd.c/.h` | 6.2 寸 AXS15260 面板初始化 + 内置触摸，填 `lcd_panel_axs15260_6_2in` |
 | `main/st7701_2_76in_lcd.c/.h` | 2.76 寸 ST7701 面板初始化 + CST826 触摸，填 `lcd_panel_st7701_2_76in` |
 | `main/st7701_2_1in_lcd.c/.h` | 2.1 寸 ST7701 面板初始化（无触摸），填 `lcd_panel_st7701_2_1in` |
-| `main/gx610_12in_lcd.c/.h` | 12 寸 GX610 面板初始化 + TW31xx 触摸，填 `lcd_panel_gx610_12in` |
+| `main/gx610_12in_lcd.c/.h` | 12 寸 GX610 面板初始化 + TW31xx 触摸，填 `lcd_panel_gx610_12in`；同文件导出无触摸版 `lcd_panel_gx610_12in_notouch` |
 | `main/jd9366_10_1in_lcd.c/.h` | 10.1 寸 JD9366 面板初始化 + JD9366T BackDoor 触摸，填 `lcd_panel_jd9366_10_1in` |
 | `main/jd9365_10_1in_lcd.c/.h` | 10.1 寸 JD9365 面板初始化（无触摸），填 `lcd_panel_jd9365_10_1in` |
 | `main/jd9365_5in_lcd.c/.h` | 5 寸 JD9365 8862A 面板初始化 + FT6336U 触摸，填 `lcd_panel_jd9365_5in` |
@@ -27,13 +27,14 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 | `main/jd9366tc_10_25in_lcd.c/.h` | 10.25 寸 JD9366TC 长条屏（INX A325，720×1920，无触摸），填 `lcd_panel_jd9366tc_10_25in` |
 | `main/rotate_key.c/.h` | BOOT 键（GPIO35）横竖屏切换，面板无关的通用模块 |
 | `main/ui_piano.c/.h` + `main/piano_audio.c/.h` | 条形屏桌面钢琴 UI + ES8389 实时合成发声（`LVGL_APP_PIANO` 开关） |
-| `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`；仅 `LVGL_DEMO_BENCHMARK`/`LVGL_APP_PIANO` 两个应用级开关，无面板相关 `#if` |
+| `main/ui_strip.c/.h` | 无触摸条形屏展示界面（`LVGL_APP_STRIP` 开关） |
+| `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表接入 esp_lvgl_port 显示 + 触摸 + `lv_demo_widgets`；仅 `LVGL_DEMO_BENCHMARK`/`LVGL_APP_PIANO`/`LVGL_APP_STRIP` 三个应用级开关，无面板相关 `#if` |
 | `main/lcd_panel_select.h` | 用 `#define LCD_PANEL_ACTIVE lcd_panel_xxx` 选当前屏 |
 | `main/main.c` | 统一配置 6 个信号 → `pd->lcd_init` → 可选 `touch_prepare` → `lvgl_start` |
 
 ### 换屏 / 加新屏
 
-- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in` / `lcd_panel_st7703_4in_round` / `lcd_panel_fl7707n_9_2in` / `lcd_panel_jd9365da_3_4in` / `lcd_panel_jd9365da_4in` / `lcd_panel_jd9365tn_9_3in` / `lcd_panel_jd9366tc_10_25in`，重新编译。
+- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_gx610_12in_notouch` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in` / `lcd_panel_st7703_4in_round` / `lcd_panel_fl7707n_9_2in` / `lcd_panel_jd9365da_3_4in` / `lcd_panel_jd9365da_4in` / `lcd_panel_jd9365tn_9_3in` / `lcd_panel_jd9366tc_10_25in`，重新编译。
 - **加新屏**：① 写一个 `xxx_lcd.c`（实现 `lcd_init`/`touch_attach`，填一份 `lcd_panel_desc_t`）；② 在 `main/lcd_panel.h` 加一行 `extern`；③ 在 `lcd_panel_select.h` 指向它。**其他文件一律不动。**
 
 依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、本地 `components/esp_lcd_gx610`、本地 `components/esp_lcd_jd9366` + `components/esp_lcd_touch_jd9366`、本地 `components/esp_lcd_jd9365`、本地 `components/esp_lcd_fl7703` + `components/esp_lcd_touch_ft6336u`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_codec_dev ~1.5`（钢琴发声）和各屏触摸组件。FL7707N（9.2 寸）复用 `components/esp_lcd_fl7703` 组件（同族命令通道，只换初始化表与时序）。LVGL 由 `esp_lvgl_port` 后台任务驱动。
@@ -102,6 +103,15 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 ## 桌面钢琴（条形屏）
 
 `main/lvgl_demo.h` 的 `LVGL_APP_PIANO` 开关：为 GX610 12 寸 1920×140 横屏设计的钢琴 UI（`ui_piano.c`，纯 LVGL、按逻辑分辨率自适应，换屏也能用），发声走 `piano_audio.c`：ES8389 codec + I2S + 内置加法合成器，纯实时合成无采样文件，依赖 `espressif/esp_codec_dev`（必须开 `CODEC_I2C_BACKWARD_COMPATIBLE`，否则新版 i2c_master 与触摸的 legacy i2c 驱动冲突）。多点触摸事件经 `touch_listener` 直通钢琴 UI，支持和弦。
+
+## 条形屏展示界面（12 寸无触摸）
+
+模组不带 TW3118 触摸时，把 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_gx610_12in_notouch`。它与 `lcd_panel_gx610_12in` 共用同一套面板初始化、DSI 时序和显示参数（140×1920 RGB565，旋转 90° 为 1920×140 横屏），区别只有：
+
+- 共享复位释放后不探测触摸 I2C，不创建 LVGL 输入设备，也不注册多点直连；
+- `LVGL_APP_PIANO` 自动为 0，`LVGL_APP_STRIP` 自动为 1，加载 `main/ui_strip.c`：屏信息 + 运行时长、实时曲线、频谱柱、滚动字幕、加载转圈，全部由 `lv_timer` 自动驱动，不需要任何输入。BOOT 键切到竖屏（140×1920）时卡片自动改为纵向排列。
+
+屏上文字为英文：当前 LVGL 只启用了 Montserrat 字库，不含中文字形。客户界面需要中文时，需要另外启用 CJK 字库或生成自定义字库。客户自己的界面可以直接替换 `lvgl_demo.c` 中 `ui_strip_create()` 的调用。
 
 ## 构建与烧录
 

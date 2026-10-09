@@ -34,6 +34,13 @@ extern "C" {
 #define LVGL_APP_PIANO  LCD_PANEL_ACTIVE_IS_GX610
 #endif
 
+// ====== 📟 条形屏展示界面（LVGL_DEMO_BENCHMARK=1 或 LVGL_APP_PIANO=1 时本开关无效）======
+// 1 = 无触摸条形屏展示界面（ui_strip.c，为 1920x140 设计，纯自动动画，无需输入）
+// 默认仅无触摸 GX610 启用；如需强制覆盖，在编译参数里显式定义 LVGL_APP_STRIP=0/1。
+#ifndef LVGL_APP_STRIP
+#define LVGL_APP_STRIP  LCD_PANEL_ACTIVE_IS_STRIP
+#endif
+
 // 用面板描述 + 已建好的面板句柄启动 LVGL（含触摸，触摸失败不影响显示），
 // 并加载 lv_demo_widgets。LVGL 刷新由 esp_lvgl_port 后台任务负责。
 esp_err_t lvgl_start(const lcd_panel_desc_t *panel_desc,

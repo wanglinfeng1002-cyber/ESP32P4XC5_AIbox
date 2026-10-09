@@ -86,6 +86,7 @@ extern const lcd_panel_desc_t lcd_panel_axs15260_6_2in; // 6.2  寸 452x1280 RGB
 extern const lcd_panel_desc_t lcd_panel_st7701_2_76in;  // 2.76 寸 480x480  RGB565 CST826
 extern const lcd_panel_desc_t lcd_panel_st7701_2_1in;   // 2.1  寸 480x480  RGB565 无触摸
 extern const lcd_panel_desc_t lcd_panel_gx610_12in;     // 12 寸 140x1920 RGB565 内置触摸（横屏旋转90°）
+extern const lcd_panel_desc_t lcd_panel_gx610_12in_notouch; // 12 寸 140x1920 RGB565 无触摸（横屏旋转90°）
 extern const lcd_panel_desc_t lcd_panel_jd9366_10_1in;  // 10.1 寸 800x1280 RGB565 JD9366T 触摸
 extern const lcd_panel_desc_t lcd_panel_jd9365_10_1in;  // 10.1 寸 800x1280 RGB565 无触摸
 extern const lcd_panel_desc_t lcd_panel_fl7703_4in;     // 4    寸 720x720  RGB565 触摸 FT6336U

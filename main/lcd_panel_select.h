@@ -6,6 +6,7 @@
 //     - lcd_panel_st7701_2_76in  2.76 寸 480x480  RGB565 触摸 CST826
 //     - lcd_panel_st7701_2_1in   2.1  寸 480x480  RGB565 无触摸（球形显示）
 //     - lcd_panel_gx610_12in     12 寸 140x1920 RGB565 内置触摸（条形，横屏旋转 90°）
+//     - lcd_panel_gx610_12in_notouch 12 寸 140x1920 RGB565 无触摸（同上，模组不带触摸，加载条形屏展示界面）
 //     - lcd_panel_jd9366_10_1in  10.1 寸 800x1280 RGB565 JD9366T 触摸
 //     - lcd_panel_jd9365_10_1in  10.1 寸 800x1280 RGB565 无触摸
 //     - lcd_panel_fl7703_4in     4    寸 720x720  RGB565 触摸 FT6336U(定制地址 0x48)
@@ -28,6 +29,7 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365_10_1in
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7703_4in
 // #define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in
+// #define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in_notouch
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_1in
 #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_76in
 // #define LCD_PANEL_ACTIVE   lcd_panel_axs15260_6_2in
@@ -49,3 +51,9 @@
 #define _LCD_PANEL_IS_GX610_2(t) _LCD_PANEL_TOKEN_##t
 #define _LCD_PANEL_IS_GX610_1(t) _LCD_PANEL_IS_GX610_2(t)
 #define LCD_PANEL_ACTIVE_IS_GX610 _LCD_PANEL_IS_GX610_1(LCD_PANEL_ACTIVE)
+
+// 无触摸 GX610 不能弹钢琴，改加载条形屏展示界面（ui_strip.c）；判定原理同上。
+#define _LCD_PANEL_STRIP_TOKEN_lcd_panel_gx610_12in_notouch 1
+#define _LCD_PANEL_IS_STRIP_2(t) _LCD_PANEL_STRIP_TOKEN_##t
+#define _LCD_PANEL_IS_STRIP_1(t) _LCD_PANEL_IS_STRIP_2(t)
+#define LCD_PANEL_ACTIVE_IS_STRIP _LCD_PANEL_IS_STRIP_1(LCD_PANEL_ACTIVE)

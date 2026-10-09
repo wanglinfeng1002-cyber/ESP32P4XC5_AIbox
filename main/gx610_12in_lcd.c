@@ -3,6 +3,7 @@
 // 面板时序/初始化命令由组件 esp_lcd_gx610 提供（与 AXS15260 同族）。物理竖屏
 // 140x1920，本工程按范例做横屏：LVGL 逻辑 1920x140，软件旋转 90° 写入物理帧缓冲。
 // 引脚由 main.c 传入（与其他屏共用 DSI 接口）。
+// 同时导出无触摸版 lcd_panel_gx610_12in_notouch（模组不带 TW3118，显示参数相同）。
 
 #include "gx610_12in_lcd.h"
 
@@ -296,4 +297,38 @@ const lcd_panel_desc_t lcd_panel_gx610_12in = {
     .touch_prepare = gx610_touch_prepare,
     .touch_attach = gx610_touch_attach,
     .touch_listen = gx610_touch_listen,
+};
+
+// ------------------------------------------------------------------
+// 无触摸版本：同一块 GX610 面板，模组不带 TW3118 触摸。
+// 不在共享复位后探测 I2C，也不挂 LVGL indev；显示参数与触摸版完全一致。
+// ------------------------------------------------------------------
+static esp_err_t gx610_lcd_init_notouch(gpio_num_t pin_rst, gpio_num_t pin_bl,
+                                        const lcd_touch_pins_t *touch_pins,
+                                        esp_lcd_panel_handle_t *out_panel,
+                                        esp_lcd_panel_handle_t *out_ctrl,
+                                        esp_lcd_panel_io_handle_t *out_io)
+{
+    (void)touch_pins;
+    return gx610_lcd_init(pin_rst, pin_bl, NULL, out_panel, out_ctrl, out_io);
+}
+
+const lcd_panel_desc_t lcd_panel_gx610_12in_notouch = {
+    .name = "GX610 12in 无触摸",
+    .h_res = GX610_LCD_H_RES,
+    .v_res = GX610_LCD_V_RES,
+    .color_format = LV_COLOR_FORMAT_RGB565,
+    .buffer_px = GX610_LCD_H_RES * GX610_LCD_V_RES / 4,
+    .double_buffer = true,
+    .buff_dma = false,
+    .buff_spiram = true,
+    .sw_rotate = true,
+    .direct_mode = false,
+    .avoid_tearing = false,
+    .init_rotation = LV_DISPLAY_ROTATION_90,
+    .task_stack = 16384,
+    .lcd_init = gx610_lcd_init_notouch,
+    .touch_prepare = NULL,
+    .touch_attach = NULL,
+    .touch_listen = NULL,
 };

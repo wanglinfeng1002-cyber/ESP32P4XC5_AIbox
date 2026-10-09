@@ -12,6 +12,7 @@
 #include "piano_audio.h"
 #include "rotate_key.h"
 #include "ui_piano.h"
+#include "ui_strip.h"
 
 static const char *TAG = "lvgl";
 
@@ -142,6 +143,9 @@ esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
             ESP_LOGW(TAG, "⚠️ 钢琴发声初始化失败，仅显示键盘（无声）");
         }
         const char *app_name = "桌面钢琴 UI";
+#elif LVGL_APP_STRIP
+        ui_strip_create(NULL);
+        const char *app_name = "条形屏展示界面";
 #else
         // ⚠️ lv_demo_widgets 按 LV_HOR_RES 选布局（lv_demo_widgets_components.c）：
         //      <=320 SMALL / <720 MEDIUM / 否则 LARGE
