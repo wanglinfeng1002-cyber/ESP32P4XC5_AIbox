@@ -166,9 +166,17 @@ menu "USB 扩展副屏配置"
         config APP_PANEL_ST7701_2_8IN
             bool "ST7701 2.8 寸圆屏 480x480（RGB565，同向显示）"
 
+        config APP_PANEL_ST7701_2_1IN
+            bool "ST7701 2.1 寸圆屏 480x480（RGB565，同向显示，无触摸）"
+
         config APP_PANEL_AXS15260_6_2IN
             bool "AXS15260D 6.2 寸 452x1280（Windows 横屏 1280x452，需旋转 90°）"
     endchoice
+
+    # 2.8/2.1 寸同为 ST7701 480x480，DSI/DPI 时序一致，仅初始化序列与触摸不同。
+    config APP_PANEL_ST7701
+        bool
+        default y if APP_PANEL_ST7701_2_8IN || APP_PANEL_ST7701_2_1IN
 
     config TUSB_VID
         hex "USB 设备 VID"
@@ -176,6 +184,7 @@ menu "USB 扩展副屏配置"
 
     config APP_USB_TOUCH_ENABLE
         bool "启用触摸回传（HID 触摸屏接口）"
+        depends on !APP_PANEL_ST7701_2_1IN
         default y
 
     config TUSB_PID
@@ -196,12 +205,12 @@ menu "USB 扩展副屏配置"
 
     config USB_EXTEND_SCREEN_HEIGHT
         int "Windows 侧高度"
-        default 480 if APP_PANEL_ST7701_2_8IN
+        default 480 if APP_PANEL_ST7701
         default 452
 
     config USB_EXTEND_SCREEN_WIDTH
         int "Windows 侧宽度"
-        default 480 if APP_PANEL_ST7701_2_8IN
+        default 480 if APP_PANEL_ST7701
         default 1280
 
     config USB_EXTEND_SCREEN_JPEG_QUALITY

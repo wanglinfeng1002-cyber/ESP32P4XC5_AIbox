@@ -1,6 +1,6 @@
 # USB 副屏（显示 + 触摸 + 驱动 U 盘）
 
-当前默认面板为 AXS15260D 6.2 寸（452×1280，RGB888），Windows 副屏分辨率为 1280×452，PPA 旋转 90°，触摸作逆变换后以 HID 回传 Windows；同时以 MSC U 盘曝露 `assets` FAT 分区，内置 Windows 驱动安装包。实现基于乐鑫 `usb_extend_screen` 示例，显示走 Vendor Bulk，触摸走 HID，U 盘走 MSC，不含音频 UAC。ST7701 2.8 寸保留为可选配置。
+当前默认面板为 ST7701 2.1 寸圆屏（480×480，RGB565，无触摸，HID 接口随之关闭），Windows 副屏分辨率为 480×480，不旋转。AXS15260D 6.2 寸（452×1280，RGB888）为可选面板，Windows 副屏 1280×452，PPA 旋转 90°，触摸作逆变换后以 HID 回传 Windows；同时以 MSC U 盘曝露 `assets` FAT 分区，内置 Windows 驱动安装包。实现基于乐鑫 `usb_extend_screen` 示例，显示走 Vendor Bulk，触摸走 HID，U 盘走 MSC，不含音频 UAC。ST7701 2.8 寸保留为可选配置。
 
 AXS15260 触摸使用 I2C1 地址 0x3B、GPIO27 下降沿，空闲期等待中断，按下期间 20ms 跟踪；GPIO26 复位由 LCD 统一处理。触摸配置 `isr_service_installed=true`，复用板级共享 GPIO ISR 服务。
 

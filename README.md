@@ -27,7 +27,7 @@
 
 - ESP-IDF：`v6.1`（主控为 **ESP32-P4X**，即 ESP32-P4 芯片 v3.x；`idf_component.yml` 最低要求 v5.5.3，
   2026-10-07 起按 6.1 重新生成 `sdkconfig` 并以 6.1 构建验证）
-- 当前屏幕：AXS15260D 6.2 寸，物理分辨率 452×1280、RGB888、2 Lane 1000Mbps；USB 副屏为 1280×452，PPA 旋转 90°，触摸坐标作对应逆变换。保留 ST7701 2.8 寸作为可选面板。
+- 当前屏幕：ST7701 2.1 寸圆屏，480×480、RGB565、2 Lane 400Mbps，无触摸；USB 副屏为 480×480，不旋转。可选面板：AXS15260D 6.2 寸（452×1280、RGB888，USB 副屏 1280×452，PPA 旋转 90°，带触摸）和 ST7701 2.8 寸（480×480，CST826 触摸）。
 - USB 副屏：TinyUSB Vendor Bulk + HID 触摸回传 + MSC 驱动 U 盘（预置 Windows 扩展屏驱动）
 - 音频：ES8389 Codec（I2C0 + I2S，PA 控制 IO31，开机播放提示音）
 - `espressif/esp-serial-flasher`：`2.0.0`（SDIO 首刷，1-bit，默认开启）
@@ -38,7 +38,9 @@
 
 2.8 寸参数沿用 `xiaozhi-p4c5` 分支的 `sila-p4c5-2.8in` 板卡：水平后沿/同步/前沿为 40/20/40，垂直为 30/20/30，C7=0x00 修正水平镜像。板卡不保证 DSI 读返回，因此驱动只下发初始化命令，跳过读取屏幕 ID。GPIO26 由 LCD 统一复位，CST826 复用 I2C1 GPIO28/29，20ms 轮询，不再次复位共享引脚。PHY 使用 LDO3 2500mV，时钟源自动按 P4 芯片版本选择。该实现已适配 ESP-IDF 6.1 的 DPI 色彩格式接口。
 
-当前默认配置 `CONFIG_APP_PANEL_AXS15260_6_2IN=y`，USB 产品描述符及 HID 坐标同步为 1280×452。AXS15260 触摸使用 I2C1 地址 0x3B、GPIO27 中断，与 SC7A20/AXP 共用板级 GPIO ISR 服务；不重复复位 GPIO26。如改为 2.8 寸，需同步选择 ST7701 并把 Windows 分辨率改为 480×480。初始化成功日志仅证明主控流程完成，画面和触摸准确性必须接屏实际确认。
+2.1 寸与 2.8 寸共用 `main/st7701_lcd.c` 的复位、背光（GPIO26/GPIO30）和 DSI/DPI 时序，由 `CONFIG_APP_PANEL_ST7701_2_1IN` 切换为 2.1 寸专用初始化序列（移植自 `mipi_lcd` 分支 `st7701_2_1in_lcd.c`）。2.1 寸无触摸，Kconfig 会自动关闭 `APP_USB_TOUCH_ENABLE`，USB 仍为含 MSC 的复合设备。
+
+当前默认配置 `CONFIG_APP_PANEL_ST7701_2_1IN=y`，Windows 分辨率 480×480。切回 6.2 寸时选择 `CONFIG_APP_PANEL_AXS15260_6_2IN`，打开触摸，并把 Windows 分辨率改为 1280×452。AXS15260 触摸使用 I2C1 地址 0x3B、GPIO27 中断，与 SC7A20/AXP 共用板级 GPIO ISR 服务；不重复复位 GPIO26。如改为 2.8 寸，需同步选择 ST7701 并把 Windows 分辨率改为 480×480。初始化成功日志仅证明主控流程完成，画面和触摸准确性必须接屏实际确认。
 
 板级 GPIO ISR 服务由 `main/board_gpio_isr.c` 串行安装，SC7A20 与 AXP 共用，避免重复安装和并发竞争。AXP 底层回调记录每轮 I2C 错误，状态读取或清除失败时停止生成该轮验收证据；注册 IRQ 失败会回收任务。ES8389 在 Codec 接管前先启用 I2S，并检查音量设置及 PCM 写入结果；写入失败关闭 PA 并报告错误，不输出播放完成。CST826 空闲期间连续读取失败也会上报，每五秒最多一条，防止触摸掉线被先前成功事件掩盖。
 
@@ -364,7 +366,7 @@ P4 Hosted WiFi 已启动，C5 已响应 Req_WifiStart
 - `main/es8389_sound.c`：ES8389 Codec 初始化与开机提示音。
 - `main/panel_select.h`：按 `CONFIG_APP_PANEL_*` 选择面板驱动与分辨率。
 - `main/axs15260_lcd.c`：AXS15260D 6.2 寸屏（默认，驱动在 `components/esp_lcd_axs15260`）。
-- `main/st7701_lcd.c`、`main/cst826_touch.c`：ST7701 2.8 寸圆屏与 CST826 触摸（可选）。
+- `main/st7701_lcd.c`、`main/cst826_touch.c`：ST7701 2.1 寸（当前默认，无触摸）/2.8 寸圆屏与 CST826 触摸（2.8 寸）。
 - `main/usb_screen/`：USB 副屏（Vendor Bulk 显示 + HID 触摸 + MSC U 盘），见该目录 README。
 - `main/c5_firmware/`：内嵌的四段 C5 二进制（也用于 U14 UART 手动烧录）。
 - `main/idf_component.yml`：官方下载器、Hosted、WiFi Remote、TinyUSB、Codec 组件版本。
