@@ -13,11 +13,33 @@
 #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
+#include "esp_idf_version.h"
 #if SOC_SDMMC_IO_POWER_EXTERNAL
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
 #endif
 
+// 参照 esp_hosted 官方示例 examples/host_sdcard_with_hosted（ESP-IDF Issue 16233）：
+// Hosted 走 SDIO 且 IDF >= 6.0 时，SDMMC Host 控制器由 Hosted 创建并独占管理，
+// SD 卡只在其上添加/移除 Slot 0，不再自行 init/deinit 整个控制器。
+#if CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE && (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0))
+#define WORKAROUND_HOSTED_DOES_SDMMC_HOST_INIT 1
+#else
+#define WORKAROUND_HOSTED_DOES_SDMMC_HOST_INIT 0
+#endif
+
 static const char *SD_TAG = "SD扫描器";
+
+#if WORKAROUND_HOSTED_DOES_SDMMC_HOST_INIT
+static esp_err_t sdmmc_host_init_dummy(void)
+{
+    return ESP_OK;
+}
+
+static esp_err_t sdmmc_host_deinit_dummy(void)
+{
+    return ESP_OK;
+}
+#endif
 
 // 全局文件夹信息缓存
 static sd_folder_info_t g_folder_cache[10];
@@ -293,11 +315,18 @@ esp_err_t sd_scanner_mount(sd_scanner_handle_t handle)
 
     ESP_LOGI(SD_TAG, "🔧 正在初始化SD卡...");
 
-    // ESP-IDF v5.5.4 在一个 SDMMC Host 下维护两个 Slot 的独立上下文。
-    // Hosted WiFi 固定使用 Slot 1，SD 卡固定使用 Slot 0；DEINIT_ARG 保证卸载时
-    // 只释放 Slot 0，而不是整体关闭仍由 Hosted 使用的 SDMMC Host。
+    // 一个 SDMMC Host 控制器下挂两个 Slot：Hosted WiFi 固定 Slot 1，SD 卡固定 Slot 0。
+    // DEINIT_ARG 使 FATFS 卸载时调用 deinit_p(Slot 0) 即 sdmmc_host_deinit_slot()，
+    // IDF 6.1 中它只移除 Slot 0，Slot 1 仍在时保留控制器，不影响 Hosted。
     ESP_LOGI(SD_TAG, "💾 使用SDMMC Slot 0，Hosted WiFi 保持使用 Slot 1");
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+#if WORKAROUND_HOSTED_DOES_SDMMC_HOST_INIT
+    // 控制器已由 esp_hosted_init() 创建，与官方示例一致替换为空操作；
+    // 设置了 DEINIT_ARG 后 FATFS 实际调用的是 deinit_p，deinit 仅为保持与官方示例一致。
+    host.init = &sdmmc_host_init_dummy;
+    host.deinit = &sdmmc_host_deinit_dummy;
+    ESP_LOGI(SD_TAG, "💾 SDMMC Host 控制器由 ESP-Hosted 管理，SD卡只添加 Slot 0");
+#endif
     // 高速模式（40MHz），若卡或布线不支持会在初始化协商时回退
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
     host.slot = SDMMC_HOST_SLOT_0;
@@ -353,6 +382,11 @@ esp_err_t sd_scanner_mount(sd_scanner_handle_t handle)
         } else {
             ESP_LOGE(SD_TAG, "❌ 初始化SD卡失败 (%s)。请确保SD卡线路有上拉电阻。", esp_err_to_name(ret));
         }
+#if WORKAROUND_HOSTED_DOES_SDMMC_HOST_INIT
+        if (ret == ESP_ERR_INVALID_ARG) {
+            ESP_LOGE(SD_TAG, "❌ 添加 Slot 0 参数无效，可能 ESP-Hosted 尚未创建 SDMMC Host 控制器，需先调用 esp_hosted_init()");
+        }
+#endif
         scanner->card = NULL;
         esp_err_t power_ret = release_sd_power_control(scanner);
         if (power_ret != ESP_OK) {

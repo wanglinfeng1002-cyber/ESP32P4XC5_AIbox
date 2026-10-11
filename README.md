@@ -129,11 +129,12 @@ python -m esptool --chip esp32c5 -p COMx -b 460800 write_flash 0x2000 main/c5_fi
    然后把 GPIO28 释放为高、按正常模式复位 C5。
 5. 显式 `esp_hosted_init()`：复位 C5，在 Slot 1 上建立 SDIO 传输
    （40 MHz **1-bit**，D1=IO15 作中断线），识别 Slave `esp32c5`。
-6. 启动远程 WiFi（STA）。Hosted 或 WiFi 启动失败时 `app_main` 直接返回，不复位重试，
-   此时屏幕/USB 副屏/外设测试任务仍在运行。
-7. 在 Slot 0 上挂载 SD 卡（片内 LDO4 供电）并扫描文件；卸载时靠
-   `SDMMC_HOST_FLAG_DEINIT_ARG` 只释放 Slot 0，不影响 Slot 1 的 Hosted。
-8. 创建周期 WiFi 扫描任务（默认 30 s 一次）。
+6. 启动远程 WiFi（STA）。WiFi 初始化或启动失败时不复位重试，只跳过 WiFi，继续第 7 步；
+   仅 `esp_hosted_init()` 本身失败（SDMMC Host 控制器未创建）时 `app_main` 直接返回。
+   屏幕/USB 副屏/外设测试任务始终在运行。
+7. 在 Slot 0 上挂载 SD 卡（片内 LDO4 供电）并扫描文件；控制器沿用 Hosted 创建的那个，
+   卸载时靠 `SDMMC_HOST_FLAG_DEINIT_ARG` 只释放 Slot 0，不影响 Slot 1 的 Hosted。
+8. WiFi 就绪时创建周期 WiFi 扫描任务（默认 30 s 一次）。
 
 ESP-Hosted 原有的自动构造初始化已在根 `CMakeLists.txt` 中关闭，由
 `main.c` 显式控制初始化顺序。
@@ -202,20 +203,26 @@ esp_vfs_fat_sdmmc_mount(MOUNT_POINT, &host, &slot_config, &mount_config, &card);
   卸载或挂载失败时要用 `sd_pwr_ctrl_del_on_chip_ldo()` 对称释放
   （见 `release_sd_power_control()`）。
 
-另外，`esp_vfs_fat_sdmmc_mount()` 内部也会调 `sdmmc_host_init()`；由于 Hosted
-已经初始化过，它返回 `ESP_ERR_INVALID_STATE`，VFS 层将其视为"已就绪"继续走
-Slot 初始化——所以两边不需要谁给谁让路。
+另外，控制器的创建参照 esp_hosted 官方示例
+`managed_components/espressif__esp_hosted/examples/host_sdcard_with_hosted`
+（对应 [ESP-IDF Issue 16233](https://github.com/espressif/esp-idf/issues/16233)）：
+`CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y` 且 IDF >= 6.0 时，`sd_scanner.c` 把
+`host.init`/`host.deinit` 换成空操作，控制器只由 `esp_hosted_init()` 创建，SD 卡只在其上
+添加 Slot 0。与官方示例不同的是保留了 `DEINIT_ARG`：卸载时 FATFS 调用
+`deinit_p` = `sdmmc_host_deinit_slot(SLOT_0)`，IDF 6.1 中它只移除 Slot 0，Slot 1 仍在时
+控制器保留，因此可以反复插拔重新挂载。
 
 ### 3. 初始化顺序（`main.c` 中固定为：Hosted 在前，SD 卡在后）
 
 ```text
+c5_sdio_flash_if_needed()    → 首刷器自建并全局释放 SDMMC Host（结束后控制器不存在）
 esp_hosted_init()            → 全局 sdmmc_host_init() + Slot1 + 复位并枚举 C5
-esp_wifi_remote_init/start() → WiFi 就绪
+esp_wifi_remote_init/start() → WiFi 就绪（失败只跳过 WiFi，不影响下一步）
 sd_scanner_init_and_scan()   → Slot0 + LDO4 + 挂载 FATFS + 扫描文件
 ```
 
-顺序不能倒过来：Hosted 启动时会硬复位 C5 并建立传输，放在最前保证
-SDIO 链路最先就绪；SD 卡随后加入只动 Slot 0 的资源。运行期间两个 Slot
+顺序不能倒过来：SD 卡挂载依赖 Hosted 已创建的控制器；C5 首刷器的 port deinit 调用的是
+全局 `sdmmc_host_deinit()`，SD 卡若先挂载会被它连带移除。SD 卡随后加入只动 Slot 0 的资源。运行期间两个 Slot
 的命令由 SDMMC 驱动内部互斥锁串行调度，共享控制器带宽，功能上互不干扰。
 
 ### 4. 运行期共存与卸载
@@ -225,7 +232,8 @@ SDIO 链路最先就绪；SD 卡随后加入只动 Slot 0 的资源。运行期�
 - 需要热插拔 SD 卡时，调用 `sd_scanner_unmount()`：只释放 Slot 0 与 LDO4，
   WiFi 不断线；重新插卡后再 `sd_scanner_init_and_scan()`。
 - 反例警告：任何代码路径都**不允许**在 Hosted 运行期间调用全局
-  `sdmmc_host_deinit()`。
+  `sdmmc_host_deinit()`；`esp_hosted_deinit()` 内部的 `hosted_sdio_deinit()` 同样会调用它，
+  SD 卡挂载后也不要调用。
 
 ## 构建和烧录 P4
 

@@ -297,9 +297,12 @@ void app_main(void)
     }
 
     // esp_hosted 的自动构造入口已在根 CMakeLists 中移除，避免它抢先占用 SDMMC Host。
+    // esp_hosted_init() 返回成功时已同步创建 SDMMC Host 控制器并添加 Slot 1，
+    // SD 卡挂载依赖这个控制器（见 sd_scanner.c 的官方示例 workaround），因此这里失败只能停止。
     err = esp_hosted_init();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "显式初始化 ESP-Hosted 传输层失败：%s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "显式初始化 ESP-Hosted 传输层失败：%s；SDMMC Host 未创建，WiFi 与 SD卡均跳过",
+                 esp_err_to_name(err));
         return;
     }
 
@@ -307,33 +310,40 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
 
+    // 参照官方示例 host_sdcard_with_hosted 的顺序：Hosted/WiFi 在前，SD 卡在后。
+    // WiFi 失败时控制器仍由 Hosted 持有，SD 卡照常挂载，便于板级验收分别定位。
+    bool wifi_ready = false;
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     if (init_wifi_remote_once(&cfg) != ESP_OK) {
-        ESP_LOGW(TAG, "SDIO 通讯未建立，程序停止（不复位、不重连）。修好硬件后重新上电即可。");
-        return;
-    }
+        ESP_LOGW(TAG, "SDIO 通讯未建立，WiFi 停止（不复位、不重连），继续挂载 SD卡。修好硬件后重新上电即可。");
+    } else {
+        ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
+                                                            WIFI_EVENT_SCAN_DONE,
+                                                            wifi_event_handler,
+                                                            NULL,
+                                                            NULL));
+        ESP_ERROR_CHECK(esp_wifi_remote_set_mode(WIFI_MODE_STA));
 
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
-                                                        WIFI_EVENT_SCAN_DONE,
-                                                        wifi_event_handler,
-                                                        NULL,
-                                                        NULL));
-    ESP_ERROR_CHECK(esp_wifi_remote_set_mode(WIFI_MODE_STA));
-
-    if (start_wifi_remote_once() != ESP_OK) {
-        ESP_LOGW(TAG, "Hosted WiFi 启动失败，程序停止。");
-        return;
+        if (start_wifi_remote_once() != ESP_OK) {
+            ESP_LOGW(TAG, "Hosted WiFi 启动失败，WiFi 停止，继续挂载 SD卡。");
+        } else {
+            wifi_ready = true;
+        }
     }
 
     // ESP32-P4 的 SDMMC Host 由两个硬件 Slot 共享：
-    // Slot 1 连接 C5 Hosted SDIO，Slot 0 连接 SD 卡。先启动 Hosted 再挂载
-    // SD 卡，卸载时靠 DEINIT_ARG 只释放 Slot 0，不影响 Slot 1。
+    // Slot 1 连接 C5 Hosted SDIO，Slot 0 连接 SD 卡。卸载时靠 DEINIT_ARG 只释放 Slot 0。
+    // 挂载后不能再调用 esp_hosted_deinit()：其内部全局 sdmmc_host_deinit() 会连 Slot 0 一起移除。
     err = sd_scanner_init_and_scan();
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "⚠️ SD卡 Slot 0 初始化或扫描失败：%s；Hosted WiFi Slot 1 继续运行",
-                 esp_err_to_name(err));
+        ESP_LOGW(TAG, "⚠️ SD卡 Slot 0 初始化或扫描失败：%s", esp_err_to_name(err));
     } else {
-        ESP_LOGI(TAG, "✅ SD卡 Slot 0 已挂载，正在与 Hosted WiFi Slot 1 共享 SDMMC Host");
+        ESP_LOGI(TAG, "✅ SD卡 Slot 0 已挂载，正在与 Hosted Slot 1 共享 SDMMC Host");
+    }
+
+    if (!wifi_ready) {
+        ESP_LOGW(TAG, "WiFi 未就绪，不启动周期扫描任务");
+        return;
     }
 
     BaseType_t created = xTaskCreate(wifi_scan_task,
