@@ -40,6 +40,8 @@ static uint8_t *s_fb[LCD_DISPLAY_FB_COUNT];
 static size_t s_fb_bytes;
 static uint32_t s_h_res;
 static uint32_t s_v_res;
+static uint32_t s_fb_w;       // DPI 帧缓冲每行像素数（窄屏可大于 s_h_res）
+static uint32_t s_fb_x_off;   // 画面在帧缓冲中的起始列
 static uint32_t s_bytes_per_pixel;
 static ppa_srm_color_mode_t s_ppa_cm;
 static uint8_t s_fb_front;   // 面板初始化后从 fb0 扫描
@@ -126,9 +128,9 @@ static void lcd_display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint
         .out = {
             .buffer = s_fb[back],
             .buffer_size = s_fb_bytes,
-            .pic_w = s_h_res,
+            .pic_w = s_fb_w,
             .pic_h = s_v_res,
-            .block_offset_x = 0,
+            .block_offset_x = s_fb_x_off,
             .block_offset_y = 0,
             .srm_cm = s_ppa_cm,
         },
@@ -141,7 +143,7 @@ static void lcd_display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint
     esp_err_t ret = ppa_do_scale_rotate_mirror(s_ppa, &srm);
     if (ret == ESP_OK) {
         // 传入帧缓冲自身指针：驱动只做 Cache 回写并切换下一帧扫描地址
-        ret = esp_lcd_panel_draw_bitmap(s_dpi_panel, 0, 0, s_h_res, s_v_res, s_fb[back]);
+        ret = esp_lcd_panel_draw_bitmap(s_dpi_panel, 0, 0, s_fb_w, s_v_res, s_fb[back]);
     }
     if (ret == ESP_OK) {
         s_fb_retiring[s_fb_front] = true;
@@ -155,7 +157,8 @@ static void lcd_display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint
 }
 
 lv_display_t *lcd_display_create(esp_lcd_panel_handle_t dpi_panel, uint32_t h_res,
-                                 uint32_t v_res, lv_color_format_t cf)
+                                 uint32_t v_res, uint32_t fb_h_res, uint32_t fb_x_offset,
+                                 lv_color_format_t cf)
 {
     ESP_RETURN_ON_FALSE(dpi_panel && !s_dpi_panel, NULL, TAG, "参数无效或显示已创建");
     ESP_RETURN_ON_FALSE(cf == LV_COLOR_FORMAT_RGB565 || cf == LV_COLOR_FORMAT_RGB888, NULL, TAG,
@@ -163,9 +166,16 @@ lv_display_t *lcd_display_create(esp_lcd_panel_handle_t dpi_panel, uint32_t h_re
 
     s_h_res = h_res;
     s_v_res = v_res;
+    s_fb_w = fb_h_res ? fb_h_res : h_res;
+    s_fb_x_off = fb_x_offset;
+    ESP_RETURN_ON_FALSE(s_fb_x_off + h_res <= s_fb_w, NULL, TAG,
+                        "可见区越界：起始列 %lu + 宽 %lu > 帧缓冲宽 %lu", (unsigned long)s_fb_x_off,
+                        (unsigned long)h_res, (unsigned long)s_fb_w);
     s_bytes_per_pixel = (cf == LV_COLOR_FORMAT_RGB888) ? 3 : 2;
     s_ppa_cm = (cf == LV_COLOR_FORMAT_RGB888) ? PPA_SRM_COLOR_MODE_RGB888 : PPA_SRM_COLOR_MODE_RGB565;
-    s_fb_bytes = (size_t)h_res * v_res * s_bytes_per_pixel;
+    // DPI 帧缓冲按扫描宽度；LVGL 缓冲只需可见区大小
+    s_fb_bytes = (size_t)s_fb_w * v_res * s_bytes_per_pixel;
+    const size_t lv_buf_bytes = (size_t)h_res * v_res * s_bytes_per_pixel;
     ESP_RETURN_ON_FALSE(s_fb_bytes % LCD_DISPLAY_ALIGN == 0, NULL, TAG,
                         "帧缓冲大小 %u 字节未按 %d 字节对齐，PPA 无法直写", (unsigned)s_fb_bytes,
                         LCD_DISPLAY_ALIGN);
@@ -197,21 +207,26 @@ lv_display_t *lcd_display_create(esp_lcd_panel_handle_t dpi_panel, uint32_t h_re
     ESP_RETURN_ON_FALSE(esp_lcd_dpi_panel_register_event_callbacks(dpi_panel, &cbs, NULL) == ESP_OK,
                         NULL, TAG, "注册 DPI 帧完成回调失败");
 
-    uint8_t *lv_buf = heap_caps_aligned_alloc(LCD_DISPLAY_ALIGN, s_fb_bytes,
+    uint8_t *lv_buf = heap_caps_aligned_alloc(LCD_DISPLAY_ALIGN, lv_buf_bytes,
                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_RETURN_ON_FALSE(lv_buf, NULL, TAG, "分配 LVGL 整屏缓冲失败（需要 %u 字节 PSRAM）",
-                        (unsigned)s_fb_bytes);
+                        (unsigned)lv_buf_bytes);
 
     lv_display_t *disp = lv_display_create(h_res, v_res);
     ESP_RETURN_ON_FALSE(disp, NULL, TAG, "创建 LVGL 显示失败");
     lv_display_set_color_format(disp, cf);
-    lv_display_set_buffers(disp, lv_buf, NULL, s_fb_bytes, LV_DISPLAY_RENDER_MODE_DIRECT);
+    lv_display_set_buffers(disp, lv_buf, NULL, lv_buf_bytes, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(disp, lcd_display_flush_cb);
     s_dpi_panel = dpi_panel;
 
     ESP_LOGI(TAG, "🛡️ 防撕裂显示就绪：%lux%lu %s，DPI 双帧缓冲 2x%u 字节 + LVGL 整屏缓冲 %u 字节（PSRAM）",
              (unsigned long)h_res, (unsigned long)v_res,
              cf == LV_COLOR_FORMAT_RGB888 ? "RGB888" : "RGB565",
-             (unsigned)s_fb_bytes, (unsigned)s_fb_bytes);
+             (unsigned)s_fb_bytes, (unsigned)lv_buf_bytes);
+    if (s_fb_w != h_res) {
+        ESP_LOGI(TAG, "📐 窄屏源极偏移：DPI 每行 %lu 像素，可见区为第 %lu～%lu 列",
+                 (unsigned long)s_fb_w, (unsigned long)s_fb_x_off,
+                 (unsigned long)(s_fb_x_off + h_res - 1));
+    }
     return disp;
 }

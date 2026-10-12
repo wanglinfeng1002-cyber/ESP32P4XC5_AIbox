@@ -45,6 +45,11 @@ typedef struct {
     const char *name;                 // 日志用名字
     uint32_t h_res;                   // 物理水平分辨率
     uint32_t v_res;                   // 物理垂直分辨率
+    // 可选：DPI 每行实际发送像素数与可见区起始列（0 = 与 h_res 相同 / 无偏移）。
+    // 用于源极只接驱动 IC 中间一段的窄屏：IC 按 dpi_h_res 列排布，面板只显示
+    // [dpi_x_offset, dpi_x_offset + h_res)，LVGL 仍按 h_res 绘制。
+    uint32_t dpi_h_res;
+    uint32_t dpi_x_offset;
 
     // ---- LVGL 显示接入参数 ----
     // 缓冲、旋转与防撕裂统一由 lcd_display.c 处理（整屏 DIRECT 渲染 + PPA 整帧旋转 +
@@ -93,6 +98,8 @@ extern const lcd_panel_desc_t lcd_panel_jd9365da_3_4in; // 3.4  寸 800x800  RGB
 extern const lcd_panel_desc_t lcd_panel_jd9365da_4in;   // 4    寸 720x720  RGB565 GT911(BOE QV040LDQ-N80, JD9365DA-H3)
 extern const lcd_panel_desc_t lcd_panel_jd9365tn_9_3in; // 9.3  寸 600x1600 RGB565 无触摸(天马 TM093XYKS01-00, JD9365TN)
 extern const lcd_panel_desc_t lcd_panel_jd9366tc_10_25in; // 10.25 寸 720x1920 RGB888 无触摸(INX A325, JD9366TC)
+extern const lcd_panel_desc_t lcd_panel_st7701s_4_58in; // 4.58 寸 320x960 RGB565 无触摸(海量视界 HL046AQV8844ANT, ST7701S)
+extern const lcd_panel_desc_t lcd_panel_fl7707_6_9in;   // 6.9  寸 280x1424 RGB565 无触摸(海量视界 HL070BFW8639ANT, FL7707-G5)
 
 #ifdef __cplusplus
 }

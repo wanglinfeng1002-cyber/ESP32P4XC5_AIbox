@@ -25,6 +25,8 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 | `main/jd9365da_4in_lcd.c/.h` | 4 寸 JD9365DA-H3（BOE QV040LDQ-N80，720×720）+ GT911 触摸，填 `lcd_panel_jd9365da_4in` |
 | `main/jd9365tn_9_3in_lcd.c/.h` | 9.3 寸 JD9365TN 长条屏（天马 TM093XYKS01-00，600×1600，无触摸），填 `lcd_panel_jd9365tn_9_3in` |
 | `main/jd9366tc_10_25in_lcd.c/.h` | 10.25 寸 JD9366TC 长条屏（INX A325，720×1920，无触摸），填 `lcd_panel_jd9366tc_10_25in` |
+| `main/fl7707_6_9in_lcd.c/.h` | 6.9 寸 FL7707-G5 长条屏（海量视界 HL070BFW8639ANT，280×1424，无触摸，**未点亮**），填 `lcd_panel_fl7707_6_9in` |
+| `main/st7701s_4_58in_lcd.c/.h` | 4.58 寸 ST7701S 长条屏（海量视界 HL046AQV8844ANT / AUO H458VAT01，320×960，无触摸），填 `lcd_panel_st7701s_4_58in` |
 | `main/rotate_key.c/.h` | BOOT 键（GPIO35）横竖屏切换，面板无关的通用模块 |
 | `main/ui_piano.c/.h` + `main/piano_audio.c/.h` | 条形屏桌面钢琴 UI + ES8389 实时合成发声（`LVGL_APP_PIANO` 开关） |
 | `main/ui_strip.c/.h` | 无触摸条形屏展示界面（`LVGL_APP_STRIP` 开关） |
@@ -35,7 +37,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 
 ### 换屏 / 加新屏
 
-- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_gx610_12in_notouch` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in` / `lcd_panel_st7703_4in_round` / `lcd_panel_fl7707n_9_2in` / `lcd_panel_jd9365da_3_4in` / `lcd_panel_jd9365da_4in` / `lcd_panel_jd9365tn_9_3in` / `lcd_panel_jd9366tc_10_25in`，重新编译。
+- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_gx610_12in_notouch` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in` / `lcd_panel_st7703_4in_round` / `lcd_panel_fl7707n_9_2in` / `lcd_panel_jd9365da_3_4in` / `lcd_panel_jd9365da_4in` / `lcd_panel_jd9365tn_9_3in` / `lcd_panel_jd9366tc_10_25in` / `lcd_panel_fl7707_6_9in` / `lcd_panel_st7701s_4_58in`，重新编译。
 - **加新屏**：① 写一个 `xxx_lcd.c`（实现 `lcd_init`/`touch_attach`，填一份 `lcd_panel_desc_t`）；② 在 `main/lcd_panel.h` 加一行 `extern`；③ 在 `lcd_panel_select.h` 指向它。**其他文件一律不动。**
 
 依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、本地 `components/esp_lcd_gx610`、本地 `components/esp_lcd_jd9366` + `components/esp_lcd_touch_jd9366`、本地 `components/esp_lcd_jd9365`、本地 `components/esp_lcd_fl7703` + `components/esp_lcd_touch_ft6336u`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_codec_dev ~1.5`（钢琴发声）和各屏触摸组件。FL7707N（9.2 寸）复用 `components/esp_lcd_fl7703` 组件（同族命令通道，只换初始化表与时序）。LVGL 由 `esp_lvgl_port` 后台任务驱动（只用其任务 / 心跳 / 锁），显示由 `main/lcd_display.c` 自管。
@@ -55,12 +57,16 @@ MIPI DSI 数据/时钟为 P4 专用 DSI PHY 引脚（非普通 GPIO）。
 GX610 的 TW31xx 触摸在 GPIO28/29 上使用 100kHz I2C；当前板卡独立扫描实测 0x0C 为触摸、0x34 为 AXP2101。驱动启动时直接执行范例的 `1..126` 全地址扫描，再确认 0x0C/0x14，并按厂家 `tpIntPullEnable=0` 把 GPIO27 配成无内部上下拉、低有效下降沿的 INT。
 GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放共享复位后等待 10ms，立即创建触摸 I2C/INT，再继续约 630ms 的 LCD 命令初始化；触摸驱动不会再次配置或翻转共享复位脚。GPIO27 为高时实时任务只做 1ms 电平监测，不访问事件寄存器；捕获下降沿或低电平后立即读取 `0x0000`，Event=5 时读取触摸载荷，校验 CRC 并写 `0x10FF=0x01` DONE。诊断版本只打印前 10 帧的事件头、载荷、CRC、X/Y/ID/Stat 和 DONE，随后继续正常处理但停止原始包日志。LVGL 只读取缓存坐标。
 
-| | ST7703（4 寸） | ST7703 圆屏（4 寸） | AXS15260（6.2 寸） | GX610（12 寸） | JD9366（10.1 寸） | JD9365（10.1 寸） | FL7703（4 寸） | JD9365TX（5.08 寸） | FL7707N（9.2 寸） | JD9365DA（3.4 寸） | JD9365DA（4 寸） | JD9365TN（9.3 寸） | JD9366TC（10.25 寸） |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 分辨率 | 720×720 | 720×720（圆形显示区） | 452×1280（横屏旋转 90° → 1280×452） | 140×1920（横屏旋转 90° → 1920×140） | 800×1280（竖屏） | 800×1280（竖屏） | 720×720 | 720×720 | 462×1920（开机竖屏，BOOT 键切横屏） | 800×800 | 720×720 | 600×1600（开机竖屏，BOOT 键切横屏） | 720×1920（开机竖屏，BOOT 键切横屏） |
-| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 480Mbps，DPI 49MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz | 2-lane / 1000Mbps，DPI 80MHz | 2-lane / 1500Mbps，DPI 80MHz | 2-lane / 750Mbps，DPI 50MHz | 2-lane / 750Mbps，DPI 40MHz | 2-lane / 750Mbps，DPI 80MHz（≈56.7Hz） | 2-lane / 750Mbps，DPI 48MHz（≈60.0Hz） | 2-lane / 750Mbps，DPI 40MHz（≈59.8Hz） | 2-lane / 750Mbps，DPI 80MHz（≈60.0Hz） | 2-lane / 1000Mbps，DPI 80MHz（≈47.23Hz） |
-| 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 |
-| 触摸 | GT911 | 无 | AXS15260（内置） | TW31xx（内置） | JD9366T（I2C1，地址 0x68） | 无 | FT6336U（地址 0x48） | Jadard In-Cell（I2C0，地址 0x68） | 无 | GT911 | GT911 | 无 | 无 |
+| | ST7703（4 寸） | ST7703 圆屏（4 寸） | AXS15260（6.2 寸） | GX610（12 寸） | JD9366（10.1 寸） | JD9365（10.1 寸） | FL7703（4 寸） | JD9365TX（5.08 寸） | FL7707N（9.2 寸） | JD9365DA（3.4 寸） | JD9365DA（4 寸） | JD9365TN（9.3 寸） | JD9366TC（10.25 寸） | FL7707-G5（6.9 寸） | ST7701S（4.58 寸） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 分辨率 | 720×720 | 720×720（圆形显示区） | 452×1280（横屏旋转 90° → 1280×452） | 140×1920（横屏旋转 90° → 1920×140） | 800×1280（竖屏） | 800×1280（竖屏） | 720×720 | 720×720 | 462×1920（开机竖屏，BOOT 键切横屏） | 800×800 | 720×720 | 600×1600（开机竖屏，BOOT 键切横屏） | 720×1920（开机竖屏，BOOT 键切横屏） | 280×1424（开机竖屏） | 320×960（DPI 每行 480，可见区第 80～399 列） |
+| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 480Mbps，DPI 49MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz | 2-lane / 1000Mbps，DPI 80MHz | 2-lane / 1500Mbps，DPI 80MHz | 2-lane / 750Mbps，DPI 50MHz | 2-lane / 750Mbps，DPI 40MHz | 2-lane / 750Mbps，DPI 80MHz（≈56.7Hz） | 2-lane / 750Mbps，DPI 48MHz（≈60.0Hz） | 2-lane / 750Mbps，DPI 40MHz（≈59.8Hz） | 2-lane / 750Mbps，DPI 80MHz（≈60.0Hz） | 2-lane / 1000Mbps，DPI 80MHz（≈47.23Hz） | 2-lane / 500Mbps，DPI 34.29MHz（≈57Hz） | 2-lane / 400Mbps，DPI 34.29MHz（≈61Hz） |
+| 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 |
+| 触摸 | GT911 | 无 | AXS15260（内置） | TW31xx（内置） | JD9366T（I2C1，地址 0x68） | 无 | FT6336U（地址 0x48） | Jadard In-Cell（I2C0，地址 0x68） | 无 | GT911 | GT911 | 无 | 无 | 无 | 无 |
+
+> FL7707-G5（6.9 寸海量视界 HL070BFW8639ANT，280×1424 裁切屏）**尚未点亮**：屏 ID 读回 `38 21 1F`、`0x0A=0x9C`（退出睡眠、显示开），但厂家 txt 序列、此前点亮过的 `scr_jd9365_mipi.cpp` 序列（ST7703 组件）、280/600 宽、RGB565/888、突发/非突发、DSI 硬件彩条乃至 DCS `0x23` 全像素点亮均黑屏（背光正常），判断为模拟供电（VCI）或排线线序等硬件问题，待硬件核对。
+
+> ST7701S（4.58 寸海量视界 HL046AQV8844ANT，面板 AUO H458VAT01）为 320×960 IPS 长条屏，无触摸。初始化序列来自厂家《ST7701S_AUO4.58IPS(H458VAT01)_320960-G2.2_FW V1.2.INI》，`0x3A` 由 `0x66` 改为 `0x55`（DSI 走 RGB565）。**源极偏移**：ST7701S 按 480 列排布，面板 320 列接在第 80～399 列——只发 320 列时一侧被裁 80 列、另一侧 80 列为噪点。因此 DPI 每行发 480 像素，`lcd_panel_desc_t` 新增 `dpi_h_res=480` / `dpi_x_offset=80`，由 `lcd_display.c` 把 LVGL 的 320×960 画面经 PPA 写到帧缓冲第 80 列起（其余列保持黑色）。时序按规格书 HSW/HBP/HFP=20/20/40、VSW/VBP/VFP=2/17/14，DPI 34MHz（实为 34.29MHz）约 61Hz。2026-10-12 用户确认实物画面正常。
 
 > 所有屏统一用防撕裂显示链路：PSRAM 中一块 LVGL 整屏缓冲 + DPI 双帧缓冲（各屏 `num_fbs = 2`），旋转一律由 PPA 整帧完成。面板 `lcd_init` 交出的 `panel` 必须是 DPI 面板对象（AXS15260 / GX610 通过 `get_dpi_panel` 取底层句柄，其余厂商驱动原地挂钩，返回的就是 DPI 对象）。
 

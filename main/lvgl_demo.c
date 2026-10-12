@@ -81,7 +81,8 @@ esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
     //    lv_inv_area 的 rendering_in_progress 断言导致死锁（白屏/看门狗）。
     lv_display_t *disp = NULL;
     if (lvgl_port_lock(0)) {
-        disp = lcd_display_create(panel, pd->h_res, pd->v_res, pd->color_format);
+        disp = lcd_display_create(panel, pd->h_res, pd->v_res, pd->dpi_h_res, pd->dpi_x_offset,
+                                  pd->color_format);
         if (disp) {
             lv_display_set_rotation(disp, pd->init_rotation);
         }
