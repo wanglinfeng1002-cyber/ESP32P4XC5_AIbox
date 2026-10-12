@@ -25,7 +25,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 | `main/jd9365da_4in_lcd.c/.h` | 4 寸 JD9365DA-H3（BOE QV040LDQ-N80，720×720）+ GT911 触摸，填 `lcd_panel_jd9365da_4in` |
 | `main/jd9365tn_9_3in_lcd.c/.h` | 9.3 寸 JD9365TN 长条屏（天马 TM093XYKS01-00，600×1600，无触摸），填 `lcd_panel_jd9365tn_9_3in` |
 | `main/jd9366tc_10_25in_lcd.c/.h` | 10.25 寸 JD9366TC 长条屏（INX A325，720×1920，无触摸），填 `lcd_panel_jd9366tc_10_25in` |
-| `main/fl7707_6_9in_lcd.c/.h` | 6.9 寸 FL7707-G5 长条屏（海量视界 HL070BFW8639ANT，280×1424，无触摸，**未点亮**），填 `lcd_panel_fl7707_6_9in` |
+| `main/fl7707_6_9in_lcd.c/.h` | 6.9 寸 FL7707-G5 长条屏（海量视界 HL070BFW8639ANT，280×1424 裁切屏，无触摸），填 `lcd_panel_fl7707_6_9in` |
 | `main/st7701s_4_58in_lcd.c/.h` | 4.58 寸 ST7701S 长条屏（海量视界 HL046AQV8844ANT / AUO H458VAT01，320×960，无触摸），填 `lcd_panel_st7701s_4_58in` |
 | `main/rotate_key.c/.h` | BOOT 键（GPIO35）横竖屏切换，面板无关的通用模块 |
 | `main/ui_piano.c/.h` + `main/piano_audio.c/.h` | 条形屏桌面钢琴 UI + ES8389 实时合成发声（`LVGL_APP_PIANO` 开关） |
@@ -59,12 +59,12 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 
 | | ST7703（4 寸） | ST7703 圆屏（4 寸） | AXS15260（6.2 寸） | GX610（12 寸） | JD9366（10.1 寸） | JD9365（10.1 寸） | FL7703（4 寸） | JD9365TX（5.08 寸） | FL7707N（9.2 寸） | JD9365DA（3.4 寸） | JD9365DA（4 寸） | JD9365TN（9.3 寸） | JD9366TC（10.25 寸） | FL7707-G5（6.9 寸） | ST7701S（4.58 寸） |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 分辨率 | 720×720 | 720×720（圆形显示区） | 452×1280（横屏旋转 90° → 1280×452） | 140×1920（横屏旋转 90° → 1920×140） | 800×1280（竖屏） | 800×1280（竖屏） | 720×720 | 720×720 | 462×1920（开机竖屏，BOOT 键切横屏） | 800×800 | 720×720 | 600×1600（开机竖屏，BOOT 键切横屏） | 720×1920（开机竖屏，BOOT 键切横屏） | 280×1424（开机竖屏） | 320×960（DPI 每行 480，可见区第 80～399 列） |
-| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 480Mbps，DPI 49MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz | 2-lane / 1000Mbps，DPI 80MHz | 2-lane / 1500Mbps，DPI 80MHz | 2-lane / 750Mbps，DPI 50MHz | 2-lane / 750Mbps，DPI 40MHz | 2-lane / 750Mbps，DPI 80MHz（≈56.7Hz） | 2-lane / 750Mbps，DPI 48MHz（≈60.0Hz） | 2-lane / 750Mbps，DPI 40MHz（≈59.8Hz） | 2-lane / 750Mbps，DPI 80MHz（≈60.0Hz） | 2-lane / 1000Mbps，DPI 80MHz（≈47.23Hz） | 2-lane / 500Mbps，DPI 34.29MHz（≈57Hz） | 2-lane / 400Mbps，DPI 34.29MHz（≈61Hz） |
+| 分辨率 | 720×720 | 720×720（圆形显示区） | 452×1280（横屏旋转 90° → 1280×452） | 140×1920（横屏旋转 90° → 1920×140） | 800×1280（竖屏） | 800×1280（竖屏） | 720×720 | 720×720 | 462×1920（开机竖屏，BOOT 键切横屏） | 800×800 | 720×720 | 600×1600（开机竖屏，BOOT 键切横屏） | 720×1920（开机竖屏，BOOT 键切横屏） | 280×1424（DPI 每行 600，可见区第 0～279 列） | 320×960（DPI 每行 480，可见区第 80～399 列） |
+| DSI | 2-lane / 480Mbps，DPI 46MHz | 2-lane / 480Mbps，DPI 49MHz | 2-lane / 1000Mbps，DPI 48MHz | 2-lane / 500Mbps，DPI 25.38MHz | 2-lane / 1000Mbps，DPI 80MHz | 2-lane / 1500Mbps，DPI 80MHz | 2-lane / 750Mbps，DPI 50MHz | 2-lane / 750Mbps，DPI 40MHz | 2-lane / 750Mbps，DPI 80MHz（≈56.7Hz） | 2-lane / 750Mbps，DPI 48MHz（≈60.0Hz） | 2-lane / 750Mbps，DPI 40MHz（≈59.8Hz） | 2-lane / 750Mbps，DPI 80MHz（≈60.0Hz） | 2-lane / 1000Mbps，DPI 80MHz（≈47.23Hz） | 2-lane / 750Mbps，DPI 60MHz（≈56Hz） | 2-lane / 400Mbps，DPI 34.29MHz（≈61Hz） |
 | 色彩 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB888 | LVGL 与 DPI 均 RGB565 | LVGL 与 DPI 均 RGB565 |
 | 触摸 | GT911 | 无 | AXS15260（内置） | TW31xx（内置） | JD9366T（I2C1，地址 0x68） | 无 | FT6336U（地址 0x48） | Jadard In-Cell（I2C0，地址 0x68） | 无 | GT911 | GT911 | 无 | 无 | 无 | 无 |
 
-> FL7707-G5（6.9 寸海量视界 HL070BFW8639ANT，280×1424 裁切屏）**尚未点亮**：屏 ID 读回 `38 21 1F`、`0x0A=0x9C`（退出睡眠、显示开），但厂家 txt 序列、此前点亮过的 `scr_jd9365_mipi.cpp` 序列（ST7703 组件）、280/600 宽、RGB565/888、突发/非突发、DSI 硬件彩条乃至 DCS `0x23` 全像素点亮均黑屏（背光正常），判断为模拟供电（VCI）或排线线序等硬件问题，待硬件核对。
+> FL7707-G5（6.9 寸海量视界 HL070BFW8639ANT）为 280×1424 裁切屏，无触摸，初始化序列来自厂家《6.9 N80-2000_code_.txt》。**黑屏根因**：`0xBA` 首字节写 `0x31`（2 Lane）后，执行 `0x11` 退出睡眠时 IC 会把它重新载入为 OTP 默认 `0x33`（4 Lane），面板按 4 Lane 解析视频而全黑——此时屏 ID、`0x0A=0x9C` 回读都正常，连 DCS `0x23` 全像素点亮也不亮，极易误判为硬件问题；修复为在 `0x11` 之后重新解锁并补写 `0xBA`。**裁切映射**（DSI 硬件彩条实测）：IC 每行扫描 600 像素，面板只保留第 0～279 列、1424 行全部可见、无旋转，故 `dpi_h_res=600` / `dpi_x_offset=0`，LVGL 按 280×1424 绘制。时序 HSA/HBP/HFP=30/60/40、VSA/VBP/VFP=3/15/15，DPI 60MHz 约 56Hz。驱动内保留厂家寄存器回读、`0xBA` 写法探测与彩条诊断开关（默认关闭）。2026-10-12 用户确认实物画面正常完整。
 
 > ST7701S（4.58 寸海量视界 HL046AQV8844ANT，面板 AUO H458VAT01）为 320×960 IPS 长条屏，无触摸。初始化序列来自厂家《ST7701S_AUO4.58IPS(H458VAT01)_320960-G2.2_FW V1.2.INI》，`0x3A` 由 `0x66` 改为 `0x55`（DSI 走 RGB565）。**源极偏移**：ST7701S 按 480 列排布，面板 320 列接在第 80～399 列——只发 320 列时一侧被裁 80 列、另一侧 80 列为噪点。因此 DPI 每行发 480 像素，`lcd_panel_desc_t` 新增 `dpi_h_res=480` / `dpi_x_offset=80`，由 `lcd_display.c` 把 LVGL 的 320×960 画面经 PPA 写到帧缓冲第 80 列起（其余列保持黑色）。时序按规格书 HSW/HBP/HFP=20/20/40、VSW/VBP/VFP=2/17/14，DPI 34MHz（实为 34.29MHz）约 61Hz。2026-10-12 用户确认实物画面正常。
 
