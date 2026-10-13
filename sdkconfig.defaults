@@ -1,4 +1,4 @@
-# ESP32-P4 ST7701 480x480 MIPI-DSI + OV2710 camera preview defaults.
+# ESP32-P4 ST7703 720x720 MIPI-DSI + OV2710 camera preview defaults.
 
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
@@ -10,8 +10,10 @@ CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
 CONFIG_ESP32P4_REV_MIN_300=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
 
-# Board: ST7701 2.76in round panel + SC2336 camera (camera is auto-probed at boot).
-CONFIG_PANEL_ST7701_2_76IN=y
+# Board: ST7703 4in 720x720 panel + OV2710 camera (camera is auto-probed at boot;
+# fallback model only decides camera power when SCCB probe finds nothing).
+CONFIG_PANEL_ST7703_4IN=y
+CONFIG_CAMERA_FALLBACK_OV2710=y
 
 # Flash and partition table.
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y

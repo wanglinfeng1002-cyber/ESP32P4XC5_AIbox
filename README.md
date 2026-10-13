@@ -14,8 +14,8 @@ Sila P4+C5 AIbox 的 MIPI-DSI 屏 + MIPI-CSI 摄像头视频直显工程。**两
 
 | 面板 | 分辨率 | 选择方式 |
 | :--- | :--- | :--- |
-| ST7703 4.0 寸方屏 | 720×720 | menuconfig |
-| ST7701 2.76 寸圆屏 | 480×480 | menuconfig，默认（当前 P4X 板） |
+| ST7703 4.0 寸方屏 | 720×720 | menuconfig，默认（当前 P4X 板，配 OV2710） |
+| ST7701 2.76 寸圆屏 | 480×480 | menuconfig |
 
 | 摄像头 | SCCB 地址 | 传感器模式 | 选择方式 |
 | :--- | :--- | :--- | :--- |
@@ -77,7 +77,7 @@ I (xxx) sc2336: Detected Camera sensor PID=0xcb3a
 | 两个都应答 | **不切换**，保持欠压并告警（地址冲突时猜错会烧片子） |
 | 都不应答 | 按 menuconfig 兜底型号切换并告警 |
 
-兜底型号在 `Camera Preview Configuration` → `Camera model to assume if SCCB probe finds nothing`，默认 SC2336。这个选项**只**影响探测失败的情况，选错也不会损坏器件。
+兜底型号在 `Camera Preview Configuration` → `Camera model to assume if SCCB probe finds nothing`，默认 OV2710。这个选项**只**影响探测失败的情况，选错也不会损坏器件。
 
 > ⚠️ OV2710 的 1.5V/3.3V 是从历史配置反推的（当时注释只写了网络名 C1V5/C3V3），不是查数据手册得来。建议对着原理图核实。
 
