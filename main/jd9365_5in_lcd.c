@@ -377,6 +377,7 @@ static esp_err_t jd9365_5in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 //    未到会打印"显示同步"告警，上板时若看到该告警优先复核本屏 DPI 时序。
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_jd9365_5in = {
+    .video_id = "jd9365_5in",
     .name = "JD9365 5in",
     .h_res = JD9365_5IN_H_RES,
     .v_res = JD9365_5IN_V_RES,

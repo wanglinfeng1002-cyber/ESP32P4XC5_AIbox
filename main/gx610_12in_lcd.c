@@ -307,6 +307,7 @@ static esp_err_t gx610_lcd_init_notouch(gpio_num_t pin_rst, gpio_num_t pin_bl,
 }
 
 const lcd_panel_desc_t lcd_panel_gx610_12in_notouch = {
+    .video_id = "gx610_12in_notouch",
     .name = "GX610 12in 无触摸",
     .h_res = GX610_LCD_H_RES,
     .v_res = GX610_LCD_V_RES,

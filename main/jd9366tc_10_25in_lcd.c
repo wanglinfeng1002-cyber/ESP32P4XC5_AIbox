@@ -439,6 +439,7 @@ static esp_err_t jd9366tc_10_25in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl
 // 面板描述
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_jd9366tc_10_25in = {
+    .video_id = "jd9366tc_10_25in",
     .name = "JD9366TC 10.25in",
     .h_res = JD9366TC_10_25IN_H_RES,
     .v_res = JD9366TC_10_25IN_V_RES,

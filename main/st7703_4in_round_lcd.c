@@ -184,6 +184,7 @@ static esp_err_t st7703_4in_round_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl
 // 面板描述（720x720 圆屏，无触摸）
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_st7703_4in_round = {
+    .video_id = "st7703_4in_round",
     .name = "ST7703 4in Round",
     .h_res = ST7703_4IN_ROUND_H_RES,
     .v_res = ST7703_4IN_ROUND_V_RES,

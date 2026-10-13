@@ -201,6 +201,7 @@ static esp_err_t st7701_2_1in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 // 面板描述（此板无触摸，touch_attach = NULL）
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_st7701_2_1in = {
+    .video_id = "st7701_2_1in",
     .name = "ST7701 2.1in",
     .h_res = ST7701_2_1IN_H_RES,
     .v_res = ST7701_2_1IN_V_RES,

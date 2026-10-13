@@ -2,6 +2,72 @@
 
 ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD9366TC、JD9365、JD9365DA、JD9365TN、FL7703 和 FL7707N 等 MIPI-DSI 屏，用 LVGL 显示 `lv_demo_widgets`（12 寸 GX610 条形屏带触摸时为桌面钢琴，无触摸时为条形屏展示界面）。各屏共用同一 DSI 接口与 AIbox 控制引脚，编译期选择一块屏；BOOT 键（GPIO35）运行时切换横竖屏。
 
+## SD 卡 MJPEG 测试视频优先播放
+
+当前选中 FL7707-G5 6.9 寸长条屏（海量视界 HL070BFW8639ANT），可见分辨率 280×1424。启动时先初始化 LCD，再挂载 SDMMC Slot 0（CLK43、CMD44、D0..D3=39..42，LDO4），不格式化 SD 卡。所有素材直接放在 SD 卡的 `videos` 根目录，不创建型号子目录。优先读取 `ysjf_<宽>x<高>_30fps.avi`，随后尝试旧二次元素材、测试图案及目录内其他 MJPEG AVI，按实际视频轨与 JPEG 帧分辨率匹配。当前对应素材为 `videos/ysjf_280x1424_30fps.avi`。
+
+使用 ESP32-P4 硬件 JPEG 解码器输出 RGB565/BGR888，通过 DPI 双/三缓冲显示；ST7701S 4.58 寸和 FL7707 6.9 寸均为三缓冲，为旧缓冲退出扫描留出余量。匹配且可解码时不启动 LVGL、不创建触摸输入设备。视频持续循环，每轮结束立即从第 1 帧开始；无匹配素材或播放失败时释放资源并回退 LVGL。原生视频不套用 LVGL 初始旋转。ST7701S 按 480 列 DPI 的第 80～399 列显示；FL7707 6.9 寸按 600 列 DPI 的第 0～279 列显示。JPEG 解码输出按 MCU 块补齐到 16 像素，复制时裁掉补齐区，未接出的 DPI 列保持黑色。FATFS 已启用堆分配的长文件名支持。
+
+测试图案素材为 MJPEG AVI、YUVJ420P（JPEG 全范围 YUV420 采样）、30 FPS、10 秒、300 帧、无音轨，保留 testsrc2 原生图案、时间和帧号；当前影视飓风素材为 986 帧、约 32.867 秒。播放器按 AVI rate/scale 节拍播放，并记录每轮实际帧数、耗时和 FPS。普通 RIFF AVI 限制为单视频流、最多 120000 帧、文件不超过 512 MiB，单 JPEG 不超过 2 MiB；不支持带音轨或 OpenDML 多段 AVI。
+
+### 无触摸配置与素材
+
+按面板描述中的 `touch_attach=NULL`，共 10 款无触摸配置；视频都直接放在 `videos/`：
+
+| 配置 | 屏幕 | 分辨率 |
+| --- | --- | --- |
+| `st7701_2_1in` | ST7701 2.1 寸 | 480×480 |
+| `gx610_12in_notouch` | GX610 12 寸无触摸版 | 140×1920 |
+| `jd9365_10_1in` | JD9365 10.1 寸 | 800×1280 |
+| `st7703_4in_round` | ST7703 4 寸圆屏 | 720×720 |
+| `jd9365_5in` | JD9365 5 寸 | 720×1280 |
+| `fl7707n_9_2in` | FL7707N 9.2 寸 | 462×1920 |
+| `jd9365tn_9_3in` | JD9365TN 9.3 寸 | 600×1600 |
+| `jd9366tc_10_25in` | JD9366TC 10.25 寸 | 720×1920 |
+| `st7701s_4_58in` | ST7701S 4.58 寸 | 320×960 |
+| `fl7707_6_9in` | FL7707 6.9 寸 | 280×1424 |
+
+### Windows PowerShell 生成与核对
+
+```powershell
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+& 'D:\Embedded\tools\mjpeg转换工具3.0\ffmpeg.exe' -f lavfi -i 'testsrc2=size=280x1424:rate=30:duration=10' -frames:v 300 -an -c:v mjpeg -threads 1 -q:v 3 -pix_fmt yuvj420p -f avi testsrc2_280x1424_30fps_10s.avi
+& 'D:\Embedded\tools\mjpeg转换工具3.0\ffprobe.exe' -v error -count_frames -show_entries 'stream=codec_name,width,height,pix_fmt,r_frame_rate,avg_frame_rate,nb_read_frames:format=duration' -of json testsrc2_280x1424_30fps_10s.avi
+./tools/generate-panel-test-videos.ps1 -SdDrive G:
+```
+
+批量脚本生成全部 10 款到 `.cache/mjpeg-videos`，实际解码计数后核对参数；复制到 SD 卡 `videos` 根目录后校验 SHA256。盘符以读卡器当前挂载结果为准。报告为 `.cache/mjpeg-videos/视频核对报告.json`，卡上副本为 `videos/视频核对报告.json`。宿主测试 `tools/test-mjpeg-video.c` 覆盖全部 3000 帧的 AVI 索引、JPEG 边界与损坏文件拒绝。此前 H.264 MP4 素材已替换为 MJPEG AVI。
+
+### 烧录注意
+
+当前素材通过 `tools/prepare-ysjf-videos.ps1` 准备：使用[影视飓风官网](https://www.ysjf.com/index)首页自动播放的横幅视频，原片为 2880×1440、30 FPS、986 帧。保留全片，转换为上述 10 种分辨率的 MJPEG AVI，每份 986 帧、约 32.867 秒、YUVJ420P，无音轨；等比放大后居中裁切填满屏幕，不拉伸画面。极窄屏会裁掉较多左右内容。所有文件直接放在 `videos` 根目录，命名为 `ysjf_<宽>x<高>_30fps.avi`，来源记录在 `ysjf_source.txt`，参数和摘要记录在 `ysjf_manifest.json`。
+
+SD 卡在电脑读卡器中时，执行 `./tools/copy-ysjf-to-sd.ps1 -SdDrive G:` 直接复制并做 SHA256 读回校验；全部新文件校验成功后才清理与工程缓存摘要一致的旧素材。SD 卡在主板中时，使用下述 USB 自动部署流程。
+
+本次已将 10 份影视飓风素材及来源、核对报告写入读卡器中的 `G:\videos` 根目录，全部 SHA256 读回校验通过，旧测试视频和 Morevna 素材已清理。此前 320×960 播放固件已完整烧录并校验通过，在 COM143 上确认选中 `ysjf_320x960_30fps.avi`、跳过 LVGL，连续三轮均完整显示 986 帧，每轮 32.87 秒、实际 30.00 FPS。验证日志：`build/影视飓风320x960实机验证.log`。SD 卡在读卡器时，主板 SD 初始化会超时并显示 LVGL；插回主板后需要重启。
+
+当前已切换并烧录 FL7707-G5 6.9 寸固件，选中 `ysjf_280x1424_30fps.avi`、跳过 LVGL，连续两轮均完整显示 986 帧，每轮 32.87 秒、实际 30.00 FPS。第三轮采集时调试 USB 断开，未取得第三轮日志；用户随后确认可用。验证日志：`build/6.9寸烧录与播放验证.log`。其余 8 种分辨率已完成素材解码与参数核对，尚未换屏实测。
+
+10 种分辨率的素材包为 `.cache/素材包/影视飓风_10种分辨率_MJPEG.zip`，包含全部视频、来源说明和核对报告；ZIP 内各视频 SHA256 已再次与报告核对。解压到 SD 卡根目录后，文件直接位于 `videos` 目录，不创建型号子目录。
+
+两个视频播放完整烧录 BIN 位于 `.cache/固件包`：`ESP32P4_FL7707_6.9_280x1424_MJPEG.bin` 为 FL7707-G5 6.9 寸、280×1424 播放固件，`ESP32P4_ST7701S_4.58_320x960_MJPEG.bin` 为 ST7701S 4.58 寸、320×960 播放固件。两种面板分别选择后执行 `idf.py build`，按各自构建时的 `flasher_args.json` 合并 bootloader、分区表和应用，并逐段核对内容；打包完成后工程配置与主构建目录恢复为 6.9 寸。本次只生成文件，未重新烧录设备。两个文件均从 `0x0` 烧录，参数为 ESP32-P4、16MB、DIO、80MHz。合并 BIN 的空白填充会覆盖 NVS 配置区域，SD 卡素材保留；不能按应用地址 `0x10000` 烧录。`ESP32P4_两个固件.zip` 包含这两个播放 BIN、烧录说明与 SHA256 校验报告，不包含 USB 存储固件。
+
+播放器优先选择同分辨率的 `ysjf_` 素材，再尝试旧 `anime_` 素材和 `testsrc2_` 测试图案，最后扫描其他 AVI 并核对视频实际尺寸。ST7701S 4.58 寸和 FL7707 6.9 寸启用 DPI 三帧缓冲，其他面板保留双缓冲兼容。
+
+`tools/deploy-video.py` 自动执行“存储桥固件 → USB 上传与 SD 卡读回 SHA256 校验 → 清理指定旧素材 → 播放固件 → 连续三轮循环验证”。临时工程位于 `tools/usb_sd_bridge`，拥有独立构建目录且禁止格式化 SD 卡。没有连接高速 OTG 接口、电脑未枚举出磁盘时，自动流程使用独立 USB-JTAG 通道上传，无需人工拔卡；上传失败也会恢复播放固件。`--remove` 只能删除 `videos` 根目录中的指定文件，全部上传校验成功后才执行；`--expected-video` 核对实机选中的素材，避免误把旧视频循环当成验证成功。命令在当前 ESP-IDF Python 环境中执行：
+
+```powershell
+./tools/prepare-ysjf-videos.ps1
+$files=@(Get-ChildItem .cache/ysjf/ysjf_*.avi | ForEach-Object FullName)
+$files+=@('.cache/ysjf/ysjf_source.txt','.cache/ysjf/ysjf_manifest.json')
+& 'C:\Espressif\python_env\idf6.1_py3.13_env\Scripts\python.exe' tools/deploy-video.py --port COM143 --expected-video ysjf_280x1424_30fps.avi --monitor-seconds 150 --log-name '影视飓风自动部署.log' @files
+```
+
+此前 Morevna 二次元素材在 320×960 屏上已完成实测，连续 3 轮每轮显示 600 帧，耗时 20.00 秒、实际 30.00 FPS，没有启动 LVGL。采用三缓冲、40 MHz SD 读取、POSIX 批量帧读取与首次清零显示余量，避免 stdio 预读导致反向定位重走 FatFs 簇链，以及每帧重复清空整块 PSRAM。热插卡后初始化超时会有限重试 3 次。该次最终播放验证为 `build/320x960二次元播放优化.log`。其他屏幕型号仍需各自实测帧率。
+
+本机 esptool 增量烧录出现校验失败后，整包重试可能沿用最后一个增量块偏移，造成设备无法启动。已实测使用完整烧录命令恢复；后续烧录不使用 `--diff-with`，严格按 `build/flasher_args.json` 写入 bootloader 0x2000、分区表 0x8000、应用 0x10000。
+
 ## 架构：面板描述表
 
 一块屏 = 一份 `lcd_panel_desc_t`（见 `main/lcd_panel.h`）：把显示接入参数（分辨率 / 色彩格式 / 初始旋转 / 任务栈）+ 面板初始化函数 + 触摸挂载函数打包成一个结构体。每块屏在自己的 `.c` 里填一份并导出，通用代码只认这个结构体，**没有分散的 `#if`**。

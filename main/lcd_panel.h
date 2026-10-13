@@ -43,6 +43,7 @@ typedef void (*lcd_touch_listen_cb_t)(const lcd_touch_point_t *points, int count
 // 一块屏的完整描述
 typedef struct {
     const char *name;                 // 日志用名字
+    const char *video_id;             // 屏幕型号标识；素材按分辨率从 videos 根目录匹配
     uint32_t h_res;                   // 物理水平分辨率
     uint32_t v_res;                   // 物理垂直分辨率
     // 可选：DPI 每行实际发送像素数与可见区起始列（0 = 与 h_res 相同 / 无偏移）。

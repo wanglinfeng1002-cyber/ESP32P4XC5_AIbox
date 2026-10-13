@@ -330,6 +330,7 @@ static esp_err_t jd9365tn_9_3in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 // 面板描述
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_jd9365tn_9_3in = {
+    .video_id = "jd9365tn_9_3in",
     .name = "JD9365TN 9.3in",
     .h_res = JD9365TN_9_3IN_H_RES,
     .v_res = JD9365TN_9_3IN_V_RES,

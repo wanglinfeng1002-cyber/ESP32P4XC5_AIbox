@@ -10,6 +10,7 @@
 #include "lcd_panel_select.h"
 #include "lvgl_demo.h"
 #include "touch_raw_test.h"
+#include "sd_video_player.h"
 
 static const char *TAG = "p4_lcd";
 
@@ -35,7 +36,7 @@ static const char *TAG = "p4_lcd";
 void app_main(void)
 {
     const lcd_panel_desc_t *pd = &LCD_PANEL_ACTIVE;
-    ESP_LOGI(TAG, "🚀 ESP32-P4 %s MIPI LCD + LVGL 启动", pd->name);
+    ESP_LOGI(TAG, "🚀 ESP32-P4 %s MIPI LCD 启动（SD 卡视频优先）", pd->name);
 
     const lcd_touch_pins_t tp_pins = {
         .sda = PIN_TP_SDA,
@@ -57,6 +58,12 @@ void app_main(void)
                      &panel, &control_panel, &io) != ESP_OK) {
         ESP_LOGE(TAG, "❌ 屏幕初始化失败");
         return;
+    }
+
+    // 视频独占 DPI 缓冲；成功时常驻播放，不创建 LVGL 或触摸输入设备。
+    const esp_err_t video_ret = sd_video_play_if_available(pd, panel);
+    if (video_ret != ESP_ERR_NOT_FOUND) {
+        ESP_LOGW(TAG, "SD 卡视频未能持续播放：%s，回退 LVGL", esp_err_to_name(video_ret));
     }
 
     // 2. 面板流程未提前创建触摸时，在 LVGL 启动前执行兜底创建

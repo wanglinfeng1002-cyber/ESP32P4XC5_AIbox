@@ -223,7 +223,8 @@ static esp_err_t fl7707_6_9in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .virtual_channel = 0,
         .in_color_format = LCD_COLOR_FMT_RGB565,
         .out_color_format = LCD_COLOR_FMT_RGB565,
-        .num_fbs = 2,
+        // 视频循环使用三缓冲，避免复用旧缓冲的两个刷新周期占满 30 FPS 帧间隔。
+        .num_fbs = 3,
         .video_timing = {
             .h_size = FL7707_6_9IN_DPI_H_RES,
             .v_size = FL7707_6_9IN_V_RES,
@@ -371,6 +372,7 @@ static esp_err_t fl7707_6_9in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 // 面板描述
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_fl7707_6_9in = {
+    .video_id = "fl7707_6_9in",
     .name = "FL7707 6.9in",
     .h_res = FL7707_6_9IN_H_RES,
     .v_res = FL7707_6_9IN_V_RES,

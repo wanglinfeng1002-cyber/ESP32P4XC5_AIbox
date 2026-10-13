@@ -5,7 +5,9 @@ idf_component_register(
                   lvgl esp_lvgl_port esp_lcd_touch esp_lcd_touch_gt911 esp_lcd_touch_cst826
                   esp_lcd_touch_jd9366 esp_lcd_touch_ft6336u esp_driver_i2c
                   esp_driver_i2s esp_driver_ppa esp_timer esp_codec_dev
+                  esp_driver_jpeg fatfs sdmmc esp_driver_sdmmc
 )
+target_sources(${COMPONENT_LIB} PRIVATE "sd_video_player.c")
 
 # 纯驱动多点触摸验证（见 main.c 的 APP_TOUCH_RAW_TEST）：
 #   idf.py -DTOUCH_RAW_TEST=1 build   → 只跑触摸驱动，不建 DSI、不启动 LVGL

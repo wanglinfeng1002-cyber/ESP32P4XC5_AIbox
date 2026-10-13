@@ -205,6 +205,7 @@ static esp_err_t fl7707n_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 // 面板描述
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_fl7707n_9_2in = {
+    .video_id = "fl7707n_9_2in",
     .name = "FL7707N 9.2in",
     .h_res = FL7707N_9_2IN_H_RES,
     .v_res = FL7707N_9_2IN_V_RES,

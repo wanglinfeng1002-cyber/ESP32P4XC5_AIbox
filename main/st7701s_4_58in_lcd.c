@@ -162,7 +162,8 @@ static esp_err_t st7701s_4_58in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .dpi_clock_freq_mhz = DPI_CLK_FREQ_MHZ,
         .in_color_format = LCD_COLOR_FMT_RGB565,
         .out_color_format = LCD_COLOR_FMT_RGB565,
-        .num_fbs = 2,
+        // MJPEG 三缓冲为旧帧退出扫描留出余量，避免双缓冲等待压低 30 FPS 播放速度。
+        .num_fbs = 3,
         .video_timing = {
             .h_size = ST7701S_4_58IN_DPI_H_RES,
             .v_size = ST7701S_4_58IN_V_RES,
@@ -217,6 +218,7 @@ static esp_err_t st7701s_4_58in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 // 面板描述（此板无触摸，touch_attach = NULL）
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_st7701s_4_58in = {
+    .video_id = "st7701s_4_58in",
     .name = "ST7701S 4.58in",
     .h_res = ST7701S_4_58IN_H_RES,
     .v_res = ST7701S_4_58IN_V_RES,

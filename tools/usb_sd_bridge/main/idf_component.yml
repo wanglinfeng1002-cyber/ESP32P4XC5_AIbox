@@ -1,0 +1,3 @@
+dependencies:
+  espressif/esp_tinyusb: "2.4.0"
+  idf: ">=6.1"

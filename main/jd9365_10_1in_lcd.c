@@ -124,6 +124,7 @@ static esp_err_t jd9365_10_1in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 // 面板描述（竖屏 800x1280，无触摸）
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_jd9365_10_1in = {
+    .video_id = "jd9365_10_1in",
     .name = "JD9365 10.1in",
     .h_res = JD9365_10_1IN_H_RES,
     .v_res = JD9365_10_1IN_V_RES,
