@@ -250,7 +250,6 @@ elseif(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN)
         "app/generated_assets/app_font_dingtalk_20.c"
         "app/generated_assets/app_static_images.c"
         "app/app_assets.c"
-        "services/weather/weather_service.c"
         "services/reminder/xz_reminder.c"
         "services/reminder/reminder_platform.c"
         "services/reminder/reminder_tools.c"
@@ -259,7 +258,6 @@ elseif(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN)
     list(APPEND INCLUDE_DIRS
         ${CMAKE_CURRENT_SOURCE_DIR}/app
         ${CMAKE_CURRENT_SOURCE_DIR}/app/generated_assets
-        ${CMAKE_CURRENT_SOURCE_DIR}/services/weather
         ${CMAKE_CURRENT_SOURCE_DIR}/services/reminder
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/clock_home
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/emoji

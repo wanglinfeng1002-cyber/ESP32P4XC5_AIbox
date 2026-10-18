@@ -22,8 +22,6 @@ void flip_clock_get_theme_colors(flip_theme_colors_t *out);
 void flip_clock_set_theme_changed_cb(void (*cb)(void));
 void flip_clock_set_theme(flip_clock_t *clock, int index);
 int flip_clock_get_theme(flip_clock_t *clock);
-void flip_clock_set_weather(flip_clock_t *, const char *, const char *, const char *, const char *);
-void flip_clock_set_calendar(flip_clock_t *, const char *, const char *, const char *, const char *);
 void flip_clock_set_wifi_level(int level);
 void flip_clock_set_notice(const char *title, const char *detail);
 void flip_clock_show_notice_details(void);

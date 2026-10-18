@@ -1,10 +1,8 @@
 // -*- coding: utf-8 -*-
-// 来源：AC792N-XiaoZhi-XL/components/flip_clock。保留原版时分翻片、月历、天气、配色和图标。
+// 来源：AC792N-XiaoZhi-XL/components/flip_clock。保留原版时分翻片、本地月历、配色和图标。
 // P4 适配：系统时间、PSRAM、Wi-Fi 和控制回调；不接入杰理蓝牙、旋钮或开机动画。
 #include "flip_clock.h"
-#include "flip_clock_weather_icons.h"
 #include "app_assets.h"
-#include "weather_service.h"
 #include "xz_reminder.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -74,9 +72,7 @@ static int clock_weekday(int year, int month, int day)
 #define CLOCK_ZONE_W       (1280 - CAL_PANEL_W)
 
 #define RP_STATUS_H        58
-#define RP_WEATHER_H       0
 
-#define WX_BAR_H           56
 #define RP_BTN_H           64
 #define RP_BTN_W           150
 
@@ -193,15 +189,9 @@ struct flip_clock {
     lv_obj_t *digit_row;
     flip_digit_t digits[DIGIT_COUNT];
 
-    lv_obj_t *wx_icon;
-    lv_obj_t *wx_city;
-    lv_obj_t *wx_text;
-    lv_obj_t *wx_temp;
-    lv_obj_t *wx_wind;
 
     lv_obj_t *brand_mark;
     lv_obj_t *date_lbl;
-    uint8_t cal_valid;
 
     lv_obj_t *cal_panel;
     lv_obj_t *cal_title;
@@ -258,32 +248,6 @@ static const lv_font_t *small_font(void)
 {
     const lv_font_t *f = app_assets_get_font_20();
     return f ? f : status_font();
-}
-
-static const lv_image_dsc_t *map_weather_image(const char *w)
-{
-    if (!w || !w[0]) {
-        return &flip_weather_img_partly_cloudy;
-    }
-    if (strstr(w, "雷")) {
-        return &flip_weather_img_thunderstorm;
-    }
-    if (strstr(w, "雪")) {
-        return &flip_weather_img_snow;
-    }
-    if (strstr(w, "雨")) {
-        return &flip_weather_img_rain;
-    }
-    if (strstr(w, "晴")) {
-        return &flip_weather_img_sunny;
-    }
-    if (strstr(w, "多云")) {
-        return &flip_weather_img_partly_cloudy;
-    }
-    if (strstr(w, "阴") || strstr(w, "云") || strstr(w, "雾") || strstr(w, "霾")) {
-        return &flip_weather_img_cloudy;
-    }
-    return &flip_weather_img_partly_cloudy;
 }
 
 static void plain_obj_init(lv_obj_t *o)
@@ -990,17 +954,9 @@ static void flip_digit_set_val(flip_digit_t *d, int val, uint32_t delay_ms)
 static struct flip_clock *s_popup_owner;
 static lv_obj_t *s_popup, *s_popup_card, *s_popup_title, *s_popup_value, *s_popup_slider;
 static lv_obj_t *s_popup_close;
-/* 黄历弹窗：当前显示的是哪一天（y*10000+m*100+d），0 表示当前不是黄历弹窗；
-   异步取数回来时用它判断用户是不是已经切到别的日期/关掉弹窗了。
-   遮罩和卡片建一次就不动，结果回来只换 sub/body 这两块，省掉一次全屏重绘。 */
-static uint32_t s_almanac_key;
-static lv_obj_t *s_almanac_sub;
-static lv_obj_t *s_almanac_body;
 static lv_obj_t *s_theme_buttons[3];
 static lv_obj_t *s_last_btn_ico;
 static flip_action_t s_popup_kind;
-static weather_info_t s_last_weather;
-static calendar_info_t s_last_calendar;
 static lv_obj_t *s_rem_list;
 static lv_timer_t *s_rem_poll;
 static uint32_t s_rem_sig = UINT32_MAX;
@@ -1012,9 +968,6 @@ static void popup_close(void) {
     s_rem_list = NULL;
     s_rem_sig = UINT32_MAX;
     if (s_rem_alert) { s_rem_alert = false; xiaozhi_reminder_alarm_stop(); }
-    s_almanac_sub = NULL;
-    s_almanac_body = NULL;
-    s_almanac_key = 0;
     if (s_popup) lv_obj_delete(s_popup);
     s_popup = s_popup_card = s_popup_title = s_popup_value = s_popup_slider = NULL;
     s_popup_close = NULL;
@@ -1040,243 +993,6 @@ static void popup_apply_theme(const flip_theme_t *th) {
         lv_obj_set_style_text_color(s_theme_buttons[i], lv_color_hex(i == s_theme_idx ? CLK_BG_HEX : th->text), 0);
     }
 }
-// 📅 黄历弹窗：铺满 1280x452 横屏。上面一行日期，中间宜/忌两张分色卡片，
-//    下面按「四格速览 → 星宿/节气 → 吉神 → 凶煞 → 彭祖」分区排开。
-//    宜/忌与下面这些明细都来自 HTTP 黄历接口（见 weather_service.c 的 fetch_almanac），
-//    MQTT 的 "time" 报文只有公历/农历/干支，不含这些。
-/* 屏幕 1280x452，弹窗按一屏排满：左右各留 20，上下各留 10 */
-#define ALM_CARD_W   1240
-#define ALM_CARD_H   432
-#define ALM_HEAD_H   56      /* 标题 + 日期行 + 关闭按钮那一条 */
-#define ALM_BODY_X   20
-#define ALM_BODY_W   1200
-#define ALM_BODY_H   (ALM_CARD_H - ALM_HEAD_H - 10)
-#define ALM_TIP_H    136     /* 宜/忌卡片高度：够放三行正文 */
-#define ALM_LINE_H   30      /* 25px 中文字体的行高，开机自检打过 line_height=30 */
-#define ALM_LINE_SP  6
-#define ALM_ROW_H    36      /* 明细行间距 */
-#define ALM_NAME_W   62      /* 「值神」两个汉字约 50px，再留点间距 */
-
-// 一行「名称 + 值」：名称用次要色，值用正文色，靠颜色分层次（本工程只有一号中文字体）
-static void almanac_add_field(lv_obj_t *parent, int32_t x, int32_t y,
-                              int32_t w, const char *name, const char *value,
-                              const flip_theme_t *th) {
-    if (!value || !*value) return;      /* 没数据就整行不画，不留占位横杠 */
-    lv_obj_t *key = lv_label_create(parent);
-    lv_obj_set_style_text_color(key, lv_color_hex(th->subtext), 0);
-    lv_label_set_text(key, name);
-    lv_obj_set_pos(key, x, y);
-
-    lv_obj_t *val = lv_label_create(parent);
-    /* 固定一行高 + LONG_DOT：值再长也只占一行，绝不会把下面的行顶出卡片 */
-    lv_obj_set_size(val, w - ALM_NAME_W, ALM_LINE_H);
-    lv_label_set_long_mode(val, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_color(val, lv_color_hex(th->text), 0);
-    lv_label_set_text(val, value);
-    lv_obj_set_pos(val, x + ALM_NAME_W, y);
-}
-
-// 宜/忌卡片：左边一个实心色块写「宜」或「忌」，右边正文自动换行，最多三行
-static void almanac_add_card(lv_obj_t *parent, int32_t x, int32_t y,
-                             int32_t w, int32_t h, const char *chip,
-                             const char *text, uint32_t chip_bg,
-                             uint32_t chip_fg, const flip_theme_t *th) {
-    lv_obj_t *card = lv_obj_create(parent);
-    plain_obj_init(card);
-    lv_obj_set_size(card, w, h);
-    lv_obj_set_pos(card, x, y);
-    lv_obj_set_style_radius(card, 14, 0);
-    lv_obj_set_style_bg_color(card, lv_color_hex(th->edge_lo), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(card, 14, 0);
-
-    lv_obj_t *tag = lv_obj_create(card);
-    plain_obj_init(tag);
-    lv_obj_set_size(tag, 46, 46);
-    lv_obj_align(tag, LV_ALIGN_TOP_LEFT, 0, 0);
-    lv_obj_set_style_radius(tag, 10, 0);
-    lv_obj_set_style_bg_color(tag, lv_color_hex(chip_bg), 0);
-    lv_obj_set_style_bg_opa(tag, LV_OPA_COVER, 0);
-    lv_obj_t *tag_label = lv_label_create(tag);
-    lv_obj_set_style_text_color(tag_label, lv_color_hex(chip_fg), 0);
-    lv_label_set_text(tag_label, chip);
-    lv_obj_center(tag_label);
-
-    /* 宜/忌 缓冲各 192 字节（最多 64 个汉字），不限高的话能排到四五行冲出卡片；
-       这里把高度写死成三行 + LONG_DOT，超出部分自动收成省略号。 */
-    lv_obj_t *body = lv_label_create(card);
-    lv_obj_set_size(body, w - 28 - 60, ALM_LINE_H * 3 + ALM_LINE_SP * 2);
-    lv_label_set_long_mode(body, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_line_space(body, ALM_LINE_SP, 0);
-    lv_obj_set_style_text_color(body, lv_color_hex(th->text), 0);
-    lv_label_set_text(body, (text && *text) ? text : "暂无数据");
-    lv_obj_align(body, LV_ALIGN_TOP_LEFT, 60, 4);
-}
-
-static void popup_base(const char *title);
-
-#define ALM_KEY(y, m, d) ((uint32_t)(y) * 10000u + (uint32_t)(m) * 100u + (uint32_t)(d))
-
-/* 只重建内容区，遮罩和卡片保持不动。cal 为 NULL 表示「正在取」 */
-static void almanac_fill(const calendar_info_t *cal) {
-    if (!s_almanac_body || !s_almanac_sub) return;
-    const int64_t fill_start_us = esp_timer_get_time();
-    const flip_theme_t *th = theme_at(s_theme_idx);
-
-    lv_obj_clean(s_almanac_body);
-
-    if (!cal) {
-        lv_label_set_text(s_almanac_sub, "");
-        lv_obj_t *hint = lv_label_create(s_almanac_body);
-        lv_obj_set_style_text_color(hint, lv_color_hex(th->subtext), 0);
-        lv_label_set_text(hint, "正在获取黄历…");
-        lv_obj_center(hint);
-        return;
-    }
-
-    /* 标题右边跟一行公历+星期+农历+干支，别都塞进标题里挤成一坨 */
-    /* 31+2+31+2+6(农历)+63+2+63+1 = 201，缓冲小于这个数 -Werror=format-truncation 会直接拦 */
-    char date_line[256];
-    snprintf(date_line, sizeof(date_line), "%.31s  %.31s  农历%.63s  %.63s",
-             cal->date_str, cal->weekday_str, cal->lunar_str, cal->chinese_year);
-    lv_label_set_text(s_almanac_sub, date_line);
-
-    lv_obj_t *body = s_almanac_body;
-    if (!cal->valid) {
-        lv_obj_t *hint = lv_label_create(body);
-        lv_obj_set_style_text_color(hint, lv_color_hex(th->subtext), 0);
-        lv_label_set_text(hint, "这一天的黄历没取到，检查网络后重新点一次");
-        lv_obj_center(hint);
-        return;
-    }
-
-    /* 宜用强调色，忌用次要色压下去，一眼能分清；两张各占一半宽 */
-    const int32_t tip_w = (ALM_BODY_W - 20) / 2;
-    almanac_add_card(body, 0, 0, tip_w, ALM_TIP_H, "宜", cal->suitable,
-                     th->accent, CLK_BG_HEX, th);
-    almanac_add_card(body, tip_w + 20, 0, tip_w, ALM_TIP_H, "忌", cal->taboo,
-                     th->subtext, CLK_BG_HEX, th);
-
-    /* 四格速览：短字段并排，一行看完 */
-    const int32_t quad_w = ALM_BODY_W / 4;
-    int32_t y = ALM_TIP_H + 12;
-    almanac_add_field(body, quad_w * 0, y, quad_w, "值神", cal->zhishen, th);
-    almanac_add_field(body, quad_w * 1, y, quad_w, "建除", cal->jianchu, th);
-    almanac_add_field(body, quad_w * 2, y, quad_w, "冲煞", cal->chongsha, th);
-    almanac_add_field(body, quad_w * 3, y, quad_w, "五行", cal->wuxing, th);
-
-    /* 长字段各占一整行（1200px 约 45 个汉字，而这些字段缓冲最多 96 字节 = 32 个汉字，
-       所以实际不会被省略号截掉） */
-    y += ALM_ROW_H;
-    almanac_add_field(body,   0, y, 300,  "星宿", cal->xingxiu, th);
-    almanac_add_field(body, 300, y, 900,  "节气", cal->jieqi,   th);
-    y += ALM_ROW_H;
-    almanac_add_field(body,   0, y, ALM_BODY_W, "神位", cal->shenwei,  th);
-    y += ALM_ROW_H;
-    almanac_add_field(body,   0, y, ALM_BODY_W, "吉神", cal->jishen,   th);
-    y += ALM_ROW_H;
-    almanac_add_field(body,   0, y, ALM_BODY_W, "凶煞", cal->xiongsha, th);
-    y += ALM_ROW_H;
-    almanac_add_field(body,   0, y, ALM_BODY_W, "彭祖", cal->pengzu,   th);
-    /* 最后一行底边 = 136+12+36*5+30 = 358，body 高 366，装得下不会溢出 */
-    ESP_LOGI("FLIP", "📅 黄历内容区耗时 %lld ms",
-             (long long)((esp_timer_get_time() - fill_start_us) / 1000));
-}
-
-/* 从头建整个弹窗（遮罩 + 卡片 + 表头 + 内容区） */
-static void almanac_render(const calendar_info_t *cal) {
-    const int64_t build_start_us = esp_timer_get_time();
-    s_almanac_sub = NULL;
-    s_almanac_body = NULL;
-    popup_base("黄历");
-    if (!s_popup_card) return;
-
-    /* 这个弹窗内容远多于音量条，单独铺满横屏 */
-    lv_obj_set_size(s_popup_card, ALM_CARD_W, ALM_CARD_H);
-    lv_obj_center(s_popup_card);
-    /* 1240x432 的卡片已经盖住 1280x452 的 96%，遮罩只剩 20px 的边框还看得见。
-       半透明遮罩要对整屏 578K 个 RGB888 像素做 alpha 混合，是这个弹窗弹出来
-       最慢的一步；这里换成不透明，观感几乎没差别，省掉一整轮全屏混合。 */
-    lv_obj_set_style_bg_opa(s_popup, LV_OPA_COVER, 0);
-
-    /* 表头那行日期建一次，之后刷新只 set_text */
-    s_almanac_sub = lv_label_create(s_popup_card);
-    lv_obj_set_size(s_almanac_sub, ALM_CARD_W - 100 - 110, ALM_LINE_H);
-    lv_label_set_long_mode(s_almanac_sub, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_color(s_almanac_sub, lv_color_hex(theme_at(s_theme_idx)->subtext), 0);
-    lv_label_set_text(s_almanac_sub, "");
-    lv_obj_align(s_almanac_sub, LV_ALIGN_TOP_LEFT, 100, 14);
-
-    s_almanac_body = lv_obj_create(s_popup_card);
-    plain_obj_init(s_almanac_body);
-    lv_obj_set_size(s_almanac_body, ALM_BODY_W, ALM_BODY_H);
-    lv_obj_align(s_almanac_body, LV_ALIGN_TOP_LEFT, ALM_BODY_X, ALM_HEAD_H);
-    lv_obj_set_style_bg_opa(s_almanac_body, LV_OPA_TRANSP, 0);
-
-    almanac_fill(cal);
-    ESP_LOGI("FLIP", "📅 黄历弹窗整体建控件耗时 %lld ms",
-             (long long)((esp_timer_get_time() - build_start_us) / 1000));
-}
-
-/* 异步取数回来后回到 LVGL 线程重画。参数是 malloc 出来的一份拷贝，用完释放。 */
-typedef struct {
-    uint32_t key;
-    calendar_info_t info;
-} almanac_async_result_t;
-
-static void almanac_async_apply(void *param) {
-    almanac_async_result_t *res = (almanac_async_result_t *)param;
-    /* 用户可能已经关掉弹窗或换了日期，那就别覆盖现在屏幕上的内容 */
-    if (s_popup && s_almanac_key == res->key) {
-        /* 壳还在，只换内容区：省掉一次遮罩+卡片的重建和随之而来的全屏重绘 */
-        almanac_fill(&res->info);
-    }
-    free(res);
-}
-
-static void almanac_async_done(bool ok, const calendar_info_t *info, void *ctx) {
-    almanac_async_result_t *res = malloc(sizeof(*res));
-    if (!res) return;
-    res->key = (uint32_t)(uintptr_t)ctx;
-    res->info = *info;
-    res->info.valid = ok;
-    /* ⚠️ 这里跑在 weather_service 的工作任务上，不能直接动 LVGL，
-       lv_async_call 会把回调挪到 LVGL 任务里执行 */
-    lv_async_call(almanac_async_apply, res);
-}
-
-/* 打开某一天的黄历：今天直接用缓存，其它日期现取 */
-static void almanac_open(int year, int month, int day) {
-    struct clock_time now;
-    const bool is_today = !clock_read_rtc(&now) && now.year == (uint32_t)year &&
-                          now.month == (uint32_t)month && now.day == (uint32_t)day;
-
-    s_almanac_key = ALM_KEY(year, month, day);
-    if (is_today && s_last_calendar.valid) {
-        almanac_render(&s_last_calendar);
-        return;
-    }
-
-    almanac_render(NULL);   /* 先显示「正在获取黄历…」 */
-    if (weather_service_fetch_almanac_async(year, month, day, almanac_async_done,
-                                            (void *)(uintptr_t)s_almanac_key) != ESP_OK) {
-        calendar_info_t empty = {0};
-        almanac_render(&empty);
-    }
-}
-
-static void cal_panel_click_cb(lv_event_t *e) {
-    (void)e;
-    struct clock_time now;
-    if (clock_read_rtc(&now) || !now.year) {
-        ESP_LOGW("FLIP", "📅 系统时间未校准，无法确定今天是哪天");
-        return;
-    }
-    ESP_LOGI("FLIP", "📅 点击日历 -> 今天的黄历 (宜=%d 字节, 忌=%d 字节)",
-             (int)strlen(s_last_calendar.suitable), (int)strlen(s_last_calendar.taboo));
-    almanac_open((int)now.year, (int)now.month, (int)now.day);
-}
-
 static void popup_base(const char *title) {
     popup_close();
     s_popup = lv_obj_create(lv_screen_active());
@@ -1298,11 +1014,6 @@ static void popup_base(const char *title) {
     lv_obj_set_scrollbar_mode(s_popup_card, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_border_width(s_popup_card, 0, 0);
     lv_obj_set_style_radius(s_popup_card, 24, 0);
-    /* ⚠️ lv_obj_create 会带上默认主题的内边距，而子控件的 set_pos/align 都是相对
-       「内容区」而不是卡片边框算的。不清零的话我写的 x/y 全部被整体推一段：
-       黄历里 body 宽 1200 放在 x=20，右边就被挤出内容区（忌那张卡贴到最右、
-       宜这边左侧空一大块），就是这么来的。顺手把阴影也关掉——1240x432 的
-       大面积阴影模糊很费时间，弹窗又不需要它。 */
     lv_obj_set_style_pad_all(s_popup_card, 0, 0);
     lv_obj_set_style_shadow_width(s_popup_card, 0, 0);
     lv_obj_set_style_text_font(s_popup_card, small_font(), 0);
@@ -1482,44 +1193,6 @@ static void refresh_status_icons(struct flip_clock *c) {
     lv_label_set_text(s_wifi_status, "");
     c->st_wifi_level = s_wifi_level; c->st_theme = s_theme_idx;
 }
-static void build_top_bar(struct flip_clock *c, int32_t w)
-{
-    const flip_theme_t *th = theme_at(s_theme_idx);
-
-    lv_obj_t *bar = lv_obj_create(c->root);
-    plain_obj_init(bar);
-    lv_obj_set_size(bar, CLOCK_ZONE_W - 60, WX_BAR_H);
-    lv_obj_align(bar, LV_ALIGN_TOP_LEFT, 44, 8);
-    lv_obj_set_style_bg_opa(bar, LV_OPA_TRANSP, 0);
-    (void)w;
-
-    c->wx_icon = lv_image_create(bar);
-    lv_image_set_src(c->wx_icon, &flip_weather_img_partly_cloudy);
-    lv_obj_align(c->wx_icon, LV_ALIGN_LEFT_MID, 0, 0);
-
-    c->wx_temp = lv_label_create(bar);
-    lv_obj_set_style_text_font(c->wx_temp, small_font(), 0);
-
-    lv_obj_set_style_text_color(c->wx_temp, lv_color_hex(th->accent), 0);
-    lv_label_set_text(c->wx_temp, "--");
-    lv_obj_align(c->wx_temp, LV_ALIGN_LEFT_MID, 72, 0);
-
-    c->wx_city = lv_label_create(bar);
-    lv_obj_set_style_text_font(c->wx_city, small_font(), 0);
-    lv_obj_set_style_text_color(c->wx_city, lv_color_hex(th->text), 0);
-    lv_label_set_text(c->wx_city, "--");
-    lv_obj_align(c->wx_city, LV_ALIGN_LEFT_MID, 165, 0);
-
-    c->wx_text = lv_label_create(bar);
-    lv_obj_set_style_text_font(c->wx_text, small_font(), 0);
-    lv_obj_set_style_text_color(c->wx_text, lv_color_hex(th->subtext), 0);
-    lv_label_set_text(c->wx_text, "--");
-    lv_obj_align(c->wx_text, LV_ALIGN_LEFT_MID, 290, 0);
-
-    c->wx_wind = lv_label_create(c->root);
-    lv_obj_add_flag(c->wx_wind, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(c->wx_wind, "");
-}
 static lv_obj_t *make_ctrl_btn(lv_obj_t *parent, home_icon_kind_t icon, int32_t x,
                                lv_event_cb_t cb, const flip_theme_t *th)
 {
@@ -1575,7 +1248,6 @@ static void build_date_bar(struct flip_clock *c, int32_t w)
     lv_label_set_text(c->date_lbl, "--");
     lv_obj_align(c->date_lbl, LV_ALIGN_BOTTOM_LEFT, BOTTOM_TEXT_X, -4);
 
-    // 📅 黄历不再贴在时钟区左下角，改为点右侧日历弹窗显示（almanac_open）
     (void)w;
 }
 static lv_obj_t *create_colon(struct flip_clock *c, lv_obj_t *parent)
@@ -1626,18 +1298,6 @@ void flip_clock_get_theme_colors(flip_theme_colors_t *out)
 }
 static void apply_theme_widgets(struct flip_clock *c, const flip_theme_t *th)
 {
-    if (c->wx_city) {
-        lv_obj_set_style_text_color(c->wx_city, lv_color_hex(th->text), 0);
-    }
-    if (c->wx_text) {
-        lv_obj_set_style_text_color(c->wx_text, lv_color_hex(th->subtext), 0);
-    }
-    if (c->wx_temp) {
-        lv_obj_set_style_text_color(c->wx_temp, lv_color_hex(th->accent), 0);
-    }
-    if (c->wx_wind) {
-        lv_obj_set_style_text_color(c->wx_wind, lv_color_hex(th->subtext), 0);
-    }
     if (c->date_lbl) {
         lv_obj_set_style_text_color(c->date_lbl, lv_color_hex(th->subtext), 0);
     }
@@ -1778,18 +1438,6 @@ static int cal_days_in_month(int y, int m)
     return t[m - 1];
 }
 
-static uint8_t s_cal_day[CAL_ROWS * 7];
-static uint16_t s_cal_year;
-static uint8_t s_cal_month;
-static void cal_cell_click_cb(lv_event_t *e) {
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    if (idx < 0 || idx >= CAL_ROWS * 7 || !s_cal_day[idx]) return;
-    /* 黄历接口本身带 date 参数，任意一天都能取到完整数据，
-       不该像以前那样非今天就回一句「暂无该日期的黄历数据」 */
-    ESP_LOGI("FLIP", "📅 点击 %u年%u月%u日 -> 取该日黄历",
-             s_cal_year, s_cal_month, s_cal_day[idx]);
-    almanac_open(s_cal_year, s_cal_month, s_cal_day[idx]);
-}
 static void cal_render_month(struct flip_clock *c, const struct clock_time *st)
 {
     if (!c->cal_title || !st || !st->year) {
@@ -1800,8 +1448,6 @@ static void cal_render_month(struct flip_clock *c, const struct clock_time *st)
     snprintf(buf, sizeof(buf), "%u 年 %u 月", st->year, st->month);
     lv_label_set_text(c->cal_title, buf);
 
-    s_cal_year = (uint16_t)st->year;
-    s_cal_month = (uint8_t)st->month;
 
     int first_wd = clock_weekday(st->year, st->month, 1);
     if (first_wd < 0 || first_wd > 6) {
@@ -1819,7 +1465,6 @@ static void cal_render_month(struct flip_clock *c, const struct clock_time *st)
         if (day < 1 || day > days) {
             lv_label_set_text(cell, "");
             lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
-            s_cal_day[i] = 0;
             lv_obj_clear_flag(cell, LV_OBJ_FLAG_CLICKABLE);
             continue;
         }
@@ -1827,8 +1472,7 @@ static void cal_render_month(struct flip_clock *c, const struct clock_time *st)
         char d[4];
         snprintf(d, sizeof(d), "%d", day);
         lv_label_set_text(cell, d);
-        s_cal_day[i] = (uint8_t)day;
-        lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(cell, LV_OBJ_FLAG_CLICKABLE);
 
         if (day == (int)st->day) {
 
@@ -1856,9 +1500,6 @@ static void build_calendar_panel(struct flip_clock *c, int32_t scr_w, int32_t sc
     lv_obj_set_size(c->cal_panel, CAL_PANEL_W - CAL_PANEL_MARGIN, scr_h - 2 * CAL_PANEL_MARGIN);
     lv_obj_align(c->cal_panel, LV_ALIGN_RIGHT_MID, -CAL_PANEL_MARGIN, 0);
     lv_obj_set_style_bg_opa(c->cal_panel, LV_OPA_TRANSP, 0);
-    // 📅 点右侧日历打开黄历弹窗
-    lv_obj_add_flag(c->cal_panel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(c->cal_panel, cal_panel_click_cb, LV_EVENT_CLICKED, NULL);
 
     int32_t grid_w = CAL_CELL_W * 7;
     int32_t x0 = ((CAL_PANEL_W - CAL_PANEL_MARGIN) - grid_w) / 2;
@@ -1894,9 +1535,6 @@ static void build_calendar_panel(struct flip_clock *c, int32_t scr_w, int32_t sc
                          x0 + i * CAL_CELL_W + 2,
                          CAL_GRID_TOP + CAL_WEEKHDR_H + r * CAL_CELL_H);
 
-            lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_add_event_cb(cell, cal_cell_click_cb, LV_EVENT_CLICKED,
-                                (void *)(intptr_t)(r * 7 + i));
             c->cal_cell[r * 7 + i] = cell;
         }
     }
@@ -1919,7 +1557,7 @@ static void apply_time(struct flip_clock *c, const struct clock_time *st, int an
         }
     }
 
-    if (c->cal_valid || !st->year) {
+    if (!st->year) {
         return;
     }
     if (c->date_lbl) {
@@ -1942,27 +1580,13 @@ static void clock_tick_cb(lv_timer_t *t) {
     if (!c || !c->visible) return;
     refresh_status_icons(c);
     refresh_reminder_icons(c);
-    weather_info_t weather = {0};
-    calendar_info_t calendar = {0};
-    weather_service_copy_weather(&weather);
-    weather_service_copy_calendar(&calendar);
-    if (memcmp(&weather, &s_last_weather, sizeof(weather))) {
-        s_last_weather = weather;
-        flip_clock_set_weather(c, weather.city, weather.weather, weather.temperature, weather.wind);
-    }
-    if (memcmp(&calendar, &s_last_calendar, sizeof(calendar))) {
-        s_last_calendar = calendar;
-        flip_clock_set_calendar(c, calendar.date_str, calendar.weekday_str, calendar.lunar_str, calendar.chinese_year);
-    }
     struct clock_time now;
     if (clock_read_rtc(&now)) return;
     int minute = (int)(now.hour * 60 + now.min);
     int date = (int)(now.year * 10000 + now.month * 100 + now.day);
     if (date != c->last_day) {
         c->last_day = date;
-        c->cal_valid = 0;
         cal_render_month(c, &now);
-        if (s_last_calendar.valid) flip_clock_set_calendar(c, calendar.date_str, calendar.weekday_str, calendar.lunar_str, calendar.chinese_year);
     }
     if (minute != c->last_min) {
         bool animate = c->last_min >= 0;
@@ -2024,7 +1648,6 @@ flip_clock_t *flip_clock_create(lv_obj_t *parent)
     }
 
     build_calendar_panel(c, scr_w, scr_h);
-    build_top_bar(c, scr_w);
     build_status_icons(c);
     build_reminder_icon(c);
     c->st_rem_cnt = -1;
@@ -2147,86 +1770,4 @@ void flip_clock_sync_now(flip_clock_t *clock, int animate) {
         cal_render_month(c, &now);
     }
     clock_tick_cb(c->tick_timer);
-}
-void flip_clock_set_weather(flip_clock_t *clock,
-                            const char *city,
-                            const char *weather,
-                            const char *temperature,
-                            const char *wind)
-{
-    struct flip_clock *c = (struct flip_clock *)clock;
-    if (!c || !c->root) {
-        return;
-    }
-
-    if (c->wx_city) {
-        lv_label_set_text(c->wx_city, (city && city[0]) ? city : "--");
-    }
-    if (c->wx_text) {
-        lv_label_set_text(c->wx_text, (weather && weather[0]) ? weather : "--");
-    }
-    if (c->wx_wind) {
-        lv_label_set_text(c->wx_wind, wind ? wind : "");
-    }
-    if (c->wx_temp) {
-        if (temperature && temperature[0]) {
-
-            char num[16];
-            size_t k = 0;
-            const char *p = temperature;
-            while (*p == ' ' || *p == '\t') {
-                p++;
-            }
-            if (*p == '-' || *p == '+') {
-                num[k++] = *p++;
-            }
-            while (k < sizeof(num) - 1 && ((*p >= '0' && *p <= '9') || *p == '.')) {
-                num[k++] = *p++;
-            }
-            num[k] = '\0';
-
-            char buf[24];
-
-            snprintf(buf, sizeof(buf), "%s℃", k ? num : temperature);
-            lv_label_set_text(c->wx_temp, buf);
-        } else {
-            lv_label_set_text(c->wx_temp, "--");
-        }
-    }
-    if (c->wx_icon) {
-        lv_image_set_src(c->wx_icon, map_weather_image(weather));
-    }
-}
-void flip_clock_set_calendar(flip_clock_t *clock,
-                             const char *date,
-                             const char *weekday,
-                             const char *lunar,
-                             const char *chinese_year)
-{
-    struct flip_clock *c = (struct flip_clock *)clock;
-    if (!c || !c->date_lbl) {
-        return;
-    }
-
-    char buf[192];
-    int n = 0;
-    buf[0] = '\0';
-
-    if (date && date[0]) {
-        n += snprintf(buf + n, sizeof(buf) - n, "%s", date);
-    }
-    if (weekday && weekday[0] && n < (int)sizeof(buf)) {
-        n += snprintf(buf + n, sizeof(buf) - n, "%s%s", n ? "  " : "", weekday);
-    }
-    if (lunar && lunar[0] && n < (int)sizeof(buf)) {
-        n += snprintf(buf + n, sizeof(buf) - n, "%s农历%s", n ? "  ·  " : "", lunar);
-    }
-
-    (void)chinese_year;
-
-    if (buf[0] == '\0') {
-        return;
-    }
-    lv_label_set_text(c->date_lbl, buf);
-    c->cal_valid = 1;
 }

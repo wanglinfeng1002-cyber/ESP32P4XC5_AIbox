@@ -27,7 +27,6 @@
 extern "C" {
 #include "app_assets.h"
 #include "flip_clock.h"
-#include "weather_service.h"
 #include "xz_shell.h"
 #include "xz_reminder.h"
 }
@@ -225,8 +224,7 @@ void OnHomeAction(flip_action_t action, int value) {
     }
 }
 
-// 状态栏时钟 + Wi-Fi 信号 + 天气服务启动，统一放在 LVGL 定时器里轮询。
-// 天气/万年历由 flip_clock 自己每秒从 weather_service 拷快照，这里只负责起服务。
+// 状态栏时钟与 Wi-Fi 信号统一放在 LVGL 定时器里轮询。
 void UiTick(lv_timer_t* timer) {
     (void)timer;
 
@@ -254,20 +252,12 @@ void UiTick(lv_timer_t* timer) {
     const auto notice = s_home_notice.Get(wifi.IsConnected(), wifi.IsConfigMode(),
                                           esp_timer_get_time() / 1000);
     flip_clock_set_notice(notice.title.c_str(), notice.detail.c_str());
-    static bool s_weather_started = false;
     static int s_last_level = -1;
 
     int level = 0;
     if (wifi.IsConnected()) {
         int rssi = wifi.GetRssi();
         level = rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : 1;
-        if (!s_weather_started) {
-            if (weather_service_init(nullptr, nullptr) == ESP_OK &&
-                weather_service_start() == ESP_OK) {
-                ESP_LOGI(TAG, "天气与万年历服务已启动");
-            }
-            s_weather_started = true;   // 失败也不重试，避免反复建任务
-        }
     }
     if (level != s_last_level) {
         flip_clock_set_wifi_level(level);

@@ -25,6 +25,10 @@ cmake += f'\ntarget_include_directories(xl_ui_preview PRIVATE "{root.as_posix()}
 (out / 'CMakeLists.txt').write_text(cmake, encoding='utf-8')
 prefix = (base / 'preview.c').read_text(encoding='utf-8').split('int main(void) {')[0]
 prefix = prefix.replace('#include "ui/provision/xz_provision.c"', 'void xz_provision_open(void);')
+# 旧离屏模板中的联网服务桩不再参与本地月历回归。
+prefix = '\n'.join(line for line in prefix.splitlines()
+                   if not any(marker in line for marker in
+                              ('weather_service', 'weather_info_t', 'calendar_info_t'))) + '\n'
 code = prefix + r'''
 static int tasks=2, cancels, stopped;
 int xz_reminder_count(void) { return tasks; }
@@ -40,7 +44,6 @@ int xz_reminder_get(int idx,char *text,int size,int *remain,int *repeat,int *hou
 int xz_reminder_cancel(int idx,const char *text) { assert(idx==0 && !strcmp(text,"喝水")); ++cancels; tasks=0; return 0; }
 void xiaozhi_reminder_alarm_stop(void) { ++stopped; }
 void xz_provision_open(void) {}
-esp_err_t weather_service_fetch_almanac_async(int y,int m,int d,almanac_result_cb_t cb,void *ctx) { return ESP_OK; }
 int main(void) {
     lv_init();
     lv_display_t *display=lv_display_create(1280,452);
@@ -50,6 +53,26 @@ int main(void) {
     assert(xz_shell_create()==ESP_OK);
     assert(s_clock->rem_icon && s_clock->alarm_icon);
     clock_tick_cb(s_clock->tick_timer);
+    assert(cal_days_in_month(2028, 2) == 29);
+    assert(cal_days_in_month(2100, 2) == 28);
+    struct clock_time leap_day = {2028, 2, 29, 23, 59, 0};
+    apply_time(s_clock, &leap_day, 0);
+    cal_render_month(s_clock, &leap_day);
+    assert(strstr(lv_label_get_text(s_clock->date_lbl), "2028年02月29日"));
+    assert(strstr(lv_label_get_text(s_clock->date_lbl), "星期二"));
+    int visible_days = 0;
+    for (int i = 0; i < CAL_ROWS * 7; ++i) {
+        lv_obj_t *cell = s_clock->cal_cell[i];
+        assert(!lv_obj_has_flag(cell, LV_OBJ_FLAG_CLICKABLE));
+        if (lv_label_get_text(cell)[0]) ++visible_days;
+        lv_obj_send_event(cell, LV_EVENT_CLICKED, NULL);
+    }
+    assert(visible_days == 29 && !s_popup);
+    leap_day.month = 3; leap_day.day = 1;
+    apply_time(s_clock, &leap_day, 0);
+    cal_render_month(s_clock, &leap_day);
+    assert(strstr(lv_label_get_text(s_clock->date_lbl), "2028年03月01日"));
+    assert(strstr(lv_label_get_text(s_clock->date_lbl), "星期三"));
     assert(!strcmp(lv_label_get_text(s_clock->rem_badge),"1"));
     assert(!strcmp(lv_label_get_text(s_clock->alarm_badge),"1"));
     render("reminder-home.rgb");
@@ -89,7 +112,7 @@ int main(void) {
     assert(!strcmp(lv_label_get_text(lv_obj_get_child(s_popup_close,0)),"知道了"));
     lv_obj_send_event(s_popup_close,LV_EVENT_CLICKED,NULL);
     assert(stopped==1 && !s_popup && !s_rem_alert);
-    puts("提醒界面回归通过：两个入口、分类角标、列表删除、定时器释放和离线停止按钮");
+    puts("首页回归通过：本地闰月、日期跨月、日期点击无弹窗、提醒入口、列表删除和离线停止按钮");
 }
 '''
 (out / 'reminder_preview.c').write_text(code, encoding='utf-8')
