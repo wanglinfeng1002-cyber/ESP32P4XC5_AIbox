@@ -15,9 +15,11 @@
 //
 // 时序（规格书 Table 5 / 厂家 .txt）：440x1920，HSA/HBP/HFP=20/40/40 → htotal 540；
 // VSA/VBP/VFP=4/12/273 → vtotal 2209（规格书写 2009 是笔误，按各项相加并与 71MHz
-// DCLK、60Hz 吻合的是 2209）。P4 的 DPI 时钟只能取 240MHz/N，71MHz 不可达；
-// 取 80MHz 后把 HFP 从 40 补到 104，htotal 604，行时间 7.55µs 与厂家 540/71.57MHz
-// 一致，80e6/(604x2209) ≈ 59.96Hz。
+// DCLK、60Hz 吻合的是 2209）。P4 的 DPI 时钟只能取 240MHz/N，71MHz 不可达，取 80MHz。
+// 行时序必须保持厂家 htotal 540：FL51277 按每行像素时钟数安排源极输出，曾把 HFP 补到
+// 104（htotal 604）保住行时间，实测 FFFFFF~F0F0F0 高灰阶出现固定黑色竖线，E0E0E0 以下
+// 正常，调 Vop/VCOM 无效；恢复 HFP 40 后消失。帧率改由 VFP 补：273 → 533，
+// vtotal 2469，80e6/(540x2469) ≈ 60.0Hz（VFP 273 时为 67Hz，底部残留一条线）。
 //
 // 像素格式：数据手册 MIPI 数据类型表只列了 0x3E（Packed Pixel Stream 24-bit RGB888），
 // 没有 16 位格式，所以全链路使用 RGB888。2 Lane 带宽 80MHz x 24bpp / 2 = 960Mbps，
@@ -58,13 +60,13 @@ static const char *TAG = "fl51277_lcd";
 #define FL51277_DPI_CLK_MHZ             80
 #define FL51277_LANE_RATE_MBPS          1000
 
-// 视频时序：80MHz 下补 HFP 保住厂家行时间（见文件头说明）
+// 视频时序：行时序同厂家，80MHz 下补 VFP 保住 60Hz（见文件头说明）
 #define LCD_HSYNC_PULSE_WIDTH           20
 #define LCD_HSYNC_BACK_PORCH            40
-#define LCD_HSYNC_FRONT_PORCH           104    // 厂家原值 40，补 64px，htotal 604
+#define LCD_HSYNC_FRONT_PORCH           40     // 厂家原值，htotal 540，勿改（见文件头）
 #define LCD_VSYNC_PULSE_WIDTH           4
 #define LCD_VSYNC_BACK_PORCH            12
-#define LCD_VSYNC_FRONT_PORCH           273    // vtotal 2209
+#define LCD_VSYNC_FRONT_PORCH           533    // 厂家 273，补到 vtotal 2469 得 60Hz
 #define LCD_H_TOTAL                     (FL51277_10_2IN_H_RES + LCD_HSYNC_PULSE_WIDTH + \
                                          LCD_HSYNC_BACK_PORCH + LCD_HSYNC_FRONT_PORCH)
 #define LCD_V_TOTAL                     (FL51277_10_2IN_V_RES + LCD_VSYNC_PULSE_WIDTH + \
@@ -197,7 +199,7 @@ static esp_err_t fl51277_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     esp_lcd_dbi_io_config_t dbi_config = FL7703_PANEL_IO_DBI_CONFIG();
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_config, &io), TAG, "新建 DBI IO 失败");
 
-    // 4. DPI 视频时序（80MHz，补 HFP，见文件头）
+    // 4. DPI 视频时序（80MHz，行时序同厂家、补 VFP，见文件头）
     esp_lcd_dpi_panel_config_t dpi_config = {
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
         .dpi_clock_freq_mhz = FL51277_DPI_CLK_MHZ,
