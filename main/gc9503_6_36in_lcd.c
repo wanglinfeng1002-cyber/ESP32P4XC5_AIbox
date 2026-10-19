@@ -2,20 +2,21 @@
 // GC9503 360x960 MIPI-DSI 长条屏（6.36 寸，模组 JBS636VAN01-P2，IPS，无触摸）。
 // 规格来自《SPEC-JBS636VAN01-P2》V1.0：驱动 IC GC9503，MIPI 2 Lane，VDD 3.3V，
 // 40Pin FPC 无触摸引脚；背光 3 串 4 并 12 颗 LED，VF 16.8～19.2V / 80mA（需板载升压支持）。
-// 初始化序列来自厂家《6.36_正扫》《6.36反扫》（46 条，两份只差 0x80 / 0xB1 / 0x6D 三条
-// 扫描方向相关寄存器），用 GC9503_6_36IN_REVERSE_SCAN 选择。
+// 初始化序列来自厂家《6.36_正扫》《6.36反扫》（39 条命令，两份只差 0x80 / 0xB1 / 0x6D 三条
+// 扫描方向相关寄存器），用 GC9503_6_36IN_REVERSE_SCAN 选择；另补发 DCS 0x3A，共 40 条。
 //
 // 厂家时序：HS/HBP/HFP=8/20/20，VS/VBP/VFP=2/20/32，60Hz，"MIPI CLK 200Mbps"。
-// htotal 408 / vtotal 1014，60Hz 需 PCLK≈24.8MHz；按 RGB565 每 Lane 约 199Mbps，与厂家
+// 按 360 列算 htotal 408 / vtotal 1014，60Hz 需 PCLK≈24.8MHz，RGB565 每 Lane 约 199Mbps，与厂家
 // 200Mbps 吻合，因此默认全链路 RGB565，并补发 DCS 0x3A=0x55（厂家序列未设像素格式）。
+// 源极偏移（实测）：IC 按 480 列排布，面板 360 列接在第 60～419 列；DPI 每行发 480 像素
+// （htotal 528），画面由 lcd_display.c 写到第 60 列起，前后肩保持厂家值。
 // 厂家序列为 MTK push_table 格式，对应 DCS 写，经 DBI 命令口 esp_lcd_panel_io_tx_param 下发。
 //
 // ⚠️ 未经实机验证：首次点亮时
 //   - 画面上下/左右颠倒：改 GC9503_6_36IN_REVERSE_SCAN；
 //   - 颜色异常或花屏：试 GC9503_6_36IN_RGB888=1（RGB888 + 0x3A=0x77）；
 //   - 黑屏：打开 GC9503_6_36IN_TEST_PATTERN 看 DSI 视频链路是否通，再查背光升压；
-//   - 画面左右被裁或一侧噪点：IC 源极可能按 480 列排布，参考 ST7701S 4.58 寸用 dpi_h_res /
-//     dpi_x_offset 做源极偏移。
+//   - 画面左右仍有错位：微调 GC9503_6_36IN_DPI_X_OFFSET（见 gc9503_6_36in_lcd.h）。
 
 #include "gc9503_6_36in_lcd.h"
 
@@ -59,12 +60,15 @@ static const char *TAG = "gc9503_6_36in";
 
 // ============ MIPI DSI 参数 ============
 #define LCD_MIPI_DSI_LANE_NUM           2
-// RGB565 需约 199Mbps/Lane，RGB888 约 298Mbps/Lane；取 400 两者都有余量
+// 每行 480 像素 @30MHz：RGB565 约 240Mbps/Lane，RGB888 约 360Mbps/Lane；取 400 两者都有余量
 #define LCD_MIPI_DSI_LANE_RATE_MBPS     400
 #define MIPI_DSI_PHY_PWR_LDO_CHAN       3
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
-// htotal 408 x vtotal 1014 @ 25MHz ≈ 60.4Hz
-#define DPI_CLK_FREQ_MHZ                25
+// 240MHz 整数 8 分频：驱动不再自动改时钟并压缩 HFP（25MHz 实测被改为 24MHz、HFP 20→4）。
+// htotal 528 x vtotal 1014 @ 30MHz ≈ 56Hz
+#define DPI_CLK_FREQ_MHZ                30
+#define LCD_H_TOTAL                     (GC9503_6_36IN_DPI_H_RES + 8 + 20 + 20)
+#define LCD_V_TOTAL                     (GC9503_6_36IN_V_RES + 2 + 20 + 32)
 
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
 
@@ -207,11 +211,11 @@ static esp_err_t gc9503_6_36in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .out_color_format = LCD_IO_COLOR_FORMAT,
         .num_fbs = 2,
         .video_timing = {
-            .h_size = GC9503_6_36IN_H_RES,
+            .h_size = GC9503_6_36IN_DPI_H_RES,   // 每行发 480 像素，见源极偏移说明
             .v_size = GC9503_6_36IN_V_RES,
             .hsync_pulse_width = 8,
             .hsync_back_porch = 20,
-            .hsync_front_porch = 20,   // htotal = 408
+            .hsync_front_porch = 20,   // htotal = 528
             .vsync_pulse_width = 2,
             .vsync_back_porch = 20,
             .vsync_front_porch = 32,   // vtotal = 1014
@@ -267,9 +271,10 @@ static esp_err_t gc9503_6_36in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     if (out_io) {
         *out_io = io;
     }
-    ESP_LOGI(TAG, "✅ GC9503(6.36in) MIPI LCD 初始化完成（%dx%d, %s, DPI %dMHz≈%dHz）",
+    ESP_LOGI(TAG, "✅ GC9503(6.36in) MIPI LCD 初始化完成（%dx%d, %s, DPI 每行 %d 像素 @%dMHz≈%dHz）",
              GC9503_6_36IN_H_RES, GC9503_6_36IN_V_RES, GC9503_6_36IN_RGB888 ? "RGB888" : "RGB565",
-             DPI_CLK_FREQ_MHZ, (DPI_CLK_FREQ_MHZ * 1000000) / (408 * 1014));
+             GC9503_6_36IN_DPI_H_RES, DPI_CLK_FREQ_MHZ,
+             (DPI_CLK_FREQ_MHZ * 1000000) / (LCD_H_TOTAL * LCD_V_TOTAL));
     return ESP_OK;
 }
 
@@ -281,6 +286,8 @@ const lcd_panel_desc_t lcd_panel_gc9503_6_36in = {
     .name = "GC9503 6.36in",
     .h_res = GC9503_6_36IN_H_RES,
     .v_res = GC9503_6_36IN_V_RES,
+    .dpi_h_res = GC9503_6_36IN_DPI_H_RES,
+    .dpi_x_offset = GC9503_6_36IN_DPI_X_OFFSET,
     .color_format = LCD_LV_COLOR_FORMAT,
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,
