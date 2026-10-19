@@ -97,8 +97,10 @@ extern const lcd_panel_desc_t lcd_panel_jd9365tx_5_08in; // 5.08 寸 720x720 RGB
 extern const lcd_panel_desc_t lcd_panel_fl7707n_9_2in;  // 9.2  寸 462x1920 RGB565 无触摸(AV092K5U-N10, FL7707N 反扫)
 extern const lcd_panel_desc_t lcd_panel_jd9365da_3_4in; // 3.4  寸 800x800  RGB565 GT911(BOE QV034LDQ-N80, JD9365DA-H3)
 extern const lcd_panel_desc_t lcd_panel_jd9365da_4in;   // 4    寸 720x720  RGB565 GT911(BOE QV040LDQ-N80, JD9365DA-H3)
-extern const lcd_panel_desc_t lcd_panel_jd9365tn_9_3in; // 9.3  寸 600x1600 RGB565 无触摸(天马 TM093XYKS01-00, JD9365TN)
-extern const lcd_panel_desc_t lcd_panel_jd9366tc_10_25in; // 10.25 寸 720x1920 RGB888 无触摸(INX A325, JD9366TC)
+extern const lcd_panel_desc_t lcd_panel_jd9365tn_9_3in; // 9.3  寸 600x1600 RGB565 In-Cell 触摸(天马 TM093XYKS01-00, JD9365TN)
+extern const lcd_panel_desc_t lcd_panel_jd9366tc_10_25in; // 10.25 寸 720x1920 RGB888 In-Cell 触摸(INX A325, JD9366TC)
+extern const lcd_panel_desc_t lcd_panel_jd9366tc_12_3in;  // 12.3  寸 720x1920 RGB888 In-Cell 触摸(高信 GX123-40MB-A1, JD9366TC)
+extern const lcd_panel_desc_t lcd_panel_fl51277_10_2in; // 10.2 寸 440x1920 RGB888 TDDI 触摸 Sitronix(GX1011S20217, IVO G102CH)
 extern const lcd_panel_desc_t lcd_panel_st7701s_4_58in; // 4.58 寸 320x960 RGB565 无触摸(海量视界 HL046AQV8844ANT, ST7701S)
 extern const lcd_panel_desc_t lcd_panel_fl7707_6_9in;   // 6.9  寸 280x1424 RGB565 无触摸(海量视界 HL070BFW8639ANT, FL7707-G5)
 
