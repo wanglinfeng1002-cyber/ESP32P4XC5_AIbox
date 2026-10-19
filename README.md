@@ -97,7 +97,7 @@ $files+=@('.cache/ysjf/ysjf_source.txt','.cache/ysjf/ysjf_manifest.json')
 | `main/rotate_key.c/.h` | BOOT 键（GPIO35）横竖屏切换，面板无关的通用模块 |
 | `main/ui_piano.c/.h` + `main/piano_audio.c/.h` | 条形屏桌面钢琴 UI + ES8389 实时合成发声（`LVGL_APP_PIANO` 开关） |
 | `main/ui_strip.c/.h` | 无触摸条形屏展示界面（`LVGL_APP_STRIP` 开关） |
-| `main/lcd_display.c/.h` | 防撕裂显示（所有屏共用）：LVGL 整屏 DIRECT 渲染 + PPA 整帧旋转 + DPI 双帧缓冲场同步切换，见下文「防撕裂显示链路」 |
+| `main/lcd_display.c/.h` | 防撕裂显示（所有屏共用）：LVGL 整屏 DIRECT 渲染 + PPA 按脏区旋转写后台帧缓冲 + DPI 双帧缓冲场同步切换，见下文「防撕裂显示链路」 |
 | `main/lvgl_demo.c/.h` | 通用 `lvgl_start(desc, …)`：按描述表创建防撕裂显示 + 触摸 + `lv_demo_widgets`；仅 `LVGL_DEMO_BENCHMARK`/`LVGL_APP_PIANO`/`LVGL_APP_STRIP` 三个应用级开关，无面板相关 `#if` |
 | `main/lcd_panel_select.h` | 用 `#define LCD_PANEL_ACTIVE lcd_panel_xxx` 选当前屏 |
 | `main/main.c` | 统一配置 6 个信号 → `pd->lcd_init` → 可选 `touch_prepare` → `lvgl_start` |
@@ -135,7 +135,7 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 
 > ST7701S（4.58 寸海量视界 HL046AQV8844ANT，面板 AUO H458VAT01）为 320×960 IPS 长条屏，无触摸。初始化序列来自厂家《ST7701S_AUO4.58IPS(H458VAT01)_320960-G2.2_FW V1.2.INI》，`0x3A` 由 `0x66` 改为 `0x55`（DSI 走 RGB565）。**源极偏移**：ST7701S 按 480 列排布，面板 320 列接在第 80～399 列——只发 320 列时一侧被裁 80 列、另一侧 80 列为噪点。因此 DPI 每行发 480 像素，`lcd_panel_desc_t` 新增 `dpi_h_res=480` / `dpi_x_offset=80`，由 `lcd_display.c` 把 LVGL 的 320×960 画面经 PPA 写到帧缓冲第 80 列起（其余列保持黑色）。时序按规格书 HSW/HBP/HFP=20/20/40、VSW/VBP/VFP=2/17/14，DPI 34MHz（实为 34.29MHz）约 61Hz。2026-10-12 用户确认实物画面正常。
 
-> 所有屏统一用防撕裂显示链路：PSRAM 中一块 LVGL 整屏缓冲 + DPI 双帧缓冲（各屏 `num_fbs = 2`），旋转一律由 PPA 整帧完成。面板 `lcd_init` 交出的 `panel` 必须是 DPI 面板对象（AXS15260 / GX610 通过 `get_dpi_panel` 取底层句柄，其余厂商驱动原地挂钩，返回的就是 DPI 对象）。
+> 所有屏统一用防撕裂显示链路：PSRAM 中一块 LVGL 整屏缓冲 + DPI 双帧缓冲（各屏 `num_fbs = 2`），旋转一律由 PPA 完成。面板 `lcd_init` 交出的 `panel` 必须是 DPI 面板对象（AXS15260 / GX610 通过 `get_dpi_panel` 取底层句柄，其余厂商驱动原地挂钩，返回的就是 DPI 对象）。
 
 > FL7703（4 寸）与 ST7703（4 寸）同为 720×720，但**面板与触摸芯片都不同，互不通用**，各自一份描述。FL7703 模组的 FT6336U 为定制 I2C 地址 0x48（通用件多为 0x38）；驱动已使用新版 `i2c_master` API。
 
@@ -253,14 +253,15 @@ v3.x 与 v1.x 固件互不兼容，旧 v1.x 板改回 `=y / REV_MIN_100 / 360 MH
 旧版用 `esp_lvgl_port` 局部刷新（多数屏 `avoid_tearing=false`，横屏再叠 `sw_rotate`）：每个局部区域经 `draw_bitmap` 拷进 DPI **正在扫描**的帧缓冲（IDF 5.5.5 / 6.1 的 `dpi_panel_draw_bitmap` 都写 `fbs[cur_fb_index]`），扫描与改写同时发生，拖动/动画时撕裂。现由 `main/lcd_display.c` 统一处理：
 
 1. LVGL 用 DIRECT 模式渲染到一块逻辑分辨率整屏缓冲（PSRAM），BOOT 键旋转后 LVGL 自动换宽高；
-2. 每帧最后一个脏区 flush 时，PPA 把整帧按当前旋转写入 DPI 后台帧缓冲（0° 为整帧搬运，90° 映射与旧 `esp_lvgl_port` 一致，朝向和触摸不变）；
-3. `draw_bitmap` 传帧缓冲自身指针，驱动只切换下一帧扫描地址，不拷贝；
-4. 被换下的缓冲须再经过 2 次 DPI 帧完成回调才可再写，覆盖提交与 DMA 换址同时发生的竞争；等待超过 100ms 打印「显示同步」告警，但不改写扫描中的缓冲。
+2. 每帧最后一个脏区 flush 时，PPA 按当前旋转把脏区写入 DPI 后台帧缓冲（90° 映射与旧 `esp_lvgl_port` 一致，朝向和触摸不变）。后台缓冲上次写入在两帧之前，所以写「本帧 + 上一帧」脏区并去重合并；合计达到整屏、脏区超过 32 块或旋转刚变化（连续两帧）时整帧写。脏区合并参考 esp32p4c5_aibox 仓库的 `lcd_tearfree.c`；
+3. `draw_bitmap` 传帧缓冲自身指针且只给 1 行，驱动只回写这一行 Cache 并切换下一帧扫描地址，不拷贝（帧缓冲只由 PPA 经 DMA 写入，CPU 不写，无需整帧回写）；
+4. 被换下的缓冲须再经过 2 次 DPI 帧完成回调才可再写，覆盖提交与 DMA 换址同时发生的竞争，LVGL 任务与 DPI 中断不必同核；等待超过 100ms 打印「显示同步」告警，但不改写扫描中的缓冲；
+5. 触摸、按键等其他任务改界面时经 `LV_EVENT_INVALIDATE_AREA` 立即唤醒 LVGL 任务，不必等 `task_max_sleep_ms`（500ms）。
 
 代价与限制：
 
 - **内存**：每屏 3 份整屏缓冲（DPI ×2 + LVGL ×1）全在 PSRAM，最大为 JD9366TC 720×1920 RGB888，约 3×4.1MB；
-- **帧率**：上限为面板 DPI 刷新率（见上表），每帧多一次整屏 PPA；
+- **帧率**：上限为面板 DPI 刷新率（见上表）。PPA 搬运量随脏区变化，整屏时最重：p4c5 在 FL51277 440×1920 RGB888 上实测整屏 PPA 约 33ms（受 PSRAM 带宽限制）；局部动画只搬脏区。`LCD_DISPLAY_STATS=1` 每 5 秒打印帧数、写入比例、等待与 PPA 耗时；
 - **对齐**：PPA 直写要求帧缓冲大小按 128B（L2 Cache 行）对齐，现有各屏分辨率均满足，新增屏时 `lcd_display_create` 会检查；
 - `CONFIG_LVGL_PORT_ENABLE_PPA` 只影响 `esp_lvgl_port` 自己的显示路径，本工程已不使用该路径。
 

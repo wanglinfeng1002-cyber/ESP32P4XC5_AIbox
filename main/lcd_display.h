@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// 🛡️ 防撕裂显示：LVGL 整屏 DIRECT 渲染 + PPA 整帧旋转 + DPI 双帧缓冲场同步切换。
+// 🛡️ 防撕裂显示：LVGL 整屏 DIRECT 渲染 + PPA 按脏区旋转写后台帧缓冲 + DPI 双帧缓冲场同步切换。
 // 与面板无关，所有屏共用；面板侧只需 DPI num_fbs = 2，并交出真正的 DPI 面板句柄。
 #pragma once
 
@@ -24,7 +24,7 @@ extern "C" {
  * @return 成功返回 LVGL 显示对象，失败返回 NULL
  *
  * @note 内部调用 LVGL API，必须在 lvgl_port 锁内调用。旋转用 lv_display_set_rotation，
- *       任意角度均由 PPA 整帧完成，触摸坐标由 LVGL 按显示旋转自动换算。
+ *       任意角度均由 PPA 完成（按脏区，旋转变化后整帧），触摸坐标由 LVGL 按显示旋转自动换算。
  */
 lv_display_t *lcd_display_create(esp_lcd_panel_handle_t dpi_panel, uint32_t h_res,
                                  uint32_t v_res, uint32_t fb_h_res, uint32_t fb_x_offset,
