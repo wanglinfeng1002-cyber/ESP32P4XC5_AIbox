@@ -12,7 +12,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 
 ### 无触摸配置与素材
 
-按面板描述中的 `touch_attach=NULL`，共 10 款无触摸配置（JD9365TN 9.3 寸与 JD9366TC 10.25 寸后来加了 In-Cell 触摸，视频按分辨率匹配、与触摸无关，仍保留在表中）；视频都直接放在 `videos/`：
+按面板描述中的 `touch_attach=NULL`，共 11 款无触摸配置（JD9365TN 9.3 寸与 JD9366TC 10.25 寸后来加了 In-Cell 触摸，视频按分辨率匹配、与触摸无关，仍保留在表中）；视频都直接放在 `videos/`：
 
 | 配置 | 屏幕 | 分辨率 |
 | --- | --- | --- |
@@ -26,6 +26,7 @@ ESP32-P4 驱动 ST7703（方/圆）、AXS15260、ST7701、GX610、JD9366、JD936
 | `jd9366tc_10_25in` | JD9366TC 10.25 寸 | 720×1920 |
 | `st7701s_4_58in` | ST7701S 4.58 寸 | 320×960 |
 | `fl7707_6_9in` | FL7707 6.9 寸 | 280×1424 |
+| `gc9503_6_36in` | GC9503 6.36 寸 | 360×960 |
 
 ### Windows PowerShell 生成与核对
 
@@ -94,6 +95,7 @@ $files+=@('.cache/ysjf/ysjf_source.txt','.cache/ysjf/ysjf_manifest.json')
 | `main/fl51277_10_2in_lcd.c/.h` | 10.2 寸 FL51277 TDDI 长条屏（高信 GX1011S20217，IVO G102CH，440×1920）+ Sitronix TDDI 触摸，填 `lcd_panel_fl51277_10_2in` |
 | `main/fl7707_6_9in_lcd.c/.h` | 6.9 寸 FL7707-G5 长条屏（海量视界 HL070BFW8639ANT，280×1424 裁切屏，无触摸），填 `lcd_panel_fl7707_6_9in` |
 | `main/st7701s_4_58in_lcd.c/.h` | 4.58 寸 ST7701S 长条屏（海量视界 HL046AQV8844ANT / AUO H458VAT01，320×960，无触摸），填 `lcd_panel_st7701s_4_58in` |
+| `main/gc9503_6_36in_lcd.c/.h` | 6.36 寸 GC9503 长条屏（JBS636VAN01-P2，360×960，无触摸），填 `lcd_panel_gc9503_6_36in` |
 | `main/rotate_key.c/.h` | BOOT 键（GPIO35）横竖屏切换，面板无关的通用模块 |
 | `main/ui_piano.c/.h` + `main/piano_audio.c/.h` | 条形屏桌面钢琴 UI + ES8389 实时合成发声（`LVGL_APP_PIANO` 开关） |
 | `main/ui_strip.c/.h` | 无触摸条形屏展示界面（`LVGL_APP_STRIP` 开关） |
@@ -104,7 +106,7 @@ $files+=@('.cache/ysjf/ysjf_source.txt','.cache/ysjf/ysjf_manifest.json')
 
 ### 换屏 / 加新屏
 
-- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_gx610_12in_notouch` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in` / `lcd_panel_st7703_4in_round` / `lcd_panel_fl7707n_9_2in` / `lcd_panel_jd9365da_3_4in` / `lcd_panel_jd9365da_4in` / `lcd_panel_jd9365tn_9_3in` / `lcd_panel_jd9366tc_10_25in` / `lcd_panel_jd9366tc_12_3in` / `lcd_panel_fl51277_10_2in` / `lcd_panel_fl7707_6_9in` / `lcd_panel_st7701s_4_58in`，重新编译。
+- **换屏**：改 `main/lcd_panel_select.h` 里 `LCD_PANEL_ACTIVE` 指向 `lcd_panel_st7703_4in` / `lcd_panel_axs15260_6_2in` / `lcd_panel_st7701_2_76in` / `lcd_panel_st7701_2_1in` / `lcd_panel_gx610_12in` / `lcd_panel_gx610_12in_notouch` / `lcd_panel_jd9366_10_1in` / `lcd_panel_jd9365_10_1in` / `lcd_panel_jd9365_5in` / `lcd_panel_jd9365tx_5_08in` / `lcd_panel_fl7703_4in` / `lcd_panel_st7703_4in_round` / `lcd_panel_fl7707n_9_2in` / `lcd_panel_jd9365da_3_4in` / `lcd_panel_jd9365da_4in` / `lcd_panel_jd9365tn_9_3in` / `lcd_panel_jd9366tc_10_25in` / `lcd_panel_jd9366tc_12_3in` / `lcd_panel_fl51277_10_2in` / `lcd_panel_fl7707_6_9in` / `lcd_panel_st7701s_4_58in` / `lcd_panel_gc9503_6_36in`，重新编译。
 - **加新屏**：① 写一个 `xxx_lcd.c`（实现 `lcd_init`/`touch_attach`，填一份 `lcd_panel_desc_t`）；② 在 `main/lcd_panel.h` 加一行 `extern`；③ 在 `lcd_panel_select.h` 指向它。**其他文件一律不动。**
 
 依赖：`waveshare/esp_lcd_st7703`、本地 `components/esp_lcd_axs15260`、本地 `components/esp_lcd_gx610`、本地 `components/esp_lcd_jd9366` + `components/esp_lcd_touch_jd9366`、本地 `components/esp_lcd_jd9365`、本地 `components/esp_lcd_fl7703` + `components/esp_lcd_touch_ft6336u`、`lvgl/lvgl 9.5.0`、`espressif/esp_lvgl_port ~2.7`、`espressif/esp_codec_dev ~1.5`（钢琴发声）和各屏触摸组件。FL7707N（9.2 寸）复用 `components/esp_lcd_fl7703` 组件（同族命令通道，只换初始化表与时序）。LVGL 由 `esp_lvgl_port` 后台任务驱动（只用其任务 / 心跳 / 锁），显示由 `main/lcd_display.c` 自管。
@@ -134,6 +136,8 @@ GPIO26 通过板级连接同时驱动 LCD_RST 与 TW3118 TP_RST。工程释放�
 > FL7707-G5（6.9 寸海量视界 HL070BFW8639ANT）为 280×1424 裁切屏，无触摸，初始化序列来自厂家《6.9 N80-2000_code_.txt》。**黑屏根因**：`0xBA` 首字节写 `0x31`（2 Lane）后，执行 `0x11` 退出睡眠时 IC 会把它重新载入为 OTP 默认 `0x33`（4 Lane），面板按 4 Lane 解析视频而全黑——此时屏 ID、`0x0A=0x9C` 回读都正常，连 DCS `0x23` 全像素点亮也不亮，极易误判为硬件问题；修复为在 `0x11` 之后重新解锁并补写 `0xBA`。**裁切映射**（DSI 硬件彩条实测）：IC 每行扫描 600 像素，面板只保留第 0～279 列、1424 行全部可见、无旋转，故 `dpi_h_res=600` / `dpi_x_offset=0`，LVGL 按 280×1424 绘制。时序 HSA/HBP/HFP=30/60/40、VSA/VBP/VFP=3/15/15，DPI 60MHz 约 56Hz。驱动内保留厂家寄存器回读、`0xBA` 写法探测与彩条诊断开关（默认关闭）。2026-10-12 用户确认实物画面正常完整。
 
 > ST7701S（4.58 寸海量视界 HL046AQV8844ANT，面板 AUO H458VAT01）为 320×960 IPS 长条屏，无触摸。初始化序列来自厂家《ST7701S_AUO4.58IPS(H458VAT01)_320960-G2.2_FW V1.2.INI》，`0x3A` 由 `0x66` 改为 `0x55`（DSI 走 RGB565）。**源极偏移**：ST7701S 按 480 列排布，面板 320 列接在第 80～399 列——只发 320 列时一侧被裁 80 列、另一侧 80 列为噪点。因此 DPI 每行发 480 像素，`lcd_panel_desc_t` 新增 `dpi_h_res=480` / `dpi_x_offset=80`，由 `lcd_display.c` 把 LVGL 的 320×960 画面经 PPA 写到帧缓冲第 80 列起（其余列保持黑色）。时序按规格书 HSW/HBP/HFP=20/20/40、VSW/VBP/VFP=2/17/14，DPI 34MHz（实为 34.29MHz）约 61Hz。2026-10-12 用户确认实物画面正常。
+
+> GC9503（6.36 寸 JBS636VAN01-P2）为 360×960 IPS 长条屏，无触摸，MIPI 2 Lane，VDD 3.3V；背光 3 串 4 并 12 颗 LED，VF 16.8～19.2V / 80mA，需板载背光升压支持。初始化序列来自厂家《6.36_正扫》《6.36反扫》，46 条，两份只差 `0x80` / `0xB1` / `0x6D` 三条扫描方向寄存器，用 `GC9503_6_36IN_REVERSE_SCAN`（默认 0 = 正扫）选择。厂家序列为 MTK push_table 格式，按 DCS 写经 DBI 命令口下发。时序沿用厂家 HS/HBP/HFP=8/20/20、VS/VBP/VFP=2/20/32（htotal 408 / vtotal 1014），DPI 25MHz ≈ 60Hz；厂家标注「MIPI CLK 200Mbps」与 RGB565 每 Lane 约 199Mbps 吻合，因此默认全链路 RGB565，并补发 DCS `0x3A=0x55`（厂家序列未设像素格式），Lane 速率取 400Mbps 留余量。**未经实机验证**：画面颠倒改 `GC9503_6_36IN_REVERSE_SCAN`；颜色异常试 `GC9503_6_36IN_RGB888=1`；黑屏先开 `GC9503_6_36IN_TEST_PATTERN=1` 看 DSI 链路，再查背光升压；左右被裁或一侧噪点时参考 ST7701S 4.58 寸用 `dpi_h_res` / `dpi_x_offset` 做源极偏移。
 
 > 所有屏统一用防撕裂显示链路：PSRAM 中一块 LVGL 整屏缓冲 + DPI 双帧缓冲（各屏 `num_fbs = 2`），旋转一律由 PPA 完成。面板 `lcd_init` 交出的 `panel` 必须是 DPI 面板对象（AXS15260 / GX610 通过 `get_dpi_panel` 取底层句柄，其余厂商驱动原地挂钩，返回的就是 DPI 对象）。
 

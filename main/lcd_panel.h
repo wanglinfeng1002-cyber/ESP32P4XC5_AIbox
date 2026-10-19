@@ -103,6 +103,7 @@ extern const lcd_panel_desc_t lcd_panel_jd9366tc_12_3in;  // 12.3  寸 720x1920 
 extern const lcd_panel_desc_t lcd_panel_fl51277_10_2in; // 10.2 寸 440x1920 RGB888 TDDI 触摸 Sitronix(GX1011S20217, IVO G102CH)
 extern const lcd_panel_desc_t lcd_panel_st7701s_4_58in; // 4.58 寸 320x960 RGB565 无触摸(海量视界 HL046AQV8844ANT, ST7701S)
 extern const lcd_panel_desc_t lcd_panel_fl7707_6_9in;   // 6.9  寸 280x1424 RGB565 无触摸(海量视界 HL070BFW8639ANT, FL7707-G5)
+extern const lcd_panel_desc_t lcd_panel_gc9503_6_36in;  // 6.36 寸 360x960 RGB565 无触摸(JBS636VAN01-P2, GC9503)
 
 #ifdef __cplusplus
 }
