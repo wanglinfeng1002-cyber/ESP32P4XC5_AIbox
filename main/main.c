@@ -9,18 +9,9 @@
 #include "lcd_panel.h"
 #include "lcd_panel_select.h"
 #include "lvgl_demo.h"
-#include "touch_raw_test.h"
 #include "sd_video_player.h"
 
 static const char *TAG = "p4_lcd";
-
-// ====== 🧪 纯驱动多点触摸验证开关 ======
-// 1 = 不建 DSI 总线、不初始化面板、不启动 LVGL，只跑触摸驱动并逐帧逐点打印。
-//     用于把「DSI 面板工作时对触摸的电气干扰」这个变量单独分离出来。
-// 0 = 正常启动显示 + LVGL 应用
-#ifndef APP_TOUCH_RAW_TEST
-#define APP_TOUCH_RAW_TEST  0
-#endif
 
 // ============================================================
 // 🔌 屏幕 + 触摸全部 6 个 IO 统一在这里配置（依据 AIbox 新原理图）
@@ -44,12 +35,6 @@ void app_main(void)
         .irq = PIN_TP_INT,
         .rst = PIN_TP_RST,
     };
-
-#if APP_TOUCH_RAW_TEST
-    // 纯驱动验证：整个显示链路都不碰，函数内常驻循环不返回
-    touch_raw_test_run(PIN_LCD_RST, PIN_LCD_BL, &tp_pins);
-    return;
-#endif
 
     // 1. 面板上电 + 初始化；GPIO26 会同时复位 LCD 与触摸控制器
     esp_lcd_panel_handle_t panel = NULL, control_panel = NULL;

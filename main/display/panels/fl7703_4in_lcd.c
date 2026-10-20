@@ -37,7 +37,6 @@ static const char *TAG = "fl7703_lcd";
 // 本批次模组的 FT6336U 为定制地址 0x48（通用件多为 0x38），与范例一致
 #define TP_FT6336U_ADDR    0x48
 // 触摸灵敏度等级 1~5，沿用范例的 4
-#define TP_SENSITIVITY     4
 
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
 static esp_touch_ft6336u_handle_t s_touch = NULL;
@@ -166,15 +165,23 @@ static void fl7703_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins
         s_touch = NULL;
         return;
     }
-    esp_touch_ft6336u_set_sensitivity(s_touch, TP_SENSITIVITY);
 
     // LVGL indev 创建也需在 lvgl_port 锁内（与渲染任务共享 LVGL 状态）
+    lv_indev_t *indev = NULL;
     if (lvgl_port_lock(0)) {
-        lv_indev_t *indev = lv_indev_create();
-        lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
-        lv_indev_set_read_cb(indev, fl7703_indev_read_cb);
-        lv_indev_set_display(indev, disp);
+        indev = lv_indev_create();
+        if (indev) {
+            lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+            lv_indev_set_read_cb(indev, fl7703_indev_read_cb);
+            lv_indev_set_display(indev, disp);
+        }
         lvgl_port_unlock();
+    }
+    if (!indev) {
+        ESP_LOGW(TAG, "创建 FT6336U 输入设备失败");
+        esp_touch_ft6336u_del(s_touch);
+        s_touch = NULL;
+        return;
     }
     ESP_LOGI(TAG, "✅ FT6336U 触摸已挂到 LVGL");
 }

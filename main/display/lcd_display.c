@@ -42,6 +42,8 @@ static const char *TAG = "lcd_display";
 // PSRAM 侧按 L2 Cache 行（本工程配置 128B）对齐：PPA 输出缓冲地址与大小都必须满足
 #define LCD_DISPLAY_ALIGN        128
 #define LCD_DISPLAY_SYNC_WARN_MS 100
+#define LCD_DISPLAY_SYNC_TIMEOUT_MS 250
+#define LCD_DISPLAY_RETRY_MS      500
 // 每帧最多记录的脏区数，与 LVGL 的 LV_INV_BUF_SIZE 一致（超出时 LVGL 自己会整屏刷新）
 #define LCD_DISPLAY_MAX_AREAS    32
 
@@ -65,12 +67,15 @@ static uint32_t s_fb_w;       // DPI 帧缓冲每行像素数（窄屏可大于 
 static uint32_t s_fb_x_off;   // 画面在帧缓冲中的起始列
 static uint32_t s_bytes_per_pixel;
 static ppa_srm_color_mode_t s_ppa_cm;
-static uint8_t s_fb_front;   // 面板初始化后从 fb0 扫描
+static uint8_t s_fb_front;
 static bool s_fb_retiring[LCD_DISPLAY_FB_COUNT];
 static uint32_t s_fb_retired_at[LCD_DISPLAY_FB_COUNT];
 static ppa_client_handle_t s_ppa;
 static SemaphoreHandle_t s_frame_done_sem;
+static StaticSemaphore_t s_frame_done_storage;
 static volatile uint32_t s_frame_done_count;
+static lv_timer_t *s_retry_timer;
+static int64_t s_last_error_us;
 static lcd_display_dirty_t s_dirty_cur;    // 本帧脏区（逻辑坐标）
 static lcd_display_dirty_t s_dirty_prev;   // 上一帧脏区，只写进了另一块帧缓冲
 static uint8_t s_force_full = 2;           // 首帧与旋转后，两块帧缓冲都整帧写一次
@@ -97,16 +102,19 @@ static bool IRAM_ATTR lcd_display_frame_done_cb(esp_lcd_panel_handle_t panel,
     return woken == pdTRUE;
 }
 
-// 等待后台帧缓冲退出扫描。超时只告警并继续等，绝不改写可能仍在扫描的缓冲。
-static void lcd_display_wait_fb_writable(uint8_t idx)
+// 超时后放弃本次提交；缓冲仍保持退役状态，刷新恢复前绝不改写。
+static esp_err_t lcd_display_wait_fb_writable(uint8_t idx)
 {
     if (!s_fb_retiring[idx]) {
-        return;
+        return ESP_OK;
     }
     const int64_t start_us = esp_timer_get_time();
     bool warned = false;
     while ((uint32_t)(s_frame_done_count - s_fb_retired_at[idx]) < 2) {
         xSemaphoreTake(s_frame_done_sem, pdMS_TO_TICKS(10));
+        if (esp_timer_get_time() - start_us >= LCD_DISPLAY_SYNC_TIMEOUT_MS * 1000) {
+            return ESP_ERR_TIMEOUT;
+        }
         if (!warned && esp_timer_get_time() - start_us >= LCD_DISPLAY_SYNC_WARN_MS * 1000) {
             ESP_LOGW(TAG, "⚠️ 显示同步：等待 DPI 帧完成超过 %d ms，继续等待以免改写扫描中的帧缓冲"
                      "（持续出现请检查面板 DPI 时序）", LCD_DISPLAY_SYNC_WARN_MS);
@@ -114,6 +122,28 @@ static void lcd_display_wait_fb_writable(uint8_t idx)
         }
     }
     s_fb_retiring[idx] = false;
+    return ESP_OK;
+}
+
+static void lcd_display_retry_cb(lv_timer_t *timer)
+{
+    lv_display_t *disp = lv_timer_get_user_data(timer);
+    lv_timer_pause(timer);
+    lv_obj_invalidate(lv_display_get_screen_active(disp));
+}
+
+static void lcd_display_retry(esp_err_t ret)
+{
+    const int64_t now = esp_timer_get_time();
+    if (!s_last_error_us || now - s_last_error_us >= 1000000) {
+        ESP_LOGE(TAG, "显示提交失败，保留扫描缓冲并延后重试：%s", esp_err_to_name(ret));
+        s_last_error_us = now;
+    }
+    s_dirty_cur = (lcd_display_dirty_t){0};
+    s_dirty_prev = (lcd_display_dirty_t){0};
+    s_force_full = 2;
+    lv_timer_reset(s_retry_timer);
+    lv_timer_resume(s_retry_timer);
 }
 
 static ppa_srm_rotation_angle_t lcd_display_ppa_angle(lv_display_rotation_t rot)
@@ -256,7 +286,11 @@ static void lcd_display_present(lv_display_t *disp, const uint8_t *px_map)
     const int64_t t0 = esp_timer_get_time();
 #endif
     const uint8_t back = s_fb_front ^ 1;
-    lcd_display_wait_fb_writable(back);
+    esp_err_t ret = lcd_display_wait_fb_writable(back);
+    if (ret != ESP_OK) {
+        lcd_display_retry(ret);
+        return;
+    }
 #if LCD_DISPLAY_STATS
     const int64_t t1 = esp_timer_get_time();
 #endif
@@ -282,7 +316,6 @@ static void lcd_display_present(lv_display_t *disp, const uint8_t *px_map)
     }
 
     // 合计达到整屏时单次整帧写，省去多次 PPA 调度
-    esp_err_t ret = ESP_OK;
     if (full || px >= lv_area_get_size(&all)) {
         full = true;
         px = lv_area_get_size(&all);
@@ -300,6 +333,7 @@ static void lcd_display_present(lv_display_t *disp, const uint8_t *px_map)
         ret = esp_lcd_panel_draw_bitmap(s_dpi_panel, 0, 0, s_fb_w, 1, s_fb[back]);
     }
     if (ret == ESP_OK) {
+        lv_timer_pause(s_retry_timer);
         s_fb_retiring[s_fb_front] = true;
         s_fb_retired_at[s_fb_front] = s_frame_done_count;
         s_fb_front = back;
@@ -308,12 +342,7 @@ static void lcd_display_present(lv_display_t *disp, const uint8_t *px_map)
             s_force_full--;
         }
     } else {
-        // 后台缓冲内容已不可信：两块都按整帧重写
-        ESP_LOGE(TAG, "❌ 显示提交失败：PPA 写后台帧缓冲或切换扫描地址出错，原因=%s",
-                 esp_err_to_name(ret));
-        s_dirty_prev.cnt = 0;
-        s_dirty_prev.full = false;
-        s_force_full = 2;
+        lcd_display_retry(ret);
     }
     s_dirty_cur.cnt = 0;
     s_dirty_cur.full = false;
@@ -401,15 +430,37 @@ lv_display_t *lcd_display_create(esp_lcd_panel_handle_t dpi_panel, uint32_t h_re
     s_fb[0] = fb0;
     s_fb[1] = fb1;
 
-    s_frame_done_sem = xSemaphoreCreateBinary();
-    ESP_RETURN_ON_FALSE(s_frame_done_sem, NULL, TAG, "创建帧同步信号量失败");
+    esp_err_t ret = ESP_OK;
+    uint8_t *lv_buf = NULL;
+    lv_display_t *disp = NULL;
+    bool callbacks_registered = false;
+    // 回调注销时另一核心的 ISR 可能仍在退出，静态信号量保证该窗口内句柄仍有效。
+    if (!s_frame_done_sem) {
+        s_frame_done_sem = xSemaphoreCreateBinaryStatic(&s_frame_done_storage);
+    }
 
     const ppa_client_config_t ppa_cfg = {
         .oper_type = PPA_OPERATION_SRM,
         .max_pending_trans_num = 1,
     };
-    ESP_RETURN_ON_FALSE(ppa_register_client(&ppa_cfg, &s_ppa) == ESP_OK, NULL, TAG,
-                        "注册 PPA 旋转客户端失败");
+    ESP_GOTO_ON_ERROR(ppa_register_client(&ppa_cfg, &s_ppa), fail, TAG,
+                      "注册 PPA 旋转客户端失败");
+
+    lv_buf = heap_caps_aligned_alloc(LCD_DISPLAY_ALIGN, lv_buf_bytes,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_GOTO_ON_FALSE(lv_buf, ESP_ERR_NO_MEM, fail, TAG,
+                      "分配 LVGL 整屏缓冲失败（需要 %u 字节 PSRAM）", (unsigned)lv_buf_bytes);
+    disp = lv_display_create(h_res, v_res);
+    ESP_GOTO_ON_FALSE(disp, ESP_ERR_NO_MEM, fail, TAG, "创建 LVGL 显示失败");
+    s_retry_timer = lv_timer_create(lcd_display_retry_cb, LCD_DISPLAY_RETRY_MS, disp);
+    ESP_GOTO_ON_FALSE(s_retry_timer, ESP_ERR_NO_MEM, fail, TAG, "创建显示重试定时器失败");
+    lv_timer_pause(s_retry_timer);
+
+    s_frame_done_count = 0;
+    s_last_error_us = 0;
+    s_dirty_cur = (lcd_display_dirty_t){0};
+    s_dirty_prev = (lcd_display_dirty_t){0};
+    s_force_full = 2;
 
     esp_lcd_dpi_panel_event_callbacks_t cbs = {0};
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
@@ -417,16 +468,17 @@ lv_display_t *lcd_display_create(esp_lcd_panel_handle_t dpi_panel, uint32_t h_re
 #else
     cbs.on_frame_buf_complete = lcd_display_frame_done_cb;
 #endif
-    ESP_RETURN_ON_FALSE(esp_lcd_dpi_panel_register_event_callbacks(dpi_panel, &cbs, NULL) == ESP_OK,
-                        NULL, TAG, "注册 DPI 帧完成回调失败");
-
-    uint8_t *lv_buf = heap_caps_aligned_alloc(LCD_DISPLAY_ALIGN, lv_buf_bytes,
-                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    ESP_RETURN_ON_FALSE(lv_buf, NULL, TAG, "分配 LVGL 整屏缓冲失败（需要 %u 字节 PSRAM）",
-                        (unsigned)lv_buf_bytes);
-
-    lv_display_t *disp = lv_display_create(h_res, v_res);
-    ESP_RETURN_ON_FALSE(disp, NULL, TAG, "创建 LVGL 显示失败");
+    ESP_GOTO_ON_ERROR(esp_lcd_dpi_panel_register_event_callbacks(dpi_panel, &cbs, NULL),
+                      fail, TAG, "注册 DPI 帧完成回调失败");
+    callbacks_registered = true;
+    // 视频可能从任意帧缓冲退出。先只切扫描地址，不写像素，后台缓冲再等两次完成事件。
+    // 适配 IDF 5.5.5/6.1 的 DPI 地址切换语义，升级 IDF 后需复核。
+    ESP_GOTO_ON_ERROR(esp_lcd_panel_draw_bitmap(dpi_panel, 0, 0, s_fb_w, 1, s_fb[0]),
+                      fail, TAG, "切换 LVGL 初始扫描缓冲失败");
+    s_fb_front = 0;
+    s_fb_retiring[0] = false;
+    s_fb_retiring[1] = true;
+    s_fb_retired_at[1] = s_frame_done_count;
     lv_display_set_color_format(disp, cf);
     lv_display_set_buffers(disp, lv_buf, NULL, lv_buf_bytes, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(disp, lcd_display_flush_cb);
@@ -449,4 +501,24 @@ lv_display_t *lcd_display_create(esp_lcd_panel_handle_t dpi_panel, uint32_t h_re
                  (unsigned long)(s_fb_x_off + h_res - 1));
     }
     return disp;
+
+fail:
+    if (callbacks_registered) {
+        const esp_lcd_dpi_panel_event_callbacks_t empty = {0};
+        esp_lcd_dpi_panel_register_event_callbacks(dpi_panel, &empty, NULL);
+    }
+    if (s_retry_timer) {
+        lv_timer_delete(s_retry_timer);
+        s_retry_timer = NULL;
+    }
+    if (disp) {
+        lv_display_delete(disp);
+    }
+    heap_caps_free(lv_buf);
+    if (s_ppa) {
+        ppa_unregister_client(s_ppa);
+        s_ppa = NULL;
+    }
+    ESP_LOGE(TAG, "显示创建失败，已回收初始化资源：%s", esp_err_to_name(ret));
+    return NULL;
 }

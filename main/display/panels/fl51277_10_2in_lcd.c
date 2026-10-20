@@ -11,18 +11,23 @@
 // 相对厂家原文的改动：
 //   1. 0xA4 的 0x33(4 Lane) 改为 0x31(2 Lane)。厂家原文注释 "33 4LANE 31 2LANE"；
 //      规格书标称 4 Lane，但 ESP32-P4 只有 2 Lane。
-//   2. 0x11 退出睡眠后重新解锁并补写 0xA4=0x31，再发 0x29（同族 FL7707-G5 的实测经验）。
+//   2. 0x11 退出睡眠后重新解锁并补写 0xA4=0x31（同族 FL7707-G5 的实测经验）。
+//   3. 0x11 起的退出睡眠序列移到 DPI 视频流启动之后再发（FL51277 无内部 RAM）；0x29 只由
+//      disp_on_off() 发一次，TE 未接线故不发 0x35；开显示后等约 3 帧再开背光。
 //
 // 时序（规格书 Table 5 / 厂家 .txt）：440x1920，HSA/HBP/HFP=20/40/40 → htotal 540；
 // VSA/VBP/VFP=4/12/273 → vtotal 2209（规格书写 2009 是笔误，按各项相加并与 71MHz
-// DCLK、60Hz 吻合的是 2209）。P4 的 DPI 时钟只能取 240MHz/N，71MHz 不可达，取 80MHz。
-// 行时序必须保持厂家 htotal 540：FL51277 按每行像素时钟数安排源极输出，曾把 HFP 补到
-// 104（htotal 604）保住行时间，实测 FFFFFF~F0F0F0 高灰阶出现固定黑色竖线，E0E0E0 以下
-// 正常，调 Vop/VCOM 无效；恢复 HFP 40 后消失。帧率改由 VFP 补：273 → 533，
-// vtotal 2469，80e6/(540x2469) ≈ 60.0Hz（VFP 273 时为 67Hz，底部残留一条线）。
+// DCLK、60Hz 吻合的是 2209）。时序与像素时钟必须与厂家完全一致，2026-10-19 实测：
+//   - 240MHz 整数分频取 80MHz、HFP 补到 104（htotal 604）保行时间：FFFFFF~F0F0F0 高灰阶
+//     出现固定黑色竖线，E0E0E0 以下正常，帧缓冲逐行逐列核对无误，调 Vop/VCOM 无效；
+//   - 80MHz、htotal 540、VFP 补到 533 保 60Hz：竖线消失，但行时间 6.75µs 短于厂家 7.55µs，
+//     边缘 2px 色带实测面板只显示 1918 行（最后 2 行不亮，移 VBP 只是平移、开 0xD7
+//     自动前后肩无效）。
+// 因此 DPI 时钟改用 APLL 直接输出 71.57MHz（一分频），时序全部用厂家原值，
+// 71.57e6/(540x2209) ≈ 60.0Hz，1920 行全部显示、无竖线。
 //
 // 像素格式：数据手册 MIPI 数据类型表只列了 0x3E（Packed Pixel Stream 24-bit RGB888），
-// 没有 16 位格式，所以全链路使用 RGB888。2 Lane 带宽 80MHz x 24bpp / 2 = 960Mbps，
+// 没有 16 位格式，所以全链路使用 RGB888。2 Lane 带宽 71.57MHz x 24bpp / 2 ≈ 859Mbps，
 // 取 1000Mbps；数据手册 AC 特性 UI 半周期最小 0.8ns，即每 Lane 最高 1250Mbps。
 //
 // 触摸：FL51277 为 TDDI（Forcelead 属 Sitronix），触摸走面板另一个 6Pin 座子的 I2C，协议按厂家
@@ -37,6 +42,8 @@
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_check.h"
+#include "esp_clk_tree.h"
+#include "esp_private/esp_clk_tree_common.h"
 #include "esp_lcd_fl7703.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_ops.h"
@@ -49,6 +56,7 @@
 #include "lvgl.h"
 
 #include "lcd_panel.h"
+#include "touch_recovery.h"
 
 static const char *TAG = "fl51277_lcd";
 
@@ -57,16 +65,17 @@ static const char *TAG = "fl51277_lcd";
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
 
 #define LCD_BIT_PER_PIXEL               24
-#define FL51277_DPI_CLK_MHZ             80
+#define FL51277_DPI_CLK_MHZ             72          // APLL 71.57MHz 一分频（取整只用于选分频系数）
+#define FL51277_APLL_HZ                 71570000    // 厂家 DCLK 71.57MHz
 #define FL51277_LANE_RATE_MBPS          1000
 
-// 视频时序：行时序同厂家，80MHz 下补 VFP 保住 60Hz（见文件头说明）
+// 视频时序：全部为厂家原值，勿为凑整数分频改前后肩（见文件头说明）
 #define LCD_HSYNC_PULSE_WIDTH           20
 #define LCD_HSYNC_BACK_PORCH            40
-#define LCD_HSYNC_FRONT_PORCH           40     // 厂家原值，htotal 540，勿改（见文件头）
+#define LCD_HSYNC_FRONT_PORCH           40     // htotal 540
 #define LCD_VSYNC_PULSE_WIDTH           4
 #define LCD_VSYNC_BACK_PORCH            12
-#define LCD_VSYNC_FRONT_PORCH           533    // 厂家 273，补到 vtotal 2469 得 60Hz
+#define LCD_VSYNC_FRONT_PORCH           273    // vtotal 2209
 #define LCD_H_TOTAL                     (FL51277_10_2IN_H_RES + LCD_HSYNC_PULSE_WIDTH + \
                                          LCD_HSYNC_BACK_PORCH + LCD_HSYNC_FRONT_PORCH)
 #define LCD_V_TOTAL                     (FL51277_10_2IN_V_RES + LCD_VSYNC_PULSE_WIDTH + \
@@ -138,15 +147,18 @@ static const fl7703_lcd_init_cmd_t fl51277_init_cmds[] = {
     // 2 Power 模式
     {0xF1, (uint8_t[]){0x0C, 0x0C, 0x17}, 3, 0},
     {0x76, (uint8_t[]){0x04, 0x74, 0x3F}, 3, 0},
-    {0x11, (uint8_t[]){0x00}, 0, 150},   // 退出睡眠
+};
+
+// FL51277 无内部 RAM，退出睡眠须在 DPI 视频流启动之后发送（面板在此时同步输入时序）；
+// 0x29 由 disp_on_off() 发送，TE 未接线故不开 0x35。
+static const fl7703_lcd_init_cmd_t fl51277_sleep_out_cmds[] = {
+    {0x11, (uint8_t[]){0x00}, 0, 150},   // 退出睡眠，数据手册要求 ≥120ms 后再发其他命令
     // 预防性补写：同族 FL7707-G5 实测退出睡眠后 Lane 寄存器会重新载入 OTP 默认 4 Lane，
     // 导致按 4 Lane 解析视频而全黑；这里重新解锁并补写 2 Lane，再开显示（非厂家原文）。
     {0x99, (uint8_t[]){0x71, 0x02, 0xA2}, 3, 0},
     {0x99, (uint8_t[]){0x71, 0x02, 0xA3}, 3, 0},
     {0x99, (uint8_t[]){0x71, 0x02, 0xA4}, 3, 0},
     {0xA4, (uint8_t[]){0x31}, 1, 0},
-    {0x29, (uint8_t[]){0x00}, 0, 50},    // 开显示
-    {0x35, (uint8_t[]){0x00}, 1, 0},     // TE 开
     {0x36, (uint8_t[]){0x00}, 1, 0},     // 正扫
 };
 
@@ -199,9 +211,19 @@ static esp_err_t fl51277_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     esp_lcd_dbi_io_config_t dbi_config = FL7703_PANEL_IO_DBI_CONFIG();
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_config, &io), TAG, "新建 DBI IO 失败");
 
-    // 4. DPI 视频时序（80MHz，行时序同厂家、补 VFP，见文件头）
+    // 4a. DPI 时钟改用 APLL 输出厂家 71.57MHz（240MHz 整数分频做不到）。
+    //     先上电再设频：APLL 未上电时 esp_clk_tree_src_set_freq_hz() 只暂存系数，而 DPI 驱动
+    //     会先读 APLL 当前频率算分频，读到的是旧值。esp_clk_tree_enable_src() 为 IDF 私有接口，
+    //     适配 ESP-IDF v6.1，升级时复核。
+    ESP_RETURN_ON_ERROR(esp_clk_tree_enable_src(SOC_MOD_CLK_APLL, true), TAG, "APLL 上电失败");
+    uint32_t apll_real_hz = 0;
+    ESP_RETURN_ON_ERROR(esp_clk_tree_src_set_freq_hz(SOC_MOD_CLK_APLL, FL51277_APLL_HZ, &apll_real_hz), TAG,
+                        "APLL 设频失败");
+    ESP_LOGI(TAG, "⏱️ APLL 目标 %luHz，实际 %luHz", (unsigned long)FL51277_APLL_HZ, (unsigned long)apll_real_hz);
+
+    // 4. DPI 视频时序（APLL 71.57MHz，厂家原值，见文件头）
     esp_lcd_dpi_panel_config_t dpi_config = {
-        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
+        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_APLL,
         .dpi_clock_freq_mhz = FL51277_DPI_CLK_MHZ,
         .virtual_channel = 0,
         // P4 v1.x 的 DSI bridge 不做 RGB565/RGB888 转换，输入输出必须使用同一格式。
@@ -243,7 +265,17 @@ static esp_err_t fl51277_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_fl7703(io, &lcd_dev_config, &panel), TAG, "新建 FL51277 面板失败");
     // 复位：低 10ms、释放后等 120ms，满足数据手册 Trst_width≥1ms / Trst_time≥120ms
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "面板复位失败");
+    // 下发寄存器配置并启动 DPI 视频流（组件在命令表发完后才开视频）
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "面板初始化失败");
+    // 视频流已在跑，再退出睡眠
+    for (size_t i = 0; i < sizeof(fl51277_sleep_out_cmds) / sizeof(fl51277_sleep_out_cmds[0]); i++) {
+        const fl7703_lcd_init_cmd_t *c = &fl51277_sleep_out_cmds[i];
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, c->cmd, c->data, c->data_bytes), TAG,
+                            "退出睡眠序列 0x%02X 下发失败", c->cmd);
+        if (c->delay_ms) {
+            vTaskDelay(pdMS_TO_TICKS(c->delay_ms));
+        }
+    }
 
 #if FL51277_TEST_PATTERN
     ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_set_pattern(panel, MIPI_DSI_PATTERN_BAR_VERTICAL), TAG,
@@ -252,7 +284,8 @@ static esp_err_t fl51277_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 #endif
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "开显示失败");
 
-    // 6. 开背光
+    // 6. 开显示后等约 3 帧再开背光，避免露出面板上电过程
+    vTaskDelay(pdMS_TO_TICKS(50));
     gpio_set_level(pin_bl, 1);
 
     // FL7703 驱动直接返回底层 DPI 面板句柄（仅覆写其操作函数），绘制面板即控制面板
@@ -263,9 +296,12 @@ static esp_err_t fl51277_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     if (out_io) {
         *out_io = io;
     }
-    ESP_LOGI(TAG, "✅ FL51277(10.2in GX1011S20217) MIPI LCD 初始化完成（%dx%d, RGB888, DPI %dMHz≈%dHz）",
-             FL51277_10_2IN_H_RES, FL51277_10_2IN_V_RES, FL51277_DPI_CLK_MHZ,
-             (FL51277_DPI_CLK_MHZ * 1000000) / (LCD_H_TOTAL * LCD_V_TOTAL));
+    const uint32_t fps_x10 = (uint32_t)(((uint64_t)apll_real_hz * 10 + LCD_H_TOTAL * LCD_V_TOTAL / 2) /
+                                        (LCD_H_TOTAL * LCD_V_TOTAL));
+    ESP_LOGI(TAG, "✅ FL51277(10.2in GX1011S20217) MIPI LCD 初始化完成（%dx%d, RGB888, DPI APLL %lu.%02luMHz≈%lu.%luHz）",
+             FL51277_10_2IN_H_RES, FL51277_10_2IN_V_RES, (unsigned long)(apll_real_hz / 1000000),
+             (unsigned long)(apll_real_hz % 1000000 / 10000), (unsigned long)(fps_x10 / 10),
+             (unsigned long)(fps_x10 % 10));
     return ESP_OK;
 }
 
@@ -362,17 +398,28 @@ static void IRAM_ATTR fl51277_touch_isr(void *arg)
 static void fl51277_touch_task(void *arg)
 {
     (void)arg;
+    lcd_touch_recovery_t recovery = {0};
     uint8_t buf[TP_REPORT_MAX];
     const size_t read_len = (size_t)s_tp_max_touches * TP_POINT_BYTES + 5;
     while (1) {
         // 正常由下降沿唤醒；100ms 超时仅在 INT 仍为低时兜底读一次，防止漏沿后卡在按下
         const bool by_int = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)) > 0;
+        if (lcd_touch_recovery_expired(&recovery)) {
+            portENTER_CRITICAL(&s_tp_lock);
+            s_tp_pressed = false;
+            portEXIT_CRITICAL(&s_tp_lock);
+            if (s_tp_indev && lvgl_port_lock(0)) {
+                lv_indev_read(s_tp_indev);
+                lvgl_port_unlock();
+            }
+        }
         if (!by_int && gpio_get_level(s_tp_int_pin) != 0) {
             continue;
         }
 
         const esp_err_t rd = fl51277_touch_reg_read(TP_REG_TOUCH_INFO, buf, read_len);
         if (rd != ESP_OK) {
+            lcd_touch_recovery_mark_error(&recovery);
             if (++s_tp_err_count <= 5) {
                 ESP_LOGW(TAG, "⚠️ 触摸读取报点失败（%lu/5）：%s，INT=%d",
                          (unsigned long)s_tp_err_count, esp_err_to_name(rd),
@@ -386,6 +433,7 @@ static void fl51277_touch_task(void *arg)
             const size_t chk_len = (buf[0] & TP_STATUS_WITH_COORD) ? read_len - 1 : 4;
             const uint8_t expect = fl51277_touch_checksum(buf, chk_len);
             if (expect != buf[read_len - 1]) {
+                lcd_touch_recovery_mark_error(&recovery);
                 if (++s_tp_err_count <= 5) {
                     ESP_LOGW(TAG, "⚠️ 触摸坐标校验和不符：期望 0x%02X，收到 0x%02X",
                              expect, buf[read_len - 1]);
@@ -429,6 +477,7 @@ static void fl51277_touch_task(void *arg)
         }
 #endif
 
+        lcd_touch_recovery_mark_valid(&recovery);
         portENTER_CRITICAL(&s_tp_lock);
         s_tp_pressed = pressed;
         if (pressed) {

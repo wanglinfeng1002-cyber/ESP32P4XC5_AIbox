@@ -18,6 +18,7 @@
 #include "lvgl.h"
 
 #include "lcd_panel.h"
+#include "lcd_touch_gt911.h"
 
 static const char *TAG = "st7703_lcd";
 
@@ -29,9 +30,6 @@ static const char *TAG = "st7703_lcd";
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
 #define DPI_CLK_FREQ_MHZ                46
 
-// ============ 触摸 I2C 参数 ============
-#define TP_I2C_PORT  I2C_NUM_0
-#define TP_I2C_HZ    400000
 
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
 
@@ -142,80 +140,6 @@ static esp_err_t st7703_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 // ------------------------------------------------------------------
 // GT911 触摸（标准 esp_lcd_touch，走 lvgl_port_add_touch）
 // ------------------------------------------------------------------
-static esp_lcd_touch_handle_t gt911_init(const lcd_touch_pins_t *pins,
-                                         uint32_t h_res, uint32_t v_res)
-{
-    i2c_master_bus_config_t i2c_cfg = {
-        .i2c_port = TP_I2C_PORT,
-        .sda_io_num = pins->sda,
-        .scl_io_num = pins->scl,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags = { .enable_internal_pullup = 1 },
-    };
-    i2c_master_bus_handle_t bus = NULL;
-    if (i2c_new_master_bus(&i2c_cfg, &bus) != ESP_OK) {
-        ESP_LOGW(TAG, "⚠️ 触摸 I2C 总线创建失败");
-        return NULL;
-    }
-
-    esp_lcd_panel_io_handle_t tp_io = NULL;
-    esp_lcd_panel_io_i2c_config_t tp_io_cfg = {
-        .dev_addr = ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS,
-        .control_phase_bytes = 1,
-        .dc_bit_offset = 0,
-        .lcd_cmd_bits = 16,
-        .lcd_param_bits = 0,
-        .flags = { .disable_control_phase = 1 },
-        .scl_speed_hz = TP_I2C_HZ,
-    };
-    if (esp_lcd_new_panel_io_i2c(bus, &tp_io_cfg, &tp_io) != ESP_OK) {
-        ESP_LOGW(TAG, "⚠️ 触摸 I2C panel IO 创建失败");
-        return NULL;
-    }
-
-    esp_lcd_touch_config_t tcfg = {
-        .x_max = h_res,
-        .y_max = v_res,
-        // ⚠️ 触摸复位与 LCD 共用 GPIO26，GT911 驱动会对 rst 打复位脉冲；
-        //    面板初始化后再脉冲会把 LCD 复位成黑屏——必须传 NC（共享复位
-        //    已由 lcd_init 完成）。
-        .rst_gpio_num = GPIO_NUM_NC,
-        .int_gpio_num = pins->irq,
-        .levels = { .reset = 0, .interrupt = 0 },
-        .flags = { .swap_xy = 0, .mirror_x = 0, .mirror_y = 0 },
-    };
-    esp_lcd_touch_handle_t touch = NULL;
-    if (esp_lcd_touch_new_i2c_gt911(tp_io, &tcfg, &touch) != ESP_OK) {
-        ESP_LOGW(TAG, "⚠️ GT911 初始化失败（检查 TP_SCL=%d/TP_SDA=%d/TP_INT=%d 及地址）",
-                 pins->scl, pins->sda, pins->irq);
-        return NULL;
-    }
-    ESP_LOGI(TAG, "✅ GT911 触摸初始化成功");
-    return touch;
-}
-
-static void st7703_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
-                                uint32_t h_res, uint32_t v_res)
-{
-    esp_lcd_touch_handle_t touch = gt911_init(pins, h_res, v_res);
-    if (!touch) {
-        return;
-    }
-    const lvgl_port_touch_cfg_t touch_cfg = {
-        .disp = disp,
-        .handle = touch,
-    };
-    if (lvgl_port_add_touch(&touch_cfg) == NULL) {
-        ESP_LOGW(TAG, "⚠️ 触摸注册到 LVGL 失败");
-    } else {
-        ESP_LOGI(TAG, "✅ 触摸已注册到 LVGL");
-    }
-}
-
-// ------------------------------------------------------------------
-// 面板描述
-// ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_st7703_4in = {
     .name = "ST7703 4in",
     .h_res = ST7703_LCD_H_RES,
@@ -224,5 +148,5 @@ const lcd_panel_desc_t lcd_panel_st7703_4in = {
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,
     .lcd_init = st7703_lcd_init,
-    .touch_attach = st7703_touch_attach,
+    .touch_attach = lcd_touch_gt911_attach,
 };

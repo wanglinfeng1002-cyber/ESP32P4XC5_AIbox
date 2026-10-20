@@ -6,6 +6,10 @@
 
 主机没有接入 OTG 端口、未枚举出磁盘时，可通过 USB-JTAG 上传到 `videos` 根目录，无需拔卡。每块 4 KiB 等待应答，整文件 SHA256 同时在电脑与板上计算，并在同步写入后重新读取 SD 卡验证摘要。全部校验成功才替换目标文件，更新旧文件时通过临时备份保留回退能力。上传前把存储所有权切回应用，避免 MSC 主机与本地 FATFS 同时写入。
 
-`tools/deploy-video.py` 按构建生成的地址完整烧录存储桥，上传素材与来源说明，再恢复播放器并验证连续三轮循环。上传失败也恢复播放器，错误保留在 `build/二次元自动部署.log`。脚本需要当前 IDF Python 环境中的 pyserial、esptool；不使用增量烧录。
+`tools/deploy-video.py` 按构建生成的地址完整烧录存储桥，上传素材与来源说明，再恢复播放器并验证连续三轮循环。上传失败也恢复播放器，错误默认保留在播放器构建目录的 `视频自动部署.log`，可用 `--log-name` 指定日志名。脚本需要当前 IDF Python 环境中的 pyserial、esptool；不使用增量烧录。首次烧录前检查两套固件的全部烧录文件、应用与 Bootloader 版本范围，以及两套固件的芯片版本和 Flash 容量兼容性。
 
-构建使用根工程 `.vscode/settings.json` 指定的 ESP-IDF 6.1，运行 `idf.py -DIDF_TARGET=esp32p4 build`。主工程与临时固件拥有独立构建目录与配置，不能互相混用固件地址。
+构建使用根工程 `.vscode/settings.json` 指定的 ESP-IDF 6.1，运行 `idf.py -DIDF_TARGET=esp32p4 build`。主工程与临时固件拥有独立构建目录与配置，不能互相混用固件地址。部署脚本支持 `--player-build` 和 `--bridge-build` 指定各自目录。
+
+播放验收要求同一次启动中选中目标文件，进入视频模式，并按 #1、#2、#3 完整显示视频记录的全部帧数；重启、轮次跳号、帧数不足或回退 LVGL 均判失败。上传和播放器恢复同时失败时，错误会同时保留。SHA256 在主机上以流式读取计算。
+
+在已激活的 ESP-IDF 环境中运行离线回归测试：`python tools/test-deploy-video.py -v`。测试使用模拟串口，不执行烧录或设备复位。

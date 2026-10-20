@@ -221,83 +221,54 @@ static esp_err_t panel_axs15260_sleep(esp_lcd_panel_t *panel, bool sleep);
  */
 static esp_err_t axs15260_send_init_cmds(esp_lcd_panel_io_handle_t io, uint8_t colmod_val)
 {
-    ESP_LOGI(TAG, "📋 发送 AXS15260 初始化命令序列...");
-    
-    // 🔓 解锁
-    esp_lcd_panel_io_tx_param(io, 0xBB, cmd_bb_unlock, sizeof(cmd_bb_unlock));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    
-    // 📋 发送配置命令
-    esp_lcd_panel_io_tx_param(io, 0xF8, cmd_f8, sizeof(cmd_f8));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xA0, cmd_a0, sizeof(cmd_a0));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xA1, cmd_a1, sizeof(cmd_a1));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xA2, cmd_a2, sizeof(cmd_a2));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xA4, cmd_a4, sizeof(cmd_a4));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xB8, cmd_b8, sizeof(cmd_b8));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xB9, cmd_b9, sizeof(cmd_b9));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xBA, cmd_ba, sizeof(cmd_ba));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xC1, cmd_c1, sizeof(cmd_c1));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xC3, cmd_c3, sizeof(cmd_c3));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xC4, cmd_c4, sizeof(cmd_c4));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xC5, cmd_c5, sizeof(cmd_c5));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xC6, cmd_c6, sizeof(cmd_c6));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xC7, cmd_c7, sizeof(cmd_c7));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xCF, cmd_cf, sizeof(cmd_cf));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xD0, cmd_d0, sizeof(cmd_d0));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xD5, cmd_d5, sizeof(cmd_d5));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xD6, cmd_d6, sizeof(cmd_d6));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xD7, cmd_d7, sizeof(cmd_d7));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xD8, cmd_d8, sizeof(cmd_d8));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xDF, cmd_df, sizeof(cmd_df));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xE0, cmd_e0, sizeof(cmd_e0));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xE1, cmd_e1, sizeof(cmd_e1));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xE7, cmd_e7, sizeof(cmd_e7));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xE8, cmd_e8, sizeof(cmd_e8));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    esp_lcd_panel_io_tx_param(io, 0xE9, cmd_e9, sizeof(cmd_e9));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    
-    // 🔒 锁定
-    esp_lcd_panel_io_tx_param(io, 0xBB, cmd_bb_lock, sizeof(cmd_bb_lock));
-    vTaskDelay(pdMS_TO_TICKS(50));
-    
-    // 🎨 设置颜色模式
-    esp_lcd_panel_io_tx_param(io, LCD_CMD_COLMOD, &colmod_val, 1);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    
-    // 🚀 退出睡眠模式
-    esp_lcd_panel_io_tx_param(io, LCD_CMD_SLPOUT, NULL, 0);
-    vTaskDelay(pdMS_TO_TICKS(120));
-    
-    // 🖥️ 开启显示
-    esp_lcd_panel_io_tx_param(io, LCD_CMD_DISPON, NULL, 0);
-    vTaskDelay(pdMS_TO_TICKS(50));
-    
-    ESP_LOGI(TAG, "✅ 初始化命令发送完成");
+    typedef struct {
+        uint8_t cmd;
+        const uint8_t *data;
+        size_t data_bytes;
+        uint16_t delay_ms;
+    } axs15260_init_step_t;
+    const axs15260_init_step_t commands[] = {
+        {0xBB, cmd_bb_unlock, sizeof(cmd_bb_unlock), 1},
+        {0xF8, cmd_f8, sizeof(cmd_f8), 1},
+        {0xA0, cmd_a0, sizeof(cmd_a0), 1},
+        {0xA1, cmd_a1, sizeof(cmd_a1), 1},
+        {0xA2, cmd_a2, sizeof(cmd_a2), 1},
+        {0xA4, cmd_a4, sizeof(cmd_a4), 1},
+        {0xB8, cmd_b8, sizeof(cmd_b8), 1},
+        {0xB9, cmd_b9, sizeof(cmd_b9), 1},
+        {0xBA, cmd_ba, sizeof(cmd_ba), 1},
+        {0xC1, cmd_c1, sizeof(cmd_c1), 1},
+        {0xC3, cmd_c3, sizeof(cmd_c3), 1},
+        {0xC4, cmd_c4, sizeof(cmd_c4), 1},
+        {0xC5, cmd_c5, sizeof(cmd_c5), 1},
+        {0xC6, cmd_c6, sizeof(cmd_c6), 1},
+        {0xC7, cmd_c7, sizeof(cmd_c7), 1},
+        {0xCF, cmd_cf, sizeof(cmd_cf), 1},
+        {0xD0, cmd_d0, sizeof(cmd_d0), 1},
+        {0xD5, cmd_d5, sizeof(cmd_d5), 1},
+        {0xD6, cmd_d6, sizeof(cmd_d6), 1},
+        {0xD7, cmd_d7, sizeof(cmd_d7), 1},
+        {0xD8, cmd_d8, sizeof(cmd_d8), 1},
+        {0xDF, cmd_df, sizeof(cmd_df), 1},
+        {0xE0, cmd_e0, sizeof(cmd_e0), 1},
+        {0xE1, cmd_e1, sizeof(cmd_e1), 1},
+        {0xE7, cmd_e7, sizeof(cmd_e7), 1},
+        {0xE8, cmd_e8, sizeof(cmd_e8), 1},
+        {0xE9, cmd_e9, sizeof(cmd_e9), 1},
+        {0xBB, cmd_bb_lock, sizeof(cmd_bb_lock), 50},
+        {LCD_CMD_COLMOD, &colmod_val, 1, 10},
+        {LCD_CMD_SLPOUT, NULL, 0, 120},
+        {LCD_CMD_DISPON, NULL, 0, 50},
+    };
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        const axs15260_init_step_t *cmd = &commands[i];
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, cmd->cmd, cmd->data, cmd->data_bytes),
+                            TAG, "AXS15260 初始化命令 0x%02X 发送失败", cmd->cmd);
+        if (cmd->delay_ms) {
+            vTaskDelay(pdMS_TO_TICKS(cmd->delay_ms));
+        }
+    }
+    ESP_LOGI(TAG, "AXS15260 初始化命令发送完成");
     return ESP_OK;
 }
 
@@ -307,6 +278,8 @@ esp_err_t esp_lcd_new_panel_axs15260(const esp_lcd_panel_io_handle_t io,
 {
     ESP_RETURN_ON_FALSE(io && panel_dev_config && ret_panel, ESP_ERR_INVALID_ARG, TAG, "❌ 参数无效");
 
+    *ret_panel = NULL;
+    esp_err_t ret = ESP_OK;
     axs15260_panel_t *axs15260 = calloc(1, sizeof(axs15260_panel_t));
     ESP_RETURN_ON_FALSE(axs15260, ESP_ERR_NO_MEM, TAG, "❌ 内存分配失败");
 
@@ -374,8 +347,8 @@ esp_err_t esp_lcd_new_panel_axs15260(const esp_lcd_panel_io_handle_t io,
     // ⚠️ 重要: 必须在创建 DPI 面板之前发送初始化命令！
     // 因为创建 DPI 面板后，MIPI DSI 会进入 Video Mode，无法再发送 DBI 命令
     if (vendor_config && vendor_config->flags.use_mipi_interface) {
-        ESP_RETURN_ON_FALSE(vendor_config->mipi_config.dsi_bus, ESP_ERR_INVALID_ARG, TAG, "❌ DSI 总线句柄为空");
-        ESP_RETURN_ON_FALSE(vendor_config->mipi_config.dpi_config, ESP_ERR_INVALID_ARG, TAG, "❌ DPI 配置为空");
+        ESP_GOTO_ON_FALSE(vendor_config->mipi_config.dsi_bus, ESP_ERR_INVALID_ARG, err, TAG, "❌ DSI 总线句柄为空");
+        ESP_GOTO_ON_FALSE(vendor_config->mipi_config.dpi_config, ESP_ERR_INVALID_ARG, err, TAG, "❌ DPI 配置为空");
         
         // 📋 在创建 DPI 面板之前发送初始化命令
         if (axs15260->init_cmds && axs15260->init_cmds_size > 0) {
@@ -383,7 +356,8 @@ esp_err_t esp_lcd_new_panel_axs15260(const esp_lcd_panel_io_handle_t io,
             ESP_LOGI(TAG, "📋 发送自定义初始化命令 (%d 条)...", axs15260->init_cmds_size);
             for (uint16_t i = 0; i < axs15260->init_cmds_size; i++) {
                 const axs15260_lcd_init_cmd_t *cmd = &axs15260->init_cmds[i];
-                esp_lcd_panel_io_tx_param(io, cmd->cmd, cmd->data, cmd->data_bytes);
+                ESP_GOTO_ON_ERROR(esp_lcd_panel_io_tx_param(io, cmd->cmd, cmd->data, cmd->data_bytes),
+                                  err, TAG, "AXS15260 初始化命令 0x%02X 发送失败", cmd->cmd);
                 if (cmd->delay_ms > 0) {
                     vTaskDelay(pdMS_TO_TICKS(cmd->delay_ms));
                 }
@@ -391,15 +365,14 @@ esp_err_t esp_lcd_new_panel_axs15260(const esp_lcd_panel_io_handle_t io,
             ESP_LOGI(TAG, "✅ 自定义初始化命令发送完成");
         } else {
             // 📋 使用默认初始化序列
-            ESP_RETURN_ON_ERROR(axs15260_send_init_cmds(io, axs15260->colmod_val), TAG, "❌ 发送初始化命令失败");
+            ESP_GOTO_ON_ERROR(axs15260_send_init_cmds(io, axs15260->colmod_val), err, TAG, "❌ 发送初始化命令失败");
         }
         
         // 🖥️ 现在创建 DPI 面板 (会进入 Video Mode)
-        ESP_RETURN_ON_ERROR(
+        ESP_GOTO_ON_ERROR(
             esp_lcd_new_panel_dpi(vendor_config->mipi_config.dsi_bus, 
                                   vendor_config->mipi_config.dpi_config, 
-                                  &axs15260->dpi_panel),
-            TAG, "❌ DPI 面板创建失败"
+                                  &axs15260->dpi_panel), err, TAG, "❌ DPI 面板创建失败"
         );
         ESP_LOGI(TAG, "🖥️ DPI 面板创建成功");
     }
@@ -408,6 +381,13 @@ esp_err_t esp_lcd_new_panel_axs15260(const esp_lcd_panel_io_handle_t io,
     ESP_LOGI(TAG, "✅ AXS15260 面板创建成功 (%dx%d)", AXS15260_LCD_H_RES, AXS15260_LCD_V_RES);
 
     return ESP_OK;
+
+err:
+    if (axs15260->dpi_panel) {
+        esp_lcd_panel_del(axs15260->dpi_panel);
+    }
+    free(axs15260);
+    return ret;
 }
 
 esp_lcd_panel_handle_t esp_lcd_axs15260_get_dpi_panel(esp_lcd_panel_handle_t panel)
@@ -449,17 +429,21 @@ static esp_err_t panel_axs15260_reset(esp_lcd_panel_t *panel)
     // 🔄 硬件复位
     if (axs15260->reset_gpio_num >= 0) {
         ESP_LOGI(TAG, "🔄 执行硬件复位...");
-        gpio_set_level(axs15260->reset_gpio_num, axs15260->flags.reset_level);
+        ESP_RETURN_ON_ERROR(gpio_set_level(axs15260->reset_gpio_num, !axs15260->flags.reset_level),
+                            TAG, "AXS15260 释放复位脚失败");
         vTaskDelay(pdMS_TO_TICKS(10));
-        gpio_set_level(axs15260->reset_gpio_num, !axs15260->flags.reset_level);
+        ESP_RETURN_ON_ERROR(gpio_set_level(axs15260->reset_gpio_num, axs15260->flags.reset_level),
+                            TAG, "AXS15260 拉入复位失败");
         vTaskDelay(pdMS_TO_TICKS(10));
-        gpio_set_level(axs15260->reset_gpio_num, axs15260->flags.reset_level);
+        ESP_RETURN_ON_ERROR(gpio_set_level(axs15260->reset_gpio_num, !axs15260->flags.reset_level),
+                            TAG, "AXS15260 释放复位脚失败");
         // 📋 等待 IC 初始化完成 (tRT1 = 160ms)
         vTaskDelay(pdMS_TO_TICKS(170));
     } else {
         // 🔄 软件复位
         ESP_LOGI(TAG, "🔄 执行软件复位...");
-        esp_lcd_panel_io_tx_param(axs15260->io, LCD_CMD_SWRESET, NULL, 0);
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(axs15260->io, LCD_CMD_SWRESET, NULL, 0),
+                            TAG, "AXS15260 软件复位失败");
         vTaskDelay(pdMS_TO_TICKS(170));
     }
 

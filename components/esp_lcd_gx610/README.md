@@ -1,6 +1,6 @@
 # 🖥️ ESP LCD GX610 组件
 
-GX610 MIPI-DSI LCD 和 Techwin TW31xx 触摸驱动组件，当前按 ESP-IDF v5.5.4 验证。
+GX610 MIPI-DSI LCD 和 Techwin TW31xx 触摸驱动组件，当前工程使用 ESP-IDF 6.1；硬件协议与波形依据保留自 v5.5.x 的板级验证。
 
 ## 📌 特性
 
@@ -24,7 +24,7 @@ GX610 MIPI-DSI LCD 和 Techwin TW31xx 触摸驱动组件，当前按 ESP-IDF v5.
 - 当前板卡通过板级连接让 TW3118 TP_RST 与 LCD_RST 共用 GPIO26；共享复位释放 10ms 后立即创建触摸设备，再继续 LCD 命令初始化
 - 当前 AIbox 实测扫描到 0x0C 和 0x34，其中 0x0C 为触摸控制器，0x34 为 AXP2101
 - 驱动以 0x0C/0x14 地址 ACK 作为设备存在依据；0x10FC 芯片标识读取仅作诊断，不阻断厂家初始化流程，实际事件协议由后续事件头 CRC 验证
-- 启动时直接执行已验证独立扫描程序的 `1..126` 全地址循环，地址探测与寄存器读写暂使用 ESP-IDF 旧版 `driver/i2c.h` 事务；当前适配 ESP-IDF v5.5.4，升级 IDF 时需复核旧版 I2C API 兼容性
+- 使用新版 `driver/i2c_master.h`：以 `i2c_master_probe()` 探测 0x0C/0x14，寄存器读写使用新版设备句柄；不执行全地址扫描。
 - 驱动先确认 0x0C/0x14 地址，再按厂家 `tpIntPullEnable=0` 把 GPIO27 配成无内部上下拉、低有效下降沿中断；DONE 后的上升沿不作为新事件
 - 驱动内部 ISR 锁存 GPIO27 下降沿并立即唤醒独立实时任务，同时以 1ms 周期检查 INTN 低电平作为漏中断兜底
 - 初始化阶段 GPIO27 为高时只监测 INT，不再主动读取 `0x0000` 或写 DONE；GPIO27 启动时已为低电平时，由实时任务立即处理待确认事件
@@ -33,12 +33,12 @@ GX610 MIPI-DSI LCD 和 Techwin TW31xx 触摸驱动组件，当前按 ESP-IDF v5.
 - TW3118 规格书要求 RESET 上电拉低至少 2ms；当前工程由 LCD 初始化流程通过共享 GPIO26 满足该时序，触摸驱动不得再次单独复位该引脚
 - CRC16 算法与厂家 `techwin_GetCRC16()` 一致，并兼容 TW3118 固件可能使用的反向 CRC 字节序；首个无效包会输出原始 16 字节与两种 CRC 计算值，后续错误按 1 秒限频
 - 当前工程通过共享 GPIO26 完成 LCD/触摸复位，释放 10ms 后立即通过 `touch_prepare` 创建 I2C、触摸设备和实时事件任务，再继续 LCD 命令初始化；LVGL 启动后只挂载输入设备并读取缓存坐标，不再直接访问 TW31xx I2C
-- 诊断版本打印前 10 帧有效事件的完整事件头、Event/Address/Length、CRC、触摸载荷、X/Y/ID/Stat 和 DONE 结果；达到 10 帧后继续正常处理但停止原始包日志
+- 默认记录首次触点、首次 CRC 异常及报文形态变化；详细触点日志由 `gx610_touch_set_verbose()` 控制。
 
 ### 横屏显示边界
 - GX610 组件保持物理竖屏配置：MIPI DSI/DPI 时序、DPI 帧缓冲和触摸原始坐标均按 140x1920 处理。
 - 组件触摸接口支持 `swap_xy`、`mirror_x` 和 `mirror_y`；当前 GX610 配置保持输出物理竖屏坐标。
-- 当前工程由 `esp_lvgl_port` 开启软件旋转，并通过 `lv_display_set_rotation()` 设置 90 度横屏，逻辑分辨率为 1920x140。
+- 当前工程由 `main/display/lcd_display.c` 管理 DPI 双缓冲和 PPA 旋转，通过 `lv_display_set_rotation()` 设置 90 度横屏，逻辑分辨率为 1920x140；`esp_lvgl_port` 提供 LVGL 任务、心跳和锁。
 - LVGL v9 输入路径会按显示旋转自动转换触摸点，触摸回调无需重复做横屏映射。
 
 ## 📄 文件结构
@@ -68,7 +68,7 @@ esp_lcd_dbi_io_config_t dbi_cfg = GX610_PANEL_IO_DBI_CONFIG();
 esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_cfg, &mipi_io);
 
 esp_lcd_dpi_panel_config_t dpi_cfg =
-    GX610_140_1920_PANEL_50HZ_DPI_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB565);
+    GX610_140_1920_PANEL_50HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB565);
 
 gx610_vendor_config_t vendor_cfg = {
     .mipi_config = {
@@ -96,4 +96,4 @@ esp_lcd_panel_init(panel);
 - 厂家 `Generic_Short_Write_1P(addr, val)` 会按 MIPI Generic Short Write 2 字节包发送。
 - 初始化命令发送后会等待 DSI 命令 FIFO 空闲，避免连续长短包过快导致面板漏配置。
 - 初始化阶段会关闭 DSI 命令 ACK，DPI Video Mode 创建后会关闭 Video Frame ACK，用于兼容不回 ACK 的 GX610 模组并保持连续视频流。
-- 如需横屏，推荐沿用 `esp_lvgl_port` 软件旋转，不建议在 GX610 面板组件内改动 MIPI Video Mode 时序。
+- 横屏使用公共显示层的 PPA 旋转，保持组件物理时序不变。

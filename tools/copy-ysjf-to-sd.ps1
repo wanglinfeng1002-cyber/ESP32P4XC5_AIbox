@@ -11,7 +11,13 @@ if (!$disk) { throw '目标必须是已挂载且有文件系统的可移动 SD �
 $target=[IO.Path]::GetFullPath($SdDrive+'\videos')
 New-Item -ItemType Directory -Path $target -Force | Out-Null
 $manifest=Get-Content -Encoding UTF8 (Join-Path $SourceDirectory 'ysjf_manifest.json')|ConvertFrom-Json
-if (@($manifest).Count -ne 10) { throw '核对报告必须包含全部 10 个型号' }
+$panels=(Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'panel-videos.psd1')).Panels
+$expectedNames=@($panels | ForEach-Object { "ysjf_$($_.Size)_30fps.avi" })
+$actualNames=@($manifest | ForEach-Object { $_.文件 })
+if ($actualNames.Count -ne $expectedNames.Count -or
+    @(Compare-Object $expectedNames $actualNames).Count -ne 0) {
+    throw "核对报告必须完整覆盖清单中的 $($panels.Count) 种分辨率，请重新生成素材"
+}
 $needed=($manifest|Measure-Object -Property 字节 -Sum).Sum
 if ($disk.FreeSpace -lt $needed+1MB) { throw 'SD 卡剩余空间不足' }
 $names=@()
@@ -46,4 +52,4 @@ foreach($source in $old) {
         } else { Write-Host "旧文件内容已变更，保留：$destination" }
     }
 }
-Write-Host "完成：10 个视频及来源、核对报告已写入 $target 根目录"
+Write-Host "完成：$($panels.Count) 个视频及来源、核对报告已写入 $target 根目录"

@@ -1,150 +1,35 @@
-# 🖥️ ESP LCD AXS15260 组件
+# ESP LCD AXS15260
 
-AXS15260 MIPI-DSI LCD 和触摸屏驱动组件，适用于 ESP-IDF v5.3+。
+AXS15260 MIPI-DSI LCD 与触摸驱动，当前工程使用 ESP-IDF 6.1。
 
-## 📋 特性
+- 显示：452×1280、2 Lane MIPI-DSI、RGB888；时序由板级适配配置。
+- 触摸：I²C 地址 0x3B，默认 100kHz。当前 8 字节报文只解析首个触点，LVGL 使用单点输入。
+- AIbox 接线：SDA=GPIO28、SCL=GPIO29、INT=GPIO27；LCD/TP 共享 GPIO26 复位，背光 GPIO30。
 
-### 🖥️ LCD 驱动
-- 分辨率: 452x1280
-- 接口: 2 Lane MIPI DSI
-- 刷新率: 60Hz
-- 色深: RGB888 (24位)
+## 初始化顺序
 
-### 👆 触摸屏驱动
-- I2C 地址: 0x3B
-- 最大触摸点: 5 点
-- I2C 频率: 100kHz (可配置)
-- 支持中断模式
+板级适配见 `main/display/panels/axs15260_6_2in_lcd.c`：
 
-## 📁 文件结构
+1. 配置背光并执行共享硬件复位。
+2. 创建 DSI 总线与 DBI IO，调用 `esp_lcd_new_panel_axs15260()`。驱动在创建 DPI 面板前发送初始化命令。
+3. 调用 `esp_lcd_panel_init()` 启动 DPI，再开启显示。
+4. 使用 `esp_lcd_axs15260_get_dpi_panel()` 返回的 DPI 句柄接入公共显示层；控制命令仍使用 AXS15260 面板句柄。
 
-```
-esp_lcd_axs15260/
-├── include/
-│   ├── esp_lcd_axs15260.h          # 🖥️ LCD 驱动头文件
-│   └── esp_lcd_touch_axs15260.h    # 👆 触摸屏驱动头文件
-├── src/
-│   ├── esp_lcd_axs15260.c          # 🖥️ LCD 驱动实现
-│   └── esp_lcd_touch_axs15260.c    # 👆 触摸屏驱动实现
-├── CMakeLists.txt
-├── idf_component.yml
-└── README.md
-```
+默认初始化包含 31 条命令，使用原始参数和延时。默认及自定义命令均检查发送结果，失败时上报具体命令并终止创建；已分配的面板对象会回收。
 
-## 🚀 使用方法
+## 触摸接入
 
-### 🖥️ LCD 初始化
+`axs15260_touch_new()` 创建 I²C 总线和设备并读取固件版本，失败时释放资源。AIbox 传入 `rst_gpio=GPIO_NUM_NC`，避免触摸初始化再次复位已点亮的 LCD。
 
-```c
-#include "esp_lcd_axs15260.h"
+仅在 INT 事件到来后调用 `axs15260_touch_read()`，不要在 LVGL 定时器内无条件读取 I²C。当前适配使用独立触摸任务和 LVGL EVENT 模式，LVGL 回调只读取缓存。
 
-// 创建 MIPI DSI 总线
-esp_lcd_dsi_bus_config_t bus_cfg = AXS15260_PANEL_BUS_DSI_2CH_CONFIG();
-esp_lcd_new_dsi_bus(&bus_cfg, &dsi_bus);
+- 有效报文返回首个触点及 DOWN、CONTACT、UP 事件。
+- 按下后的空点报文转为 UP 事件；没有新数据时返回 `ESP_ERR_NOT_FOUND`。
+- 连续非法报文达到阈值后执行驱动恢复；共享复位配置下使用 I²C 总线恢复。
+- 板级任务读取异常持续 300ms 时补发释放事件，正常静止长按不按空闲时间释放。
 
-// 创建 DBI IO
-esp_lcd_dbi_io_config_t dbi_cfg = AXS15260_PANEL_IO_DBI_CONFIG();
-esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_cfg, &mipi_io);
+公开接口见 `include/esp_lcd_axs15260.h` 和 `include/esp_lcd_touch_axs15260.h`。硬件复位、命令时序及多屏显示旋转由板级适配与公共显示层协调。
 
-// 创建面板
-esp_lcd_dpi_panel_config_t dpi_cfg = AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB888);
-axs15260_vendor_config_t vendor_cfg = {
-    .mipi_config = {
-        .dsi_bus = dsi_bus,
-        .dpi_config = &dpi_cfg,
-        .lane_num = AXS15260_MIPI_LANES,
-    },
-    .flags.use_mipi_interface = 1,
-};
-esp_lcd_panel_dev_config_t panel_cfg = {
-    .vendor_config = &vendor_cfg,
-};
-esp_lcd_new_panel_axs15260(mipi_io, &panel_cfg, &panel);
-esp_lcd_panel_init(panel);
-```
+## 验证
 
-### 👆 触摸屏初始化
-
-```c
-#include "esp_lcd_touch_axs15260.h"
-
-// 配置触摸屏
-axs15260_touch_config_t cfg = {
-    .i2c_sda = GPIO_NUM_26,
-    .i2c_scl = GPIO_NUM_27,
-    .rst_gpio = GPIO_NUM_28,
-    .int_gpio = GPIO_NUM_25,
-    .i2c_port = I2C_NUM_0,
-};
-
-// 创建触摸屏驱动
-axs15260_touch_handle_t touch;
-axs15260_touch_new(&cfg, &touch);
-
-// 读取触摸数据
-axs15260_touch_data_t data;
-if (axs15260_touch_is_pressed(touch)) {
-    axs15260_touch_read(touch, &data);
-    if (data.point_num > 0) {
-        printf("Touch: X=%d, Y=%d\n", data.points[0].x, data.points[0].y);
-    }
-}
-```
-
-### 🎨 与 LVGL 集成
-
-```c
-static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
-{
-    if (!axs15260_touch_is_pressed(touch)) {
-        data->state = LV_INDEV_STATE_RELEASED;
-        return;
-    }
-    
-    axs15260_touch_data_t touch_data;
-    if (axs15260_touch_read(touch, &touch_data) == ESP_OK && touch_data.point_num > 0) {
-        data->point.x = touch_data.points[0].x;
-        data->point.y = touch_data.points[0].y;
-        data->state = LV_INDEV_STATE_PRESSED;
-    } else {
-        data->state = LV_INDEV_STATE_RELEASED;
-    }
-}
-
-// 注册到 LVGL
-lv_indev_t *indev = lv_indev_create();
-lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
-lv_indev_set_read_cb(indev, touch_read_cb);
-```
-
-## 🔧 API 参考
-
-### LCD API
-
-| 函数 | 描述 |
-|------|------|
-| `esp_lcd_new_panel_axs15260()` | 创建 LCD 面板 |
-| `esp_lcd_axs15260_get_dpi_panel()` | 获取 DPI 面板句柄 |
-
-### 触摸屏 API
-
-| 函数 | 描述 |
-|------|------|
-| `axs15260_touch_new()` | 创建触摸屏驱动 |
-| `axs15260_touch_del()` | 删除触摸屏驱动 |
-| `axs15260_touch_reset()` | 复位触摸屏 |
-| `axs15260_touch_read()` | 读取触摸数据 |
-| `axs15260_touch_get_version()` | 读取固件版本 |
-| `axs15260_touch_is_pressed()` | 检查是否有触摸 |
-| `axs15260_touch_set_swap_xy()` | 设置坐标变换 |
-| `axs15260_touch_register_cb()` | 注册中断回调 |
-
-## 📝 更新日志
-
-| 日期 | 版本 | 描述 |
-|------|------|------|
-| 2025-01-09 | 1.0.0 | 初始版本，支持 LCD 和触摸屏 |
-
-## 📄 许可证
-
-Apache-2.0
+离线故障注入入口为 `python tools/test-lcd-recovery.py --cc <主机GCC路径>`，覆盖默认初始化各条命令失败后立即返回错误；实际刷新率和触摸时序仍需在对应模组上验证。

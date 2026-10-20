@@ -2,10 +2,11 @@
 // 🖥️ 面板抽象：把"一块屏" = 显示接入参数 + 上电初始化 + 触摸挂载，统一成一个
 //    描述结构体 lcd_panel_desc_t。每块屏在自己的 .c 里填一份并 export。
 //
-// 新增一块屏只需三步（其余代码零改动）：
-//   1) 写一个 xxx_lcd.c：实现 lcd_init / touch_attach，按需实现 touch_prepare；
+// 新增一块屏：
+//   1) 在 display/panels/ 写 xxx_lcd.c/.h：实现 lcd_init / touch_attach，按需实现 touch_prepare；
 //   2) 在本文件末尾加一行 extern 声明；
-//   3) 在 lcd_panel_select.h 把 LCD_PANEL_ACTIVE 指向它。
+//   3) 在 main/CMakeLists.txt 的 SRCS 中登记 display/panels/xxx_lcd.c；
+//   4) 在 main/lcd_panel_select.h 把 LCD_PANEL_ACTIVE 指向它。
 #pragma once
 
 #include <stdbool.h>
@@ -75,7 +76,7 @@ typedef struct {
     void (*touch_attach)(lv_display_t *disp, const lcd_touch_pins_t *pins,
                          uint32_t h_res, uint32_t v_res);
 
-    // ---- 可选：原始多点直连（绕过 LVGL 单指针 indev，供和弦类应用使用）。
+    // ---- 可选：原始多点直连（绕过 LVGL 单指针 indev，供需要完整触点数据的应用使用）。
     //      LVGL pointer indev 是单指针模型，只会消费 points[0]；支持多点上报的
     //      面板实现本函数把完整触点集合推给监听者。不支持填 NULL ----
     esp_err_t (*touch_listen)(lcd_touch_listen_cb_t cb, void *user_data);

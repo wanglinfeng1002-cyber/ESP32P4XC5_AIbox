@@ -76,8 +76,8 @@ typedef struct {
     }
 
 // esp_lcd_dsi_bus_handle_t 是 IDF 的不透明句柄。GX610 初始化需要 Generic 包类型，
-// 当前 esp_lcd_panel_io_dbi 只公开 DCS 写入口，因此这里按 ESP-IDF v5.5.x 的私有布局
-// 取出 HAL 上下文，直接发送 Generic Short/Long Write。
+// 当前 esp_lcd_panel_io_dbi 只公开 DCS 写入口，因此这里按 ESP-IDF 5.5.5/6.1 的私有布局
+// 取出 HAL 上下文，直接发送 Generic Short/Long Write；升级 IDF 后须复核该布局。
 typedef struct {
     int bus_id;
     mipi_dsi_hal_context_t hal;
@@ -339,6 +339,8 @@ esp_err_t esp_lcd_new_panel_gx610(const esp_lcd_panel_io_handle_t io,
 {
     ESP_RETURN_ON_FALSE(io && panel_dev_config && ret_panel, ESP_ERR_INVALID_ARG, TAG, "❌ 参数无效");
 
+    *ret_panel = NULL;
+    esp_err_t ret = ESP_OK;
     gx610_panel_t *gx610 = calloc(1, sizeof(gx610_panel_t));
     ESP_RETURN_ON_FALSE(gx610, ESP_ERR_NO_MEM, TAG, "❌ 内存分配失败");
 
@@ -406,8 +408,8 @@ esp_err_t esp_lcd_new_panel_gx610(const esp_lcd_panel_io_handle_t io,
     // ⚠️ 重要: 必须在创建 DPI 面板之前发送初始化命令！
     // 因为创建 DPI 面板后，MIPI DSI 会进入 Video Mode，无法再发送 DBI 命令
     if (vendor_config && vendor_config->flags.use_mipi_interface) {
-        ESP_RETURN_ON_FALSE(vendor_config->mipi_config.dsi_bus, ESP_ERR_INVALID_ARG, TAG, "❌ DSI 总线句柄为空");
-        ESP_RETURN_ON_FALSE(vendor_config->mipi_config.dpi_config, ESP_ERR_INVALID_ARG, TAG, "❌ DPI 配置为空");
+        ESP_GOTO_ON_FALSE(vendor_config->mipi_config.dsi_bus, ESP_ERR_INVALID_ARG, err, TAG, "❌ DSI 总线句柄为空");
+        ESP_GOTO_ON_FALSE(vendor_config->mipi_config.dpi_config, ESP_ERR_INVALID_ARG, err, TAG, "❌ DPI 配置为空");
 
         // 📋 在创建 DPI 面板之前发送初始化命令
         if (gx610->init_cmds && gx610->init_cmds_size > 0) {
@@ -415,7 +417,8 @@ esp_err_t esp_lcd_new_panel_gx610(const esp_lcd_panel_io_handle_t io,
             ESP_LOGI(TAG, "📋 发送自定义初始化命令 (%d 条)...", gx610->init_cmds_size);
             for (uint16_t i = 0; i < gx610->init_cmds_size; i++) {
                 const gx610_lcd_init_cmd_t *cmd = &gx610->init_cmds[i];
-                esp_lcd_panel_io_tx_param(io, cmd->cmd, cmd->data, cmd->data_bytes);
+                ESP_GOTO_ON_ERROR(esp_lcd_panel_io_tx_param(io, cmd->cmd, cmd->data, cmd->data_bytes),
+                                  err, TAG, "GX610 初始化命令 0x%02X 发送失败", cmd->cmd);
                 if (cmd->delay_ms > 0) {
                     vTaskDelay(pdMS_TO_TICKS(cmd->delay_ms));
                 }
@@ -423,15 +426,14 @@ esp_err_t esp_lcd_new_panel_gx610(const esp_lcd_panel_io_handle_t io,
             ESP_LOGI(TAG, "✅ 自定义初始化命令发送完成");
         } else {
             // 📋 使用默认初始化序列
-            ESP_RETURN_ON_ERROR(gx610_send_init_cmds(vendor_config->mipi_config.dsi_bus), TAG, "❌ 发送初始化命令失败");
+            ESP_GOTO_ON_ERROR(gx610_send_init_cmds(vendor_config->mipi_config.dsi_bus), err, TAG, "❌ 发送初始化命令失败");
         }
 
         // 🖥️ 现在创建 DPI 面板 (会进入 Video Mode)
-        ESP_RETURN_ON_ERROR(
+        ESP_GOTO_ON_ERROR(
             esp_lcd_new_panel_dpi(vendor_config->mipi_config.dsi_bus,
                                   vendor_config->mipi_config.dpi_config,
-                                  &gx610->dpi_panel),
-            TAG, "❌ DPI 面板创建失败"
+                                  &gx610->dpi_panel), err, TAG, "❌ DPI 面板创建失败"
         );
         gx610_dsi_disable_frame_ack(vendor_config->mipi_config.dsi_bus);
         ESP_LOGI(TAG, "📡 已关闭 DSI Video Frame ACK，保持连续视频流");
@@ -442,6 +444,13 @@ esp_err_t esp_lcd_new_panel_gx610(const esp_lcd_panel_io_handle_t io,
     ESP_LOGI(TAG, "✅ GX610 面板创建成功 (%dx%d)", GX610_LCD_H_RES, GX610_LCD_V_RES);
 
     return ESP_OK;
+
+err:
+    if (gx610->dpi_panel) {
+        esp_lcd_panel_del(gx610->dpi_panel);
+    }
+    free(gx610);
+    return ret;
 }
 
 esp_lcd_panel_handle_t esp_lcd_gx610_get_dpi_panel(esp_lcd_panel_handle_t panel)
@@ -494,7 +503,8 @@ static esp_err_t panel_gx610_reset(esp_lcd_panel_t *panel)
     } else {
         // 🔄 软件复位
         ESP_LOGI(TAG, "🔄 执行软件复位...");
-        esp_lcd_panel_io_tx_param(gx610->io, LCD_CMD_SWRESET, NULL, 0);
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(gx610->io, LCD_CMD_SWRESET, NULL, 0),
+                            TAG, "GX610 软件复位失败");
         vTaskDelay(pdMS_TO_TICKS(170));
     }
 

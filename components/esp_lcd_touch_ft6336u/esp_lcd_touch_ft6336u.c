@@ -46,7 +46,7 @@ static const char *TAG = "FT6336U";
 #define FT6336U_PANEL_ID            0xA8  // 面板ID寄存器
 
 #define FT6336U_TOUCH_POINTS_MAX    2
-#define FT6336U_TIMEOUT_MS          1000
+#define FT6336U_TIMEOUT_MS          20
 
 /* 期望的芯片ID值 */
 #define FT6336_CHIPID               0x64
@@ -104,6 +104,9 @@ esp_err_t esp_touch_ft6336u_new(const esp_touch_ft6336u_i2c_config_t *i2c_config
                                 esp_touch_ft6336u_handle_t *handle)
 {
     ESP_RETURN_ON_FALSE(i2c_config && touch_config && handle, ESP_ERR_INVALID_ARG, TAG, "无效参数");
+    ESP_RETURN_ON_FALSE(touch_config->x_max && touch_config->y_max,
+                        ESP_ERR_INVALID_ARG, TAG, "触摸分辨率不能为零");
+    *handle = NULL;
 
     esp_err_t ret = ESP_OK;
     esp_touch_ft6336u_handle_t ft6336u = NULL;
@@ -164,9 +167,8 @@ esp_err_t esp_touch_ft6336u_new(const esp_touch_ft6336u_i2c_config_t *i2c_config
     ESP_GOTO_ON_ERROR(esp_touch_ft6336u_reset(ft6336u), err, TAG, "复位FT6336U失败");
 
     // 验证目标设备地址
-    if (ft6336u_i2c_scan(ft6336u, ft6336u->device_address) != ESP_OK) {
-        ESP_LOGW(TAG, "目标地址 0x%02X 无响应，请检查连接", ft6336u->device_address);
-    }
+    ESP_GOTO_ON_ERROR(ft6336u_i2c_scan(ft6336u, ft6336u->device_address), err, TAG,
+                      "触摸地址 0x%02X 无响应", ft6336u->device_address);
 
     // 验证芯片ID
     uint8_t chip_id = 0;
@@ -178,15 +180,12 @@ esp_err_t esp_touch_ft6336u_new(const esp_touch_ft6336u_i2c_config_t *i2c_config
             ESP_LOGW(TAG, "⚠️ 芯片ID不匹配: 0x%02X", chip_id);
         }
     } else {
-        ESP_LOGW(TAG, "⚠️ 芯片ID读取失败: %s", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "芯片 ID 读取失败，停止初始化：%s", esp_err_to_name(ret));
+        goto err;
     }
-    
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "⚠️ I2C通信失败，请检查硬件连接");
-    } else {
-        // 应用默认灵敏度设置 (等级4)
-        esp_touch_ft6336u_set_sensitivity(ft6336u, 4);
-    }
+
+    ESP_GOTO_ON_ERROR(esp_touch_ft6336u_set_sensitivity(ft6336u, 4), err, TAG,
+                      "设置默认触摸灵敏度失败");
 
     *handle = ft6336u;
     ESP_LOGI(TAG, "FT6336U触摸驱动初始化成功");
@@ -247,6 +246,7 @@ esp_err_t esp_touch_ft6336u_read_data(esp_touch_ft6336u_handle_t handle)
     // 读取触摸数据 - 使用FT6X36标准寄存器地址0x02
     esp_err_t ret = ft6336u_i2c_read(handle, 0x02, data, sizeof(data));
     if (ret != ESP_OK) {
+        handle->touch_points = 0;
         // 降低错误日志级别，避免频繁输出
         static uint32_t error_count = 0;
         error_count++;
@@ -308,16 +308,16 @@ bool esp_touch_ft6336u_get_coordinates(esp_touch_ft6336u_handle_t handle,
         }
 
         if (handle->config.mirror_x) {
-            x = handle->config.x_max - x;
+            x = x < handle->config.x_max ? handle->config.x_max - 1 - x : 0;
         }
 
         if (handle->config.mirror_y) {
-            y = handle->config.y_max - y;
+            y = y < handle->config.y_max ? handle->config.y_max - 1 - y : 0;
         }
 
         // 确保坐标在有效范围内
-        if (x > handle->config.x_max) x = handle->config.x_max;
-        if (y > handle->config.y_max) y = handle->config.y_max;
+        if (x >= handle->config.x_max) x = handle->config.x_max - 1;
+        if (y >= handle->config.y_max) y = handle->config.y_max - 1;
 
         points[i].x = x;
         points[i].y = y;
@@ -381,21 +381,15 @@ esp_err_t esp_touch_ft6336u_set_sensitivity(esp_touch_ft6336u_handle_t handle, u
     }
     
     // 应用所有参数设置
-    esp_err_t ret = ESP_OK;
-    ret |= ft6336u_i2c_write(handle, FT6336U_ID_G_THGROUP, &touch_threshold, 1);
-    ret |= ft6336u_i2c_write(handle, FT6336U_ID_G_THPEAK, &peak_threshold, 1);
-    ret |= ft6336u_i2c_write(handle, FT6336U_ID_G_THCAL, &cal_threshold, 1);
-    ret |= ft6336u_i2c_write(handle, FT6336U_ID_G_THWATER, &water_threshold, 1);
-    ret |= ft6336u_i2c_write(handle, FT6336U_ID_G_THTEMP, &temp_threshold, 1);
-    ret |= ft6336u_i2c_write(handle, FT6336U_ID_G_PERIODACTIVE, &active_period, 1);
+    ESP_RETURN_ON_ERROR(ft6336u_i2c_write(handle, FT6336U_ID_G_THGROUP, &touch_threshold, 1), TAG, "设置触摸阈值失败");
+    ESP_RETURN_ON_ERROR(ft6336u_i2c_write(handle, FT6336U_ID_G_THPEAK, &peak_threshold, 1), TAG, "设置峰值阈值失败");
+    ESP_RETURN_ON_ERROR(ft6336u_i2c_write(handle, FT6336U_ID_G_THCAL, &cal_threshold, 1), TAG, "设置校准阈值失败");
+    ESP_RETURN_ON_ERROR(ft6336u_i2c_write(handle, FT6336U_ID_G_THWATER, &water_threshold, 1), TAG, "设置水滴阈值失败");
+    ESP_RETURN_ON_ERROR(ft6336u_i2c_write(handle, FT6336U_ID_G_THTEMP, &temp_threshold, 1), TAG, "设置温度阈值失败");
+    ESP_RETURN_ON_ERROR(ft6336u_i2c_write(handle, FT6336U_ID_G_PERIODACTIVE, &active_period, 1), TAG, "设置采样周期失败");
     
     vTaskDelay(pdMS_TO_TICKS(50)); // 等待设置生效
     
-    if (ret == ESP_OK) {
-        ESP_LOGI(TAG, "✅ 触摸灵敏度等级 %d 设置成功", sensitivity);
-    } else {
-        ESP_LOGW(TAG, "⚠️ 触摸灵敏度设置失败");
-    }
-    
-    return ret;
-} 
+    ESP_LOGI(TAG, "✅ 触摸灵敏度等级 %d 设置成功", sensitivity);
+    return ESP_OK;
+}

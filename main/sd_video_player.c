@@ -6,7 +6,6 @@
 #include <unistd.h>
 #include "driver/sdmmc_host.h"
 #include "driver/jpeg_decode.h"
-#include "esp_cache.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
@@ -174,8 +173,8 @@ esp_err_t sd_video_play_if_available(const lcd_panel_desc_t *pd, esp_lcd_panel_h
                 pixels+(size_t)y*raw_w*bpp,(size_t)avi.width*bpp);
             int64_t due=started+(int64_t)n*avi.scale*1000000/avi.rate;
             while (esp_timer_get_time()<due) vTaskDelay(1);
-            ret=esp_cache_msync(fb[target],fb_bytes,ESP_CACHE_MSYNC_FLAG_DIR_C2M|ESP_CACHE_MSYNC_FLAG_UNALIGNED);
-            if (ret!=ESP_OK) goto done;
+            // IDF 5.5.5/6.1 的 DPI 驱动对传入帧缓冲执行整段 C2M 同步，避免重复回写。
+            // 升级 IDF 时须复核该行为，CPU 拷贝后的像素必须在切换扫描前同步。
             ret=esp_lcd_panel_draw_bitmap(panel,0,0,stride,pd->v_res,fb[target]);
             if (ret!=ESP_OK) goto done;
             retired_at[active]=s_refresh; retiring[active]=true; retiring[target]=false; active=target;

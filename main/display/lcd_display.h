@@ -15,7 +15,7 @@ extern "C" {
 /**
  * @brief 创建防撕裂 LVGL 显示（整个工程只创建一次）
  *
- * @param dpi_panel 真正的 DPI 面板句柄（esp_lcd_new_panel_dpi 返回的对象），num_fbs 必须为 2
+ * @param dpi_panel 真正的 DPI 面板句柄（esp_lcd_new_panel_dpi 返回的对象），num_fbs 至少为 2
  * @param h_res     面板物理水平分辨率（LVGL 绘制宽度）
  * @param v_res     面板物理垂直分辨率
  * @param fb_h_res  DPI 帧缓冲每行像素数（0 = 与 h_res 相同）
@@ -25,6 +25,7 @@ extern "C" {
  *
  * @note 内部调用 LVGL API，必须在 lvgl_port 锁内调用。旋转用 lv_display_set_rotation，
  *       任意角度均由 PPA 完成（按脏区，旋转变化后整帧），触摸坐标由 LVGL 按显示旋转自动换算。
+ *       创建时切换到 fb0，并等待旧缓冲退出扫描；允许在视频播放失败后接管 DPI。
  */
 lv_display_t *lcd_display_create(esp_lcd_panel_handle_t dpi_panel, uint32_t h_res,
                                  uint32_t v_res, uint32_t fb_h_res, uint32_t fb_x_offset,

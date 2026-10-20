@@ -60,6 +60,7 @@
 #include "soc/soc.h"
 
 #include "lcd_panel.h"
+#include "touch_recovery.h"
 
 static const char *TAG = "jd9366tc";   // 10.25/12.3 寸共用
 
@@ -397,7 +398,7 @@ static esp_err_t jd9366tc_lcd_init_common(const char *model,
     esp_lcd_dsi_bus_config_t bus_config = JD9366_PANEL_BUS_DSI_2CH_CONFIG();
     bus_config.lane_bit_rate_mbps = LCD_MIPI_DSI_LANE_RATE_MBPS;
     // 组件宏写死 MIPI_DSI_PHY_CLK_SRC_DEFAULT（=PLL_F20M，仅 P4 <v3.0 可用），P4 v3.x 上会在
-    // 建总线时 abort。填 0 由 IDF 按芯片版本自选；适配 ESP-IDF v5.5.5，升级时复核该回退逻辑。
+    // 建总线时 abort。填 0 由 IDF 按芯片版本自选；ESP-IDF v5.5.5 与 v6.1 已核对，升级时复核该回退逻辑。
     bus_config.phy_clk_src = 0;
     ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &dsi_bus), TAG, "新建 DSI 总线失败");
     ESP_LOGI(TAG, "📡 DSI 已配置为 %d Lane @ %dMbps（disable_lp=%d 非突发=%d）",
@@ -479,7 +480,7 @@ static esp_err_t jd9366tc_lcd_init_common(const char *model,
 #if JD9366TC_ENABLE_DSI_READBACK
     // 初始化后读电源/显示状态，确认厂家序列是否真的被面板执行
     {
-        // ESP-IDF v5.5.4 的 mipi_dsi_hal_host_gen_read_short_packet() 会切到命令模式，
+        // ESP-IDF v5.5.4 与 v6.1 的 mipi_dsi_hal_host_gen_read_short_packet() 都会切到命令模式，
         // 返回时不恢复。必须在整个回读组结束后还原，否则 DPI/硬件彩条均停止输出。
         // 依赖 P4 的 MODE_CFG 私有寄存器；升级 IDF 后复核 HAL 行为与该字段。
         const uint32_t saved_mode = REG_GET_FIELD(DSI_HOST_MODE_CFG_REG, DSI_HOST_CMD_VIDEO_MODE);
@@ -536,7 +537,8 @@ static esp_err_t jd9366tc_lcd_init_common(const char *model,
 #endif
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "开显示失败");
 
-    // 仅读主机 MMIO，不发送 DSI 读命令；ESP-IDF v5.5.4 / P4 v1.x，升级时复核。
+    // 仅读主机 MMIO，不发送 DSI 读命令；字段含义按 ESP-IDF v5.5.4 / P4 v1.x 核对，
+    // 当前随 v6.1 构建，升级 IDF 或换芯片版本时复核。
     vTaskDelay(pdMS_TO_TICKS(100));
     ESP_LOGI(TAG, "🔍 DSI 主机状态：COLOR=0x%08" PRIx32 " MODE=0x%08" PRIx32
              " PHY=0x%08" PRIx32 " INT0=0x%08" PRIx32 " INT1=0x%08" PRIx32
@@ -747,17 +749,28 @@ static void IRAM_ATTR jd9366tc_tp_isr(void *arg)
 static void jd9366tc_tp_task(void *arg)
 {
     (void)arg;
+    lcd_touch_recovery_t recovery = {0};
     uint8_t buf[TP_REPORT_MAX];
     const int max_fingers = LV_MIN(TP_MAX_FINGERS, (s_tp_report_len - TP_COORD_OFFSET) / TP_FINGER_BYTES);
     while (1) {
         // 正常由下降沿唤醒；100ms 超时仅在 INT 仍为低时兜底读一次，防止漏沿后卡在按下
         const bool by_int = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)) > 0;
+        if (lcd_touch_recovery_expired(&recovery)) {
+            portENTER_CRITICAL(&s_tp_lock);
+            s_tp_pressed = false;
+            portEXIT_CRITICAL(&s_tp_lock);
+            if (s_tp_indev && lvgl_port_lock(0)) {
+                lv_indev_read(s_tp_indev);
+                lvgl_port_unlock();
+            }
+        }
         if (!by_int && gpio_get_level(s_tp_int_pin) != 0) {
             continue;
         }
 
         const esp_err_t rd = jd9366tc_tp_reg_read(s_tp_report_addr, buf, s_tp_report_len);
         if (rd != ESP_OK) {
+            lcd_touch_recovery_mark_error(&recovery);
             if (++s_tp_err_count <= 5) {
                 ESP_LOGW(TAG, "⚠️ 读取触摸报点失败（%lu/5）：%s，INT=%d", (unsigned long)s_tp_err_count,
                          esp_err_to_name(rd), gpio_get_level(s_tp_int_pin));
@@ -772,6 +785,7 @@ static void jd9366tc_tp_task(void *arg)
             allff &= (buf[i] == 0xFF);
         }
         if (all00 || allff) {
+            lcd_touch_recovery_mark_error(&recovery);
             continue;
         }
 
@@ -809,6 +823,7 @@ static void jd9366tc_tp_task(void *arg)
         }
 #endif
 
+        lcd_touch_recovery_mark_valid(&recovery);
         portENTER_CRITICAL(&s_tp_lock);
         s_tp_pressed = pressed;
         if (pressed) {

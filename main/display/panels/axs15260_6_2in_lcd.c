@@ -19,6 +19,7 @@
 #include "lvgl.h"
 
 #include "lcd_panel.h"
+#include "touch_recovery.h"
 
 static const char *TAG = "axs15260_lcd";
 
@@ -173,23 +174,36 @@ static void IRAM_ATTR axs_touch_isr_cb(axs15260_touch_handle_t handle, void *use
 static void axs_touch_task(void *arg)
 {
     (void)arg;
+    lcd_touch_recovery_t recovery = {0};
     ESP_LOGI(TAG, "✅ 触摸中断任务已启动");
     while (true) {
-        ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
+        const bool notified = ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(100)) > 0;
+        if (lcd_touch_recovery_expired(&recovery) && s_indev && lvgl_port_lock(0)) {
+            s_touch_state = LV_INDEV_STATE_RELEASED;
+            lv_indev_read(s_indev);
+            lvgl_port_unlock();
+        }
+        if (!notified) {
+            continue;
+        }
         do {
             axs15260_touch_data_t td = {0};
             esp_err_t ret = axs15260_touch_read(s_axs_touch, &td);
             if (ret != ESP_OK || td.point_num == 0) {
+                if (ret != ESP_ERR_NOT_FOUND) {
+                    lcd_touch_recovery_mark_error(&recovery);
+                }
                 continue;
             }
+            lcd_touch_recovery_mark_valid(&recovery);
             const axs15260_touch_point_t *point = &td.points[0];
-            s_last_x = point->x;
-            s_last_y = point->y;
-            s_touch_state = point->event == AXS15260_TOUCH_EVT_UP
-                                ? LV_INDEV_STATE_RELEASED
-                                : LV_INDEV_STATE_PRESSED;
             // EVENT 模式下由我们主动触发 LVGL 读取缓存
             if (s_indev && lvgl_port_lock(0)) {
+                s_last_x = point->x;
+                s_last_y = point->y;
+                s_touch_state = point->event == AXS15260_TOUCH_EVT_UP
+                                    ? LV_INDEV_STATE_RELEASED
+                                    : LV_INDEV_STATE_PRESSED;
                 lv_indev_read(s_indev);
                 lvgl_port_unlock();
             }
@@ -220,29 +234,46 @@ static void axs15260_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pi
         return;
     }
 
-    if (xTaskCreate(axs_touch_task, "axs_touch", TOUCH_TASK_STACK_SIZE, NULL,
-                    TOUCH_TASK_PRIORITY, &s_touch_task) != pdPASS) {
-        ESP_LOGW(TAG, "⚠️ 创建触摸中断任务失败");
-        axs15260_touch_del(s_axs_touch);
-        s_axs_touch = NULL;
-        return;
-    }
-
     // LVGL indev 创建也需在 lvgl_port 锁内（与渲染任务共享 LVGL 状态）
     if (lvgl_port_lock(0)) {
         s_indev = lv_indev_create();
-        lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
-        lv_indev_set_read_cb(s_indev, axs_indev_read_cb);
-        lv_indev_set_mode(s_indev, LV_INDEV_MODE_EVENT);
-        lv_indev_set_display(s_indev, disp);
+        if (s_indev) {
+            lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
+            lv_indev_set_read_cb(s_indev, axs_indev_read_cb);
+            lv_indev_set_mode(s_indev, LV_INDEV_MODE_EVENT);
+            lv_indev_set_display(s_indev, disp);
+        }
         lvgl_port_unlock();
+    }
+    if (!s_indev) {
+        ESP_LOGW(TAG, "创建 AXS15260 输入设备失败");
+        goto fail;
+    }
+    if (xTaskCreate(axs_touch_task, "axs_touch", TOUCH_TASK_STACK_SIZE, NULL,
+                    TOUCH_TASK_PRIORITY, &s_touch_task) != pdPASS) {
+        ESP_LOGW(TAG, "创建触摸中断任务失败");
+        goto fail;
     }
 
     if (axs15260_touch_register_cb(s_axs_touch, axs_touch_isr_cb, NULL) != ESP_OK) {
         ESP_LOGW(TAG, "⚠️ 注册触摸 INT 回调失败");
-        return;
+        goto fail;
     }
     ESP_LOGI(TAG, "✅ AXS15260 触摸已按 INT 事件模式挂到 LVGL");
+    return;
+
+fail:
+    if (s_touch_task) {
+        vTaskDelete(s_touch_task);
+        s_touch_task = NULL;
+    }
+    if (s_indev && lvgl_port_lock(0)) {
+        lv_indev_delete(s_indev);
+        s_indev = NULL;
+        lvgl_port_unlock();
+    }
+    axs15260_touch_del(s_axs_touch);
+    s_axs_touch = NULL;
 }
 
 // ------------------------------------------------------------------

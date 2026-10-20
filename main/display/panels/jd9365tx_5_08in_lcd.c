@@ -36,6 +36,7 @@
 #include "soc/soc.h"
 
 #include "lcd_panel.h"
+#include "touch_recovery.h"
 
 static const char *TAG = "jd9365tx_5_08in";
 
@@ -66,9 +67,10 @@ static const char *TAG = "jd9365tx_5_08in";
 
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
 
-// ESP-IDF v5.5.4 没有公开 Generic Long Write 的 esp_lcd API，只在 HAL 层提供发送函数；
-// 同时 esp_lcd_dsi_bus_handle_t 是不透明句柄。这里按 v5.5.4 的私有对象前缀取出 HAL，
-// 升级 IDF 时必须重新核对 components/esp_lcd/dsi/mipi_dsi_priv.h 的布局。
+// ESP-IDF 5.5.x/6.1 没有公开 Generic Long Write 的 esp_lcd API，只在 HAL 层提供发送函数；
+// 同时 esp_lcd_dsi_bus_handle_t 是不透明句柄。这里按私有对象前缀取出 HAL，
+// 升级 IDF 时必须重新核对 components/esp_lcd/dsi/mipi_dsi_priv.h 的布局（v5.5.4 与 v6.1 已核对：
+// 6.1 仅在 hal 之后追加 PHY 时钟字段，前缀未变）。
 typedef struct {
     int bus_id;
     mipi_dsi_hal_context_t hal;
@@ -254,7 +256,8 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_dpi(dsi_bus, &dpi_config, &panel), TAG, "新建 DPI 面板失败");
 
     // 厂家 SSD_MODE(0,1) 明确要求非突发 + 同步脉冲；IDF v5.5.4 的 DPI 驱动在
-    // esp_lcd_new_panel_dpi() 中固定选择突发模式，因此需在启动视频流前修正寄存器。
+    // esp_lcd_new_panel_dpi() 中固定选择突发模式，v6.1 新增的 video_burst_type 默认值 0
+    // 仍为突发模式，因此在启动视频流前修正寄存器（v6.1 已核对，5.5.x 与 6.1 写法通用）。
     // 此处依赖 ESP32-P4 私有寄存器定义，升级 ESP-IDF 后必须复核字段与调用时序。
     REG_SET_FIELD(DSI_HOST_VID_MODE_CFG_REG, DSI_HOST_VID_MODE_TYPE, 0);
     ESP_LOGI(TAG, "📡 DSI 已配置为 %d Lane @ %dMbps，非突发同步脉冲模式",
@@ -640,10 +643,20 @@ static int jd9365tx_touch_parse(const uint8_t *buf, size_t len, tp_point_t *pts,
 static void jd9365tx_touch_task(void *arg)
 {
     (void)arg;
+    lcd_touch_recovery_t recovery = {0};
     uint8_t buf[TP_REPORT_BYTES];
     while (1) {
         // 正常由下降沿唤醒。100ms 超时只用于低电平兜底，不在 INT 空闲为高时读 I2C。
         const bool by_int = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)) > 0;
+        if (lcd_touch_recovery_expired(&recovery)) {
+            portENTER_CRITICAL(&s_tp_lock);
+            s_tp_pressed = false;
+            portEXIT_CRITICAL(&s_tp_lock);
+            if (s_tp_indev && lvgl_port_lock(0)) {
+                lv_indev_read(s_tp_indev);
+                lvgl_port_unlock();
+            }
+        }
         if (!by_int && gpio_get_level(s_tp_int_pin) != 0) {
             continue;
         }
@@ -651,6 +664,7 @@ static void jd9365tx_touch_task(void *arg)
         memset(buf, 0, sizeof(buf));
         const esp_err_t rd = jd9365tx_touch_reg_read(TP_REPORT_REG, buf, sizeof(buf));
         if (rd != ESP_OK) {
+            lcd_touch_recovery_mark_error(&recovery);
             if (++s_tp_read_error_count <= 5) {
                 ESP_LOGW(TAG, "⚠️ 读取 JD9365TX 报点失败（%lu/5）：%s，INT=%d",
                          (unsigned long)s_tp_read_error_count,
@@ -662,6 +676,7 @@ static void jd9365tx_touch_task(void *arg)
         tp_point_t pts[TP_MAX_POINTS];
         const int n = jd9365tx_touch_parse(buf, sizeof(buf), pts, TP_MAX_POINTS);
         if (n < 0) {
+            lcd_touch_recovery_mark_error(&recovery);
             if (s_tp_frame_log_count < 10) {
                 ++s_tp_frame_log_count;
                 ESP_LOGW(TAG,
@@ -686,6 +701,7 @@ static void jd9365tx_touch_task(void *arg)
         }
 #endif
 
+        lcd_touch_recovery_mark_valid(&recovery);
         portENTER_CRITICAL(&s_tp_lock);
         s_tp_pressed = (n > 0);
         if (n > 0) {

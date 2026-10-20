@@ -3,12 +3,9 @@ dependencies:
   waveshare/esp_lcd_st7703: "~2.0.0"
   # ST7701 480x480 MIPI-DSI 面板驱动（2.76 寸）
   espressif/esp_lcd_st7701: "~2.0.2"
-  # LVGL 图形栈 + GT911 触摸；esp_lvgl_port 只用其任务/心跳/锁，显示由 main/lcd_display.c 自管
+  # LVGL 图形栈 + GT911 触摸；esp_lvgl_port 只用其任务/心跳/锁，显示由 main/display/lcd_display.c 自管
   lvgl/lvgl: "9.5.0"
   espressif/esp_lvgl_port: "~2.7.2"
   espressif/esp_lcd_touch_gt911: "~1.2.1"
-  # ES8389 音频 codec（钢琴发声）；必须开 CODEC_I2C_BACKWARD_COMPATIBLE，
-  # 否则它会拉起新版 i2c_master 驱动，与触摸的 legacy i2c 驱动冲突
-  espressif/esp_codec_dev: "~1.5.0"
   idf:
     version: ">=5.5.3"

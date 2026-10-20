@@ -11,13 +11,7 @@ $ErrorActionPreference='Stop'
 if (!$OutputDirectory) { $OutputDirectory=Join-Path $PSScriptRoot '..\.cache\mjpeg-videos' }
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
-$panels=@(
-    @{Model='st7701_2_1in';Size='480x480'}, @{Model='gx610_12in_notouch';Size='140x1920'},
-    @{Model='jd9365_10_1in';Size='800x1280'}, @{Model='st7703_4in_round';Size='720x720'},
-    @{Model='jd9365_5in';Size='720x1280'}, @{Model='fl7707n_9_2in';Size='462x1920'},
-    @{Model='jd9365tn_9_3in';Size='600x1600'}, @{Model='jd9366tc_10_25in';Size='720x1920'},
-    @{Model='st7701s_4_58in';Size='320x960'}, @{Model='fl7707_6_9in';Size='280x1424'}
-)
+$panels=(Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'panel-videos.psd1')).Panels
 if (!(Test-Path -LiteralPath $FFmpegPath) -or !(Test-Path -LiteralPath $FFprobePath)) { throw '找不到 FFmpeg/FFprobe。' }
 if ($SdDrive) {
     $SdDrive=$SdDrive.TrimEnd('\')
