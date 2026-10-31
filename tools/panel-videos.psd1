@@ -15,5 +15,6 @@
         @{ Model = 'jd9365da_3_4in'; Size = '800x800' }
         @{ Model = 'fl51277_10_2in'; Size = '440x1920' }
         @{ Model = 'gc9503_6_36in'; Size = '360x960' }
+        @{ Model = 'hx8279_7_6in'; Size = '1200x1200' }
     )
 }

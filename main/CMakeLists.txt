@@ -14,6 +14,8 @@ idf_component_register(
         "display/panels/fl7707n_9_2in_lcd.c"
         "display/panels/gc9503_6_36in_lcd.c"
         "display/panels/gx610_12in_lcd.c"
+        "display/panels/hx8279_7_6in_lcd.c"
+        "display/panels/ili9881c_7_6in_lcd.c"
         "display/panels/jd9365_10_1in_lcd.c"
         "display/panels/jd9365_5in_lcd.c"
         "display/panels/jd9365da_3_4in_lcd.c"

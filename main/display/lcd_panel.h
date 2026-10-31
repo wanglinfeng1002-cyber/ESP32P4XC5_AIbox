@@ -106,6 +106,9 @@ extern const lcd_panel_desc_t lcd_panel_st7701s_4_58in; // 4.58 寸 320x960 RGB5
 extern const lcd_panel_desc_t lcd_panel_fl7707_6_9in;   // 6.9  寸 280x1424 RGB565 无触摸(海量视界 HL070BFW8639ANT, FL7707-G5)
 extern const lcd_panel_desc_t lcd_panel_gc9503_6_36in;  // 6.36 寸 360x960 RGB565 无触摸(JBS636VAN01-P2, GC9503)
 
+extern const lcd_panel_desc_t lcd_panel_hx8279_7_6in;   // 7.6 寸 1200x1200 RGB888 无触摸(GX076F-30MB-A1 + HX8279)
+extern const lcd_panel_desc_t lcd_panel_ili9881c_7_6in; // 7.6 寸 800x800 RGB888 无触摸(GX076-30MB-A1 + ILI9881C)
+
 #ifdef __cplusplus
 }
 #endif

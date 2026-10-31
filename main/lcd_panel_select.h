@@ -25,6 +25,8 @@
 //     - lcd_panel_gc9503_6_36in  6.36 寸 360x960 RGB565 无触摸（JBS636VAN01-P2 + GC9503，长条）
 //
 //   新增屏：在 display/panels/ 添加适配，在 display/lcd_panel.h 加 extern，在 main/CMakeLists.txt 登记源码，再改这里。
+//   GX076F-30MB-A1：lcd_panel_hx8279_7_6in，7.6 寸 1200x1200 RGB888，无触摸，约 32.18Hz 首版配置。
+//   GX076-30MB-A1：lcd_panel_ili9881c_7_6in，7.6 寸 800x800 RGB888，无触摸。
 #pragma once
 
 #include "display/lcd_panel.h"
@@ -36,7 +38,7 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in
 // #define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in_notouch
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_1in
-#define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_76in
+// #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_76in
 // #define LCD_PANEL_ACTIVE   lcd_panel_axs15260_6_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in_round
@@ -52,3 +54,5 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7707_6_9in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701s_4_58in
 // #define LCD_PANEL_ACTIVE   lcd_panel_gc9503_6_36in
+// #define LCD_PANEL_ACTIVE   lcd_panel_hx8279_7_6in
+#define LCD_PANEL_ACTIVE   lcd_panel_ili9881c_7_6in

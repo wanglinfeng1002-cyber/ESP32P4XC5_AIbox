@@ -89,15 +89,15 @@ esp_err_t rotate_key_start(lv_display_t *disp, uint32_t h_res, uint32_t v_res)
     ESP_RETURN_ON_FALSE(!s_task, ESP_ERR_INVALID_STATE, TAG, "按键已启动");
 
     s_disp = disp;
-    // 物理竖屏的面板：0° 就是竖屏；物理横屏的面板反过来。
-    // ⚠️ 只在 0/90 之间切，不用 180/270：屏幕上下装反应该在面板侧解决
-    //    （扫描方向寄存器），别靠叠 180° 软件旋转掩盖。
+    // 保留面板初始方向中的 180° 安装修正；由公共显示流程的 PPA 硬件执行旋转。
+    const lv_display_rotation_t init = lv_display_get_rotation(disp);
+    const int half_turn = init >= LV_DISPLAY_ROTATION_180 ? 2 : 0;
     if (h_res <= v_res) {
-        s_portrait = LV_DISPLAY_ROTATION_0;
-        s_landscape = LV_DISPLAY_ROTATION_90;
+        s_portrait = (lv_display_rotation_t)(LV_DISPLAY_ROTATION_0 + half_turn);
+        s_landscape = (lv_display_rotation_t)(LV_DISPLAY_ROTATION_90 + half_turn);
     } else {
-        s_portrait = LV_DISPLAY_ROTATION_90;
-        s_landscape = LV_DISPLAY_ROTATION_0;
+        s_portrait = (lv_display_rotation_t)(LV_DISPLAY_ROTATION_90 + half_turn);
+        s_landscape = (lv_display_rotation_t)(LV_DISPLAY_ROTATION_0 + half_turn);
     }
 
     const gpio_config_t key_cfg = {
@@ -122,7 +122,6 @@ esp_err_t rotate_key_start(lv_display_t *disp, uint32_t h_res, uint32_t v_res)
         ESP_RETURN_ON_ERROR(ret, TAG, "注册 BOOT 键中断失败");
     }
 
-    const lv_display_rotation_t init = lv_display_get_rotation(disp);
     ESP_LOGI(TAG, "🔘 BOOT 键(GPIO%d)已就绪：按一次切换横竖屏，当前为%s",
              ROTATE_KEY_GPIO, init == s_portrait ? "竖屏" : "横屏");
     return ESP_OK;

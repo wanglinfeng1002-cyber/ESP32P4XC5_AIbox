@@ -2,14 +2,14 @@
 
 ESP32-P4 AIbox 多屏适配工程，编译期选择一块 MIPI-DSI 屏幕，支持触摸、LVGL 界面和 SD 卡 MJPEG 视频播放。
 
-当前默认：**ST7701 2.76 寸，480×480、RGB565、CST826 触摸**。
+当前选中：**GX076-30MB-A1（不带 F）7.6 寸，ILI9881C、800×800、RGB888、2 Lane、无触摸**。使用 `7.5_initial.txt` 的 197 条初始化及 ILI9881C 的 Page1/B7=03；视频配置为 40MHz、约 55.36Hz，已完成构建、COM143 烧录，并由用户确认正常显示 LVGL。屏端反向扫描试验显示异常，已恢复原厂扫描设置，当前 LVGL 通过 P4 PPA 硬件旋转 180°，用户已确认画面正常、方向正确。保留 SD 卡视频优先、无匹配视频回退 LVGL，详见 [接入说明](docs/ili9881c_7_6in.md)。
 
 ## 选择屏幕
 
 修改 [main/lcd_panel_select.h](main/lcd_panel_select.h)，只保留一个生效的选项，然后重新构建：
 
 ```c
-#define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_76in
+#define LCD_PANEL_ACTIVE   lcd_panel_ili9881c_7_6in
 ```
 
 全部屏幕选项见该文件。保留 SD 卡视频优先播放；无匹配视频时，所有屏幕统一启动 LVGL widgets。LVGL 模式下按 BOOT 键（GPIO35）切换横竖屏。
@@ -87,10 +87,10 @@ MIPI-DSI 使用芯片专用 PHY 引脚；DSI PHY 使用 LDO3，SD 卡使用 LDO4
 ## SD 卡视频
 
 - 素材直接放在 SD 卡 `videos/` 目录，分辨率必须与面板物理分辨率一致。
-- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_480x480_30fps.avi`。
+- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_800x800_30fps.avi`。
 - 格式为普通 RIFF AVI、单路 MJPEG 视频、YUVJ420P、无音轨；不支持 OpenDML。上限为 512 MiB、120000 帧、单帧 JPEG 2 MiB。
 - 视频正常播放时循环播放，不启动 LVGL 或触摸；无匹配素材或播放失败时回退 LVGL，不格式化 SD 卡。
-- 素材工具共用 `tools/panel-videos.psd1`，覆盖全部 14 种物理分辨率；旧的 10 项素材报告须重新生成后再批量复制。
+- 素材工具共用 `tools/panel-videos.psd1`，覆盖全部 15 种物理分辨率；旧的 10/14 项素材报告须重新生成后再批量复制。
 - 测试素材生成工具：`tools/generate-panel-test-videos.ps1`；现有素材准备与复制工具：`tools/prepare-ysjf-videos.ps1`、`tools/copy-ysjf-to-sd.ps1`。路径、盘符和 FFmpeg 参数按实际环境设置。
 - 板上 SD 卡的 USB 上传与自动部署见 [存储桥说明](tools/usb_sd_bridge/README.md)。
 
