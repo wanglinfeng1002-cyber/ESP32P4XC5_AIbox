@@ -2,14 +2,14 @@
 
 ESP32-P4 AIbox 多屏适配工程，编译期选择一块 MIPI-DSI 屏幕，支持触摸、LVGL 界面和 SD 卡 MJPEG 视频播放。
 
-当前选中：**GX076-30MB-A1（不带 F）7.6 寸，ILI9881C、800×800、RGB888、2 Lane、无触摸**。使用 `7.5_initial.txt` 的 197 条初始化及 ILI9881C 的 Page1/B7=03；视频配置为 40MHz、约 55.36Hz，已完成构建、COM143 烧录，并由用户确认正常显示 LVGL。屏端反向扫描试验显示异常，已恢复原厂扫描设置，当前 LVGL 通过 P4 PPA 硬件旋转 180°，用户已确认画面正常、方向正确。保留 SD 卡视频优先、无匹配视频回退 LVGL，详见 [接入说明](docs/ili9881c_7_6in.md)。
+本次打包选中 **GX076F-30MB-A1（HX8279-D01）7.6 寸，1200×1200、RGB888、2 Lane、GT911 触摸**，面向 ESP32-P4 v3.x。按用户提供的 `1200x1200 otp(1).txt`（93 条 `0x15` DCS Short Write）与 `Page 0` 的 `0xB8=0x02` 配置，并在复位释放 10ms 后（50ms GOA 窗口内）写入参数，采用 80MHz DPI 时钟、1000Mbps/Lane Burst 同步脉冲视频模式与消隐期保持 HS（`disable_lp=true`），已由用户实机确认显示正常，并挂载 GT911 触摸（1200×1200）。保留 SD 卡视频优先、无匹配视频回退 LVGL。
 
 ## 选择屏幕
 
 修改 [main/lcd_panel_select.h](main/lcd_panel_select.h)，只保留一个生效的选项，然后重新构建：
 
 ```c
-#define LCD_PANEL_ACTIVE   lcd_panel_ili9881c_7_6in
+#define LCD_PANEL_ACTIVE   lcd_panel_hx8279_7_6in
 ```
 
 全部屏幕选项见该文件。保留 SD 卡视频优先播放；无匹配视频时，所有屏幕统一启动 LVGL widgets。LVGL 模式下按 BOOT 键（GPIO35）切换横竖屏。
@@ -62,7 +62,7 @@ cmd /c "`"$idfPath\export.bat`" && idf.py build"
 构建成功后，输入实际串口，按本次构建的 `flash_args` 完整烧录：
 
 ```powershell
-$port = Read-Host '输入实际串口，例如 COM184'
+$port = Read-Host '输入实际串口，例如 COM143'
 cmd /c "`"$idfPath\export.bat`" && cd /d build && python -m esptool --chip esp32p4 --port $port --baud 460800 --before default-reset --after hard-reset write-flash @flash_args"
 cmd /c "`"$idfPath\export.bat`" && idf.py -p $port monitor"
 ```
@@ -87,7 +87,7 @@ MIPI-DSI 使用芯片专用 PHY 引脚；DSI PHY 使用 LDO3，SD 卡使用 LDO4
 ## SD 卡视频
 
 - 素材直接放在 SD 卡 `videos/` 目录，分辨率必须与面板物理分辨率一致。
-- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_800x800_30fps.avi`。
+- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_1200x1200_30fps.avi`。
 - 格式为普通 RIFF AVI、单路 MJPEG 视频、YUVJ420P、无音轨；不支持 OpenDML。上限为 512 MiB、120000 帧、单帧 JPEG 2 MiB。
 - 视频正常播放时循环播放，不启动 LVGL 或触摸；无匹配素材或播放失败时回退 LVGL，不格式化 SD 卡。
 - 素材工具共用 `tools/panel-videos.psd1`，覆盖全部 15 种物理分辨率；旧的 10/14 项素材报告须重新生成后再批量复制。
