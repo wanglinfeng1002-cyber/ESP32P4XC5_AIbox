@@ -1,5 +1,6 @@
 # LVGL 9.5.0 的通用 FreeRTOS 适配把字节数转换成栈元素数，
-# ESP-IDF 5.5 的 xTaskCreate 却直接接收字节数。只替换构建副本，保留组件原文件。
+# ESP-IDF 的 xTaskCreate 却直接接收字节数；同时将纯软件绘制线程栈放入 PSRAM 节省 16KB 内部 SRAM。
+# 只替换构建副本，保留组件原文件。
 idf_component_get_property(xl_lvgl_dir lvgl__lvgl COMPONENT_DIR)
 idf_component_get_property(xl_lvgl_target lvgl__lvgl COMPONENT_LIB)
 set(xl_lvgl_rtos_source "${xl_lvgl_dir}/src/osal/lv_freertos.c")
@@ -11,6 +12,15 @@ if(xl_stack_conversion_pos EQUAL -1)
 endif()
 string(REPLACE "${xl_stack_conversion}" "(configSTACK_DEPTH_TYPE)usStackSize"
        xl_lvgl_rtos_content "${xl_lvgl_rtos_content}")
+if(CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY)
+    set(xl_lvgl_rtos_content "#include \"esp_heap_caps.h\"\n${xl_lvgl_rtos_content}")
+    string(REPLACE "xTaskCreate(" "xTaskCreateWithCaps("
+           xl_lvgl_rtos_content "${xl_lvgl_rtos_content}")
+    string(REPLACE "&pxThread->xTaskHandle);" "&pxThread->xTaskHandle, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);"
+           xl_lvgl_rtos_content "${xl_lvgl_rtos_content}")
+    string(REPLACE "vTaskDelete(pxThread->xTaskHandle);" "vTaskDeleteWithCaps(pxThread->xTaskHandle);"
+           xl_lvgl_rtos_content "${xl_lvgl_rtos_content}")
+endif()
 set(xl_lvgl_rtos_copy "${CMAKE_CURRENT_BINARY_DIR}/lv_freertos_idf.c")
 file(CONFIGURE OUTPUT "${xl_lvgl_rtos_copy}" CONTENT "${xl_lvgl_rtos_content}" @ONLY)
 get_target_property(xl_lvgl_sources ${xl_lvgl_target} SOURCES)

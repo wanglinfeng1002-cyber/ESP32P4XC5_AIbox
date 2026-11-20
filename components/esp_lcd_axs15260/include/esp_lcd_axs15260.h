@@ -73,15 +73,16 @@ extern "C" {
 
 /**
  * @brief 🔧 AXS15260 452x1280 60Hz DPI 面板配置
- * @param px_format 像素格式 (如 LCD_COLOR_PIXEL_FORMAT_RGB888)
+ * @param px_format 像素格式 (如 LCD_COLOR_FMT_RGB888)
  */
 #define AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(px_format)  \
     {                                                       \
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,        \
         .dpi_clock_freq_mhz = AXS15260_DCLK_MHZ,            \
         .virtual_channel = 0,                               \
-        .pixel_format = px_format,                          \
-        .num_fbs = 1,                                       \
+        .in_color_format = px_format,                       \
+        .out_color_format = px_format,                      \
+        .num_fbs = 2,                                       \
         .video_timing = {                                   \
             .h_size = AXS15260_LCD_H_RES,                   \
             .v_size = AXS15260_LCD_V_RES,                   \
@@ -91,9 +92,6 @@ extern "C" {
             .vsync_back_porch = AXS15260_VBP,               \
             .vsync_pulse_width = AXS15260_VSW,              \
             .vsync_front_porch = AXS15260_VFP,              \
-        },                                                  \
-        .flags = {                                          \
-            .use_dma2d = true,                              \
         },                                                  \
     }
 

@@ -15,11 +15,15 @@
 #include <wifi_manager.h>
 
 #include <esp_heap_caps.h>
+#include <driver/ppa.h>
+#include <esp_lcd_mipi_dsi.h>
+#include <esp_lcd_panel_ops.h>
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <ctime>
 #include <cstring>
 #include <cstdio>
@@ -38,6 +42,119 @@ extern "C" {
 #define XL_PREFS_NS "xl_ui"
 
 namespace {
+
+constexpr size_t kPixelBytes = 3;
+constexpr size_t kBufferAlignment = 128;
+static esp_lcd_panel_handle_t s_dpi_panel = nullptr;
+static uint8_t* s_frame_buffers[2] = {};
+static uint8_t s_front_buffer = 0;
+static bool s_retiring[2] = {};
+static uint32_t s_retired_at[2] = {};
+static std::atomic<uint32_t> s_frame_count{0};
+static SemaphoreHandle_t s_frame_done = nullptr;
+static ppa_client_handle_t s_ppa = nullptr;
+static uint32_t s_panel_width = 0;
+static uint32_t s_panel_height = 0;
+
+static bool IRAM_ATTR OnFrameDone(esp_lcd_panel_handle_t,
+                                 esp_lcd_dpi_panel_event_data_t*, void*) {
+    s_frame_count.fetch_add(1, std::memory_order_relaxed);
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(s_frame_done, &woken);
+    return woken == pdTRUE;
+}
+
+static bool WaitForBackBuffer(uint8_t back) {
+    const int64_t started = esp_timer_get_time();
+    // IDF 5.5.5 / 6.1 的 DMA 在帧完成中断中重新挂链，等待两帧后才可复用旧缓冲。
+    while (s_retiring[back] &&
+           uint32_t(s_frame_count.load(std::memory_order_relaxed) - s_retired_at[back]) < 2) {
+        if (esp_timer_get_time() - started >= 250000) {
+            ESP_LOGE(TAG, "显示同步失败：250ms 内未收到足够的帧完成事件");
+            return false;
+        }
+        xSemaphoreTake(s_frame_done, pdMS_TO_TICKS(10));
+    }
+    s_retiring[back] = false;
+    return true;
+}
+
+static void FlushFrame(lv_display_t* display, const lv_area_t*, uint8_t* pixels) {
+    if (!lv_display_flush_is_last(display)) {
+        lv_display_flush_ready(display);
+        return;
+    }
+    const uint8_t back = s_front_buffer ^ 1;
+    if (!WaitForBackBuffer(back)) {
+        lv_display_flush_ready(display);
+        return;
+    }
+
+    ppa_srm_oper_config_t operation = {};
+    operation.in.buffer = pixels;
+    operation.in.pic_w = lv_display_get_buf_active(display)->header.stride / kPixelBytes;
+    operation.in.pic_h = lv_display_get_vertical_resolution(display);
+    operation.in.block_w = lv_display_get_horizontal_resolution(display);
+    operation.in.block_h = operation.in.pic_h;
+    operation.in.srm_cm = PPA_SRM_COLOR_MODE_RGB888;
+    operation.out.buffer = s_frame_buffers[back];
+    operation.out.buffer_size = s_panel_width * s_panel_height * kPixelBytes;
+    operation.out.pic_w = s_panel_width;
+    operation.out.pic_h = s_panel_height;
+    operation.out.srm_cm = PPA_SRM_COLOR_MODE_RGB888;
+    operation.rotation_angle = PPA_SRM_ROTATION_ANGLE_90;
+    operation.scale_x = 1.0f;
+    operation.scale_y = 1.0f;
+    operation.mode = PPA_TRANS_MODE_BLOCKING;
+    esp_err_t ret = ppa_do_scale_rotate_mirror(s_ppa, &operation);
+    if (ret == ESP_OK) {
+        // 与正常演示固件一致。PPA 已写入物理后台缓冲，交给 DPI 只切扫描地址。
+        // IDF 5.5.5 会回写给定行范围的 Cache，因此只提交首行，避免整帧回写。
+        ret = esp_lcd_panel_draw_bitmap(s_dpi_panel, 0, 0, s_panel_width, 1,
+                                       s_frame_buffers[back]);
+    }
+    if (ret == ESP_OK) {
+        s_retired_at[s_front_buffer] = s_frame_count.load(std::memory_order_relaxed);
+        s_retiring[s_front_buffer] = true;
+        s_front_buffer = back;
+    } else {
+        ESP_LOGE(TAG, "显示提交失败：整帧旋转或缓冲切换错误，原因=%s", esp_err_to_name(ret));
+    }
+    lv_display_flush_ready(display);
+}
+
+static lv_display_t* CreateFrameDisplay(esp_lcd_panel_handle_t panel, int width, int height) {
+    s_dpi_panel = panel;
+    s_panel_width = width;
+    s_panel_height = height;
+    ESP_ERROR_CHECK(esp_lcd_dpi_panel_get_frame_buffer(panel, 2,
+                    reinterpret_cast<void**>(&s_frame_buffers[0]),
+                    reinterpret_cast<void**>(&s_frame_buffers[1])));
+    s_frame_done = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(s_frame_done ? ESP_OK : ESP_ERR_NO_MEM);
+    ppa_client_config_t ppa_config = {};
+    ppa_config.oper_type = PPA_OPERATION_SRM;
+    ppa_config.max_pending_trans_num = 1;
+    ESP_ERROR_CHECK(ppa_register_client(&ppa_config, &s_ppa));
+
+    esp_lcd_dpi_panel_event_callbacks_t callbacks = {};
+    callbacks.on_frame_buf_complete = OnFrameDone;
+    ESP_ERROR_CHECK(esp_lcd_dpi_panel_register_event_callbacks(panel, &callbacks, nullptr));
+
+    const size_t buffer_bytes = (size_t(width) * height * kPixelBytes + kBufferAlignment - 1)
+                               & ~(kBufferAlignment - 1);
+    void* buffer = heap_caps_aligned_calloc(kBufferAlignment, 1, buffer_bytes,
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(buffer ? ESP_OK : ESP_ERR_NO_MEM);
+    lv_display_t* display = lv_display_create(width, height);
+    ESP_ERROR_CHECK(display ? ESP_OK : ESP_ERR_NO_MEM);
+    lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB888);
+    lv_display_set_buffers(display, buffer, nullptr, buffer_bytes, LV_DISPLAY_RENDER_MODE_DIRECT);
+    lv_display_set_flush_cb(display, FlushFrame);
+    lv_display_set_rotation(display, LV_DISPLAY_ROTATION_90);
+    ESP_LOGI(TAG, "显示路径：RGB888 整帧旋转、双帧缓冲同步切换（1280x452）");
+    return display;
+}
 
 #if CONFIG_XZ_DISPLAY_DIAGNOSTICS
 // 回调和统计定时器均在持有 port 锁的 LVGL 任务执行。
@@ -248,14 +365,23 @@ void UiTick(lv_timer_t* timer) {
     xz_shell_set_clock(hhmm);
 
     auto& wifi = WifiManager::GetInstance();
-    s_home_notice.SetState(Application::GetInstance().GetDeviceState());
+    const DeviceState app_state = Application::GetInstance().GetDeviceState();
+    s_home_notice.SetState(app_state);
     const auto notice = s_home_notice.Get(wifi.IsConnected(), wifi.IsConfigMode(),
                                           esp_timer_get_time() / 1000);
     flip_clock_set_notice(notice.title.c_str(), notice.detail.c_str());
     static int s_last_level = -1;
+    static int s_rssi_div = 0;
 
-    int level = 0;
-    if (wifi.IsConnected()) {
+    // 降低 C5 ESP-Hosted SDIO RPC 频率：仅首次连网或空闲时每 10 秒查一次 RSSI，
+    // 避免对话/连接期间每 500ms 在 LVGL 任务内同步阻塞等待从片应答。
+    int level = s_last_level > 0 ? s_last_level : 0;
+    if (!wifi.IsConnected()) {
+        level = 0;
+        s_rssi_div = 0;
+    } else if (s_last_level <= 0 ||
+               (app_state == kDeviceStateIdle && ++s_rssi_div >= 20)) {
+        s_rssi_div = 0;
         int rssi = wifi.GetRssi();
         level = rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : 1;
     }
@@ -314,54 +440,23 @@ Axs15260Display::Axs15260Display(esp_lcd_panel_io_handle_t panel_io,
     : LcdDisplay(panel_io, dpi_panel, height, width) {
 
     ESP_LOGI(TAG, "初始化 LVGL");
-    lv_init();
 
     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    // 大屏首帧渲染较重，栈给足；实测 7168 会在复杂界面下溢出
+    // 大屏首帧渲染较重，栈给足；实测 7168 会在复杂界面下溢出。
+    // 保留在内部 SRAM，避免界面回调（如删除提醒写 NVS）触发 PSRAM 栈写 Flash 断言。
     port_cfg.task_stack = 16384;
     port_cfg.task_priority = 5;
     port_cfg.task_max_sleep_ms = 15;
-    lvgl_port_init(&port_cfg);
+    ESP_ERROR_CHECK(lvgl_port_init(&port_cfg));
 
     ESP_LOGI(TAG, "接入 AXS15260 DSI 显示（物理 %dx%d，旋转 90° 后 %dx%d）",
              width, height, height, width);
 
-    const lvgl_port_display_cfg_t disp_cfg = {
-        .io_handle = panel_io,
-        .panel_handle = dpi_panel,
-        // 控制面板走 vendor 包装句柄，swap/mirror 等命令由它下发
-        .control_handle = control_panel,
-        .buffer_size = static_cast<uint32_t>(width * height / 4),
-        .double_buffer = true,
-        .hres = static_cast<uint32_t>(width),
-        .vres = static_cast<uint32_t>(height),
-        .monochrome = false,
-        // 硬件侧不做任何翻转，旋转全交给 LVGL（实际由 PPA 硬件完成）
-        .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
-        // ⚠️ AXS15260 的 DPI 只接受 RGB888，这一项与面板配置必须一致
-        .color_format = LV_COLOR_FORMAT_RGB888,
-        .flags = {
-            .buff_dma = false,     // RGB888 缓冲放 PSRAM，不能用 DMA 能力位
-            .buff_spiram = true,
-            .sw_rotate = true,     // 开 CONFIG_LVGL_PORT_ENABLE_PPA 后由 PPA 硬件旋转
-            .direct_mode = false,
-        },
-    };
-
-    const lvgl_port_display_dsi_cfg_t dsi_cfg = {
-        .flags = { .avoid_tearing = false },
-    };
-
-    display_ = lvgl_port_add_disp_dsi(&disp_cfg, &dsi_cfg);
-    if (display_ == nullptr) {
-        ESP_LOGE(TAG, "lvgl_port_add_disp_dsi 失败");
-        return;
-    }
-
     // ⚠️ 所有 LVGL API 必须在 port 锁内调用，否则与渲染任务竞态命中
     //    lv_inv_area 的 rendering_in_progress 断言导致死锁
     if (lvgl_port_lock(0)) {
-        lv_display_set_rotation(display_, LV_DISPLAY_ROTATION_90);
+        (void)control_panel;
+        display_ = CreateFrameDisplay(dpi_panel, width, height);
 #if CONFIG_XZ_DISPLAY_DIAGNOSTICS
         lv_display_add_event_cb(display_, OnRenderEvent, LV_EVENT_RENDER_START, nullptr);
         lv_display_add_event_cb(display_, OnRenderEvent, LV_EVENT_RENDER_READY, nullptr);
@@ -447,13 +542,22 @@ void Axs15260Display::SetStatus(const char* status) {
     PostUi(UiKind::kStatus, XZ_ROLE_SYSTEM, ShellStateFromDevice(), status);
 }
 
-void Axs15260Display::SetEmotion(const char* emotion) {
+bool Axs15260Display::SetEmotion(const char* emotion) {
+    if (s_ui_queue == nullptr) {
+        return false;
+    }
     PostUi(UiKind::kEmotion, XZ_ROLE_SYSTEM, XZ_SHELL_IDLE,
            emotion != nullptr ? emotion : "neutral");
+    return true;
 }
 
 void Axs15260Display::SetChatMessage(const char* role, const char* content) {
     PostUi(UiKind::kMessage, RoleFromString(role), XZ_SHELL_IDLE, content);
+}
+
+void Axs15260Display::RemoveChatMessage(const char* role, const char* content) {
+    (void)role;
+    (void)content;
 }
 
 void Axs15260Display::ClearChatMessages() {
@@ -478,9 +582,9 @@ void Axs15260Display::ApplyEmotion(const char* name) {
     auto collection = theme != nullptr ? theme->emoji_collection() : nullptr;
     auto image = collection != nullptr ? collection->GetEmojiImage(name) : nullptr;
 
-    // ⚠️ 先停旧的再换图源：控件的 src 指向 LvglGif 内部的 dsc，
-    //    reset 之后不立刻覆盖就成了野指针。下面每条分支都会重新设置图源。
+    // ⚠️ 先把控件切回静态图源再释放旧 Gif，避免控件在释放瞬间短暂持有野指针。
     if (gif_controller_) {
+        xz_shell_set_emotion("neutral");
         gif_controller_->Stop();
         gif_controller_.reset();
     }

@@ -66,7 +66,11 @@ Es8389AudioCodec::Es8389AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     software_aec_reference_enabled_ = input_reference_ && kEnableSoftwareAecReference;
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
-    input_gain_ = 40;
+    // 开启设备端 AEC 时降低模拟麦克风 PGA 增益（40 -> 18，即 36.5dB -> 18.5dB），
+    // 防止扬声器播放期间麦克风 ADC 饱和削顶（实测 21.5dB 在响亮音节仍偶发触顶 32767，
+    // 降至 18.5dB 可留出充足线性余量，保证线性 AEC 与双讲检测不被方波失真破坏）。
+    // 近端人声由 AFE 输出后的 afe_linear_gain 在线性 AEC 之后补足增益。
+    input_gain_ = input_reference_ ? 18.0f : 40.0f;
     pa_pin_ = pa_pin;
     if (software_aec_reference_enabled_) {
         aec_reference_delay_samples_ = input_sample_rate_ * kSoftwareAecReferenceDelayMs / 1000;
@@ -250,11 +254,16 @@ void Es8389AudioCodec::PatchHardwareAecReference(const char* stage) {
         }
     }
 
-    int verify = 0;
+    int verify = 0, reg23 = 0, regf0 = 0, reg72 = 0, reg73 = 0;
     ret = esp_codec_dev_read_reg(input_dev_, kEs8389AdcResetReg, &verify);
+    esp_codec_dev_read_reg(input_dev_, 0x23, &reg23);
+    esp_codec_dev_read_reg(input_dev_, 0xF0, &regf0);
+    esp_codec_dev_read_reg(input_dev_, 0x72, &reg72);
+    esp_codec_dev_read_reg(input_dev_, 0x73, &reg73);
     if (ret == ESP_CODEC_DEV_OK) {
-        ESP_LOGD(TAG, "ES8389 AEC硬件参考%s：0x31 0x%02X -> 0x%02X，已开启DAC2到ADC2回采",
-                 stage != nullptr ? stage : "修正", reg31 & 0xFF, verify & 0xFF);
+        ESP_LOGD(TAG, "ES8389 AEC参考寄存器(%s)：0x31=0x%02X(原0x%02X) 0x23=0x%02X 0xF0=0x%02X 0x72=0x%02X 0x73=0x%02X",
+                 stage != nullptr ? stage : "修正", verify & 0xFF, reg31 & 0xFF,
+                 reg23 & 0xFF, regf0 & 0xFF, reg72 & 0xFF, reg73 & 0xFF);
     } else {
         ESP_LOGW(TAG, "ES8389 AEC硬件参考%s：回读寄存器0x31失败，错误码=%d",
                  stage != nullptr ? stage : "修正", ret);
@@ -286,10 +295,15 @@ void Es8389AudioCodec::EnableInput(bool enable) {
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
         PatchHardwareAecReference("输入打开后");
         if (input_reference_) {
-            // 麦克风通道用麦克风增益；参考通道（DAC2->ADC2 回采）单独设增益，
-            // 否则参考声道沿用驱动默认值，AEC 参考幅度不可控。
+            // 麦克风通道用麦克风增益；参考通道（DAC2->ADC2 回采）断开模拟输入多路选择器（REG0x73=0x00）：
+            // esp_codec_dev 默认把 ADCR 接到 ES8389_ADC_INSEL_R_DIFF_MIC2N2P（含 MIC1P），
+            // 实测会导致 8~10% 的近端人声直接串入 AEC 参考通道，双讲时被 AEC 误当作回声抵消。
+            // 写 0x73=0x00 断开模拟麦串扰，保留 0x31=0x40 数字/内部 DAC2->ADC2 回采，
+            // 并给 ADCR 数字音量 0x28 衰减 5dB（191->181）彻底防止参考通道触顶 32767。
             ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
             ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1), reference_gain_));
+            esp_codec_dev_write_reg(input_dev_, 0x73, 0x00);
+            esp_codec_dev_write_reg(input_dev_, 0x28, 181);
         } else {
             ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(input_dev_, input_gain_));
         }

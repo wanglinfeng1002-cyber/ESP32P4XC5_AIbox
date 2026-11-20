@@ -5,8 +5,8 @@
 // 它按 RGB565 + 内部 RAM 小缓冲配置，而 AXS15260 的 DPI 只吃 RGB888
 // （bits_per_pixel=24），且 452x1280 的整屏缓冲必须放 PSRAM。这里沿用本板已实测
 // 可用的一组参数（见 6.2in-desk-setup 分支的 axs15260_6_2in_lcd.c）：
-//   RGB888 / PSRAM 双缓冲各 ¼ 屏 / sw_rotate + PPA 硬件旋转 90° / 不用 avoid_tearing
-// ⚠️ 软件旋转下不能直接拿 DPI framebuffer 配 avoid_tearing——行宽变化会越界花屏。
+//   RGB888 / LVGL DIRECT 整屏逻辑缓冲 / PPA 旋转 90° 写后台物理帧缓冲。
+// 通过 DPI 帧完成事件确认旧缓冲退出扫描，再复用它；逻辑和物理缓冲分别分配。
 //
 // 二、为什么要重写 SetupUI 一系列虚函数
 // 本板界面不是 xiaozhi 默认的「状态栏 + 表情 + 字幕」，而是 XL 桌搭那套
@@ -26,8 +26,9 @@ public:
     // ── XL 界面接管的基类入口（全部在 LVGL 锁内改控件）──
     virtual void SetupUI() override;
     virtual void SetStatus(const char* status) override;
-    virtual void SetEmotion(const char* emotion) override;
+    virtual bool SetEmotion(const char* emotion) override;
     virtual void SetChatMessage(const char* role, const char* content) override;
+    virtual void RemoveChatMessage(const char* role, const char* content) override;
     virtual void ClearChatMessages() override;
     virtual void ShowNotification(const char* notification, int duration_ms = 3000) override;
     virtual void ShowNotification(const std::string& notification, int duration_ms = 3000) override;

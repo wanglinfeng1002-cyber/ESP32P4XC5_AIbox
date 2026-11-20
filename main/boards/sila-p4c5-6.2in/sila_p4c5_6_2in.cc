@@ -16,6 +16,13 @@
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_ldo_regulator.h"
+#include "esp_idf_version.h"
+#include "hal/axi_icm_ll.h"
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
+#include "hal/mipi_dsi_hal.h"
+#include "hal/mipi_dsi_ll.h"
+#endif
+#include <wifi_manager.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_lvgl_port.h>
@@ -62,6 +69,11 @@ private:
     void InitializeDisplay() {
         ESP_LOGI(TAG, "初始化 AXS15260D MIPI 屏（452x1280 RGB888）");
 
+        // 提高 DSI DW-GDMA 在 AXI 总线上的读写优先级，防止双线程 LVGL/PPA/SDIO 抢占 PSRAM 带宽
+        axi_icm_ll_set_dw_gdma_qos_arbiter_prio(0, 15, 15);
+        axi_icm_ll_set_dw_gdma_qos_arbiter_prio(1, 15, 15);
+        ESP_LOGI(TAG, "已提升 DSI DW-GDMA AXI QoS 优先级（15/15）");
+
         // 背光先关，等首帧刷出来再开，避免开机白屏
         gpio_config_t bl_cfg = {
             .pin_bit_mask = 1ULL << DISPLAY_BACKLIGHT_PIN,
@@ -79,6 +91,8 @@ private:
             .voltage_mv = LCD_MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV,
         };
         ESP_ERROR_CHECK(esp_ldo_acquire_channel(&ldo_cfg, &phy_ldo));
+        // 等待内部 LDO 电压稳定后再复位面板与启动 PHY（对齐 IDF 6.1 稳定延时）
+        vTaskDelay(pdMS_TO_TICKS(1));
 
         // AXS15260 上电时序：复位低 10ms → 高 170ms。该脚同时复位面板内置触摸。
         gpio_config_t rst_cfg = {
@@ -98,6 +112,24 @@ private:
         esp_lcd_dsi_bus_config_t bus_config = AXS15260_PANEL_BUS_DSI_2CH_CONFIG();
         ESP_ERROR_CHECK(esp_lcd_new_dsi_bus(&bus_config, &dsi_bus));
 
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
+        // ⚠️ IDF 5.5.x 适配：mipi_dsi_hal_configure_phy_pll 未配置 PHY 寄存器 0x22，
+        //    1000Mbps 档位缺少 1~1.5Gbps 模拟电路使能会导致行首/行尾（横屏上下边）出现梳状条纹。
+        //    依据 IDF 6.1 components/esp_hal_lcd/mipi_dsi_hal.c，补写 0x22 并确认 PLL 锁定。
+        {
+            mipi_dsi_hal_context_t phy_hal = {};
+            phy_hal.host = MIPI_DSI_LL_GET_HOST(bus_config.bus_id);
+            const uint8_t phy_reg22 = (bus_config.lane_bit_rate_mbps >= 1000.0f) ? 0x88 : 0x80;
+            mipi_dsi_hal_phy_write_register(&phy_hal, 0x22, phy_reg22);
+            vTaskDelay(pdMS_TO_TICKS(1));
+            while (!mipi_dsi_phy_ll_is_pll_locked(phy_hal.host)) {
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+            ESP_LOGI(TAG, "已补写 MIPI D-PHY 寄存器 0x22=0x%02X（%.0fMbps 模拟电路支持）",
+                     phy_reg22, bus_config.lane_bit_rate_mbps);
+        }
+#endif
+
         esp_lcd_panel_io_handle_t panel_io = nullptr;
         esp_lcd_dbi_io_config_t dbi_config = AXS15260_PANEL_IO_DBI_CONFIG();
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_config, &panel_io));
@@ -108,7 +140,9 @@ private:
             .virtual_channel = 0,
             .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
             .dpi_clock_freq_mhz = AXS15260_DCLK_MHZ,
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
             .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB888,
+#endif
             .in_color_format = LCD_COLOR_FMT_RGB888,
             .out_color_format = LCD_COLOR_FMT_RGB888,
             .num_fbs = 2,
@@ -122,7 +156,10 @@ private:
                 .vsync_back_porch = AXS15260_VBP,
                 .vsync_front_porch = AXS15260_VFP,
             },
-            .flags = { .use_dma2d = true },
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
+            // PPA 直接写入 DPI 后台整帧，使用帧完成回调换缓冲（适配 IDF 5.5.5）。
+            .flags = { .use_dma2d = false },
+#endif
         };
 
         axs15260_vendor_config_t vendor_config = {
@@ -133,15 +170,24 @@ private:
             },
             .flags = { .use_mipi_interface = 1 },
         };
-        esp_lcd_panel_dev_config_t lcd_dev_config = {
-            .reset_gpio_num = PIN_NUM_LCD_RST,
-            .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
-            .bits_per_pixel = 24,
-            .vendor_config = &vendor_config,
-        };
+        esp_lcd_panel_dev_config_t lcd_dev_config = {};
+        lcd_dev_config.reset_gpio_num = PIN_NUM_LCD_RST;
+        lcd_dev_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
+        lcd_dev_config.bits_per_pixel = 24;
+        lcd_dev_config.vendor_config = &vendor_config;
         esp_lcd_panel_handle_t panel = nullptr;
         ESP_ERROR_CHECK(esp_lcd_new_panel_axs15260(panel_io, &lcd_dev_config, &panel));
         ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
+        // ⚠️ IDF 5.5.x 的 esp_lcd_panel_dpi.c 将 underrun_discard_count 误设为 h_size(452)，
+        //    会屏蔽第 452~1279 行的欠载中断；修正为整帧 vtotal，便于完整观测 PSRAM 带宽欠载。
+        {
+            auto* bridge = MIPI_DSI_LL_GET_BRG(bus_config.bus_id);
+            const uint32_t vtotal = AXS15260_VSW + AXS15260_VBP + AXS15260_LCD_V_RES + AXS15260_VFP;
+            mipi_dsi_brg_ll_set_underrun_discard_count(bridge, vtotal);
+            mipi_dsi_brg_ll_update_dpi_config(bridge);
+        }
+#endif
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
 
         // ⚠️ lvgl_port_add_disp_dsi 需要真正的 DPI 面板句柄来注册传输完成回调；
@@ -272,6 +318,24 @@ public:
         static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
         return &backlight;
     }
+
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        (void)level;
+        // 本板为 USB-C 供电桌搭设备，保持 C5 Wi-Fi 性能模式（WIFI_PS_NONE），
+        // 避免空闲/对话状态切换反复下发 SDIO RPC 开关省电，防止高负载下 RPC 超时触发重启。
+        auto& wifi = WifiManager::GetInstance();
+        if (!wifi.IsConnected()) {
+            wifi_perf_ps_applied_ = false;
+            return;
+        }
+        if (!wifi_perf_ps_applied_) {
+            WifiBoard::SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            wifi_perf_ps_applied_ = true;
+        }
+    }
+
+private:
+    bool wifi_perf_ps_applied_ = false;
 };
 
 DECLARE_BOARD(SilaP4C5_6_2inBoard);

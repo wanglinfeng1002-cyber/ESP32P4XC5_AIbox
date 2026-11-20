@@ -2,7 +2,8 @@
 
 #include <cassert>
 #include <cstring>
-#include <sstream>
+#include <string_view>
+#include <vector>
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -20,14 +21,18 @@ static constexpr bool kUseAfeForVoiceProcessing = true;
 static constexpr bool kUseAfeForVoiceProcessing = false;
 #endif
 
-AfeAudioEngine::AfeAudioEngine() {
-    event_group_ = xEventGroupCreate();
-}
+AfeAudioEngine::AfeAudioEngine() { event_group_ = xEventGroupCreate(); }
 
 AfeAudioEngine::~AfeAudioEngine() {
     custom_wake_word_.reset();
     if (afe_data_ != nullptr) {
         afe_iface_->destroy(afe_data_);
+    }
+    if (processing_task_stack_ != nullptr) {
+        heap_caps_free(processing_task_stack_);
+    }
+    if (processing_task_buffer_ != nullptr) {
+        heap_caps_free(processing_task_buffer_);
     }
     if (wake_word_encode_task_stack_ != nullptr) {
         heap_caps_free(wake_word_encode_task_stack_);
@@ -43,8 +48,10 @@ AfeAudioEngine::~AfeAudioEngine() {
     }
 }
 
-bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) {
-    if (afe_data_ != nullptr || (codec_ != nullptr && !kUseAfeForVoiceProcessing && wake_detector_ == WakeDetector::kNone)) {
+bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+                                srmodel_list_t* models_list) {
+    if (afe_data_ != nullptr || (codec_ != nullptr && !kUseAfeForVoiceProcessing &&
+                                 wake_detector_ == WakeDetector::kNone)) {
         return true;
     }
     if (codec == nullptr) {
@@ -92,14 +99,6 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
         }
     } else if (wakenet_model_name != nullptr) {
         wake_detector_ = WakeDetector::kWakeNet;
-        auto words = esp_srmodel_get_wake_words(models_, wakenet_model_name);
-        if (words != nullptr) {
-            std::stringstream stream(words);
-            std::string word;
-            while (std::getline(stream, word, ';')) {
-                wake_words_.push_back(word);
-            }
-        }
 #if CONFIG_SEND_WAKE_WORD_DATA
         if (!wake_word_audio_cache_.Initialize(16000 * 2)) {
             ESP_LOGW(TAG, "Wake-word audio upload disabled: PSRAM cache allocation failed");
@@ -122,22 +121,21 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
         input_format.push_back('R');
     }
 
-    char* vad_model_name = models_ == nullptr
-        ? nullptr
-        : esp_srmodel_filter(models_, ESP_VADN_PREFIX, nullptr);
-    afe_config_t* afe_config = afe_config_init(
-        input_format.c_str(), models_, AFE_TYPE_VC, AFE_MODE_HIGH_PERF);
+    char* vad_model_name =
+        models_ == nullptr ? nullptr : esp_srmodel_filter(models_, ESP_VADN_PREFIX, nullptr);
+    afe_config_t* afe_config =
+        afe_config_init(input_format.c_str(), models_, AFE_TYPE_FD, AFE_MODE_LOW_COST);
     if (afe_config == nullptr) {
         ESP_LOGE(TAG, "Failed to create AFE configuration");
         return false;
     }
 
     afe_config->aec_init = codec_->input_reference();
-    afe_config->aec_mode = AEC_MODE_VOIP_HIGH_PERF;
-    // ⚠️ 不用上游的 VERYAGGR：本板 ES8389 的参考通道（DAC2->ADC2 电回采）会渗入
-    //    约 2% 的麦克风信号（实测 mic峰值 4724 时 ref峰值 109，且比例稳定）。
-    //    NLP 开到最激进时，AEC 会把这部分相关分量当成回声，连近端人声一起压掉：
-    //    实测 AFE 输出比麦克风输入小 4~12 倍，WakeNet 根本触发不了。
+    // 配合 ES8389 模拟 PGA 18.5dB（零削顶）+ REG0x28=181（参考零削顶）+ REG0x73=0x00（零近端串扰）
+    // 以及对话期全程常开 AEC（无句间冷启动首帧漏波）：
+    // 保持 ESP-SR 默认 aec_filter_length=4（实测改为 6 会触发 FD_HIGH_PERF 滤波器发散并永久锁死 32767），
+    // 采用 NORMAL 档 NLP 避免双讲近端人声被过度压制导致无法打断。
+    afe_config->aec_mode = AEC_MODE_FD_HIGH_PERF;
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_NORMAL;
     afe_config->ns_init = false;
     afe_config->vad_init = kUseAfeForVoiceProcessing;
@@ -147,12 +145,56 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
         afe_config->vad_model_name = vad_model_name;
     }
     afe_config->wakenet_init = wake_detector_ == WakeDetector::kWakeNet;
-    afe_config->wakenet_model_name = wake_detector_ == WakeDetector::kWakeNet
-        ? wakenet_model_name
-        : nullptr;
+    afe_config->wakenet_model_name = nullptr;
+    afe_config->wakenet_model_name_2 = nullptr;
+    if (wake_detector_ == WakeDetector::kWakeNet && models_ != nullptr) {
+        std::vector<char*> wakenet_models;
+        for (int i = 0; i < models_->num; ++i) {
+            char* name = models_->model_name[i];
+            if (name != nullptr && strncmp(name, ESP_WN_PREFIX, strlen(ESP_WN_PREFIX)) == 0) {
+                wakenet_models.push_back(name);
+            }
+        }
+        if (!wakenet_models.empty()) {
+            afe_config->wakenet_model_name = wakenet_models[0];
+        }
+        if (wakenet_models.size() > 1) {
+            afe_config->wakenet_model_name_2 = wakenet_models[1];
+        }
+        // Only the two models selected above are active in the AFE.
+        wake_words_.clear();
+        for (auto name : {afe_config->wakenet_model_name, afe_config->wakenet_model_name_2}) {
+            if (name == nullptr) {
+                continue;
+            }
+            auto words = esp_srmodel_get_wake_words(models_, name);
+            if (words == nullptr) {
+                continue;
+            }
+            std::string_view remaining(words);
+            while (!remaining.empty()) {
+                const auto end = remaining.find(';');
+                const auto word = remaining.substr(0, end);
+                if (!word.empty()) {
+                    wake_words_.emplace_back(word);
+                }
+                if (end == std::string_view::npos) {
+                    break;
+                }
+                remaining.remove_prefix(end + 1);
+            }
+        }
+    }
     afe_config->agc_init = false;
+    // 前端模拟 PGA 设为 18.5dB 保证播报零削顶，在 AEC 线性抵消之后给 3.5 倍（+10.9dB）数字增益，
+    // 补足正常/轻声近端人声电平，同时配合 NLP_AGGR 使残余回声远低于服务端 VAD 阈值。
+    afe_config->afe_linear_gain = codec_->input_reference() ? 3.5f : 1.0f;
     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
 
+    ESP_LOGI(TAG, "Before AFE create: free=%u min=%u largest=%u",
+             heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     afe_iface_ = esp_afe_handle_from_config(afe_config);
     if (afe_iface_ != nullptr) {
         afe_data_ = afe_iface_->create_from_config(afe_config);
@@ -174,13 +216,34 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
     }
     afe_iface_->print_pipeline(afe_data_);
 
-    BaseType_t task_created = xTaskCreate([](void* arg) {
-        auto* engine = static_cast<AfeAudioEngine*>(arg);
-        engine->ProcessingTask();
-        vTaskDelete(nullptr);
-    }, "audio_afe", 4096, this, 3, &processing_task_);
-    if (task_created != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create AFE processing task");
+    if (processing_task_stack_ == nullptr) {
+        processing_task_stack_ = static_cast<StackType_t*>(
+            heap_caps_malloc(kProcessingTaskStackSize, MALLOC_CAP_SPIRAM));
+    }
+    if (processing_task_buffer_ == nullptr) {
+        processing_task_buffer_ =
+            static_cast<StaticTask_t*>(heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL));
+    }
+    if (processing_task_stack_ == nullptr || processing_task_buffer_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to allocate AFE processing task memory");
+        afe_iface_->destroy(afe_data_);
+        afe_data_ = nullptr;
+        afe_iface_ = nullptr;
+        return false;
+    }
+
+    processing_task_ = xTaskCreateStatic(
+        [](void* arg) {
+            auto* engine = static_cast<AfeAudioEngine*>(arg);
+            engine->ProcessingTask();
+            vTaskDelete(nullptr);
+        },
+        "audio_afe", kProcessingTaskStackSize, this, 3, processing_task_stack_,
+        processing_task_buffer_);
+    if (processing_task_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create AFE processing task, internal free=%u largest=%u",
+                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         afe_iface_->destroy(afe_data_);
         afe_data_ = nullptr;
         afe_iface_ = nullptr;
@@ -188,10 +251,14 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
     }
 
     const char* detector = wake_detector_ == WakeDetector::kWakeNet
-        ? "WakeNet"
-        : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
-    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d",
-        detector, afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
+                               ? "WakeNet"
+                               : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
+    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
+             afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
+    ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
+             heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     return true;
 }
 
@@ -288,16 +355,18 @@ void AfeAudioEngine::EnableDeviceAec(bool enable) {
 
 void AfeAudioEngine::SetPlaybackActive(bool active) {
     const int64_t now = esp_timer_get_time();
-    // 留 300 ms 覆盖 I2S 排空和扬声器尾音；此值是待实机调校的保守软件窗口。
-    if (active) playback_tail_until_us_ = now + 300000;
+    // 留 250 ms 覆盖 I2S DMA 排空（~90ms）与短尾音，打断停播后尽快释放 AEC 保持近端人声清晰。
+    if (active) playback_tail_until_us_ = now + 250000;
     const bool reference_active = active || now < playback_tail_until_us_;
     if (playback_reference_active_.exchange(reference_active) != reference_active) {
         UpdateAecState();
     }
 }
 
-bool AfeAudioEngine::HasWakeWord() const {
-    return wake_detector_ != WakeDetector::kNone;
+bool AfeAudioEngine::HasWakeWord() const { return wake_detector_ != WakeDetector::kNone; }
+
+std::vector<std::string> AfeAudioEngine::GetWakeWords() const {
+    return custom_wake_word_ ? custom_wake_word_->GetWakeWords() : wake_words_;
 }
 
 bool AfeAudioEngine::IsWakeWordDetectionEnabled() const {
@@ -305,14 +374,16 @@ bool AfeAudioEngine::IsWakeWordDetectionEnabled() const {
 }
 
 bool AfeAudioEngine::IsVoiceProcessingEnabled() const {
-    return event_group_ != nullptr && (xEventGroupGetBits(event_group_) & kVoiceProcessingEnabled) != 0;
+    return event_group_ != nullptr &&
+           (xEventGroupGetBits(event_group_) & kVoiceProcessingEnabled) != 0;
 }
 
 size_t AfeAudioEngine::GetFeedSize() const {
     return afe_data_ == nullptr ? frame_samples_ : afe_iface_->get_feed_chunksize(afe_data_);
 }
 
-void AfeAudioEngine::OnWakeWordDetected(std::function<void(const std::string& wake_word)> callback) {
+void AfeAudioEngine::OnWakeWordDetected(
+    std::function<void(const std::string& wake_word)> callback) {
     wake_word_detected_callback_ = std::move(callback);
 }
 
@@ -326,9 +397,9 @@ void AfeAudioEngine::OnVadStateChange(std::function<void(bool speaking)> callbac
 
 void AfeAudioEngine::UpdateActiveState() {
     EventBits_t bits = xEventGroupGetBits(event_group_);
-    const bool afe_active = afe_data_ != nullptr &&
-        ((bits & kWakeWordEnabled) ||
-         (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)));
+    const bool afe_active =
+        afe_data_ != nullptr && ((bits & kWakeWordEnabled) ||
+                                 (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)));
     if (afe_active) {
         xEventGroupSetBits(event_group_, kAfeActive);
     } else {
@@ -373,10 +444,12 @@ void AfeAudioEngine::ApplyAfeControls() {
         }
     }
     if (codec_->input_reference()) {
-        // ES8389 待机参考通道可能包含近端串扰；没有播放时不应仅因开启唤醒就开启 AEC。
-        const bool enable_aec = playback_reference_active_.load() &&
-            ((bits & kWakeWordEnabled) ||
-             (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled)));
+        // ES8389 已写 REG0x73=0x00 彻底断开 ADCR 模拟麦串扰（静音时 ref峰值=1），
+        // 对话录音期间全程保持 AEC 开启，避免每句话反复 enable/disable_aec 导致首帧未过 AEC
+        // 与滤波器冷启动漏回声；仅待机唤醒期间按播放门控启停 AEC。
+        const bool enable_aec =
+            (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled)) ||
+            (playback_reference_active_.load() && (bits & kWakeWordEnabled));
         if (enable_aec != applied_aec_) {
             int ret = enable_aec ? afe_iface_->enable_aec(afe_data_) : afe_iface_->disable_aec(afe_data_);
             if (ret < 0) {
@@ -473,8 +546,7 @@ void AfeAudioEngine::ProcessingTask() {
 
 void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
     if (wake_detector_ == WakeDetector::kMultiNet) {
-        custom_wake_word_->FeedMono(
-            result->data, result->data_size / sizeof(int16_t));
+        custom_wake_word_->FeedMono(result->data, result->data_size / sizeof(int16_t));
         return;
     }
 
@@ -526,8 +598,8 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
             output_buffer_.clear();
             output_buffer_.reserve(frame_samples_);
         } else {
-            output_callback_(std::vector<int16_t>(
-                output_buffer_.begin(), output_buffer_.begin() + frame_samples_));
+            output_callback_(std::vector<int16_t>(output_buffer_.begin(),
+                                                  output_buffer_.begin() + frame_samples_));
             output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
         }
     }
@@ -549,8 +621,8 @@ void AfeAudioEngine::OutputRawAudio(const std::vector<int16_t>& data) {
         }
     }
     while (output_buffer_.size() >= static_cast<size_t>(frame_samples_)) {
-        output_callback_(std::vector<int16_t>(
-            output_buffer_.begin(), output_buffer_.begin() + frame_samples_));
+        output_callback_(
+            std::vector<int16_t>(output_buffer_.begin(), output_buffer_.begin() + frame_samples_));
         output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
     }
 }
@@ -567,81 +639,83 @@ void AfeAudioEngine::EncodeWakeWordData() {
     const size_t stack_size = 4096 * 6;
     wake_word_opus_.clear();
     if (wake_word_encode_task_stack_ == nullptr) {
-        wake_word_encode_task_stack_ = static_cast<StackType_t*>(
-            heap_caps_malloc(stack_size, MALLOC_CAP_SPIRAM));
+        wake_word_encode_task_stack_ =
+            static_cast<StackType_t*>(heap_caps_malloc(stack_size, MALLOC_CAP_SPIRAM));
         assert(wake_word_encode_task_stack_ != nullptr);
     }
     if (wake_word_encode_task_buffer_ == nullptr) {
-        wake_word_encode_task_buffer_ = static_cast<StaticTask_t*>(
-            heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL));
+        wake_word_encode_task_buffer_ =
+            static_cast<StaticTask_t*>(heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL));
         assert(wake_word_encode_task_buffer_ != nullptr);
     }
 
-    wake_word_encode_task_ = xTaskCreateStatic([](void* arg) {
-        auto* engine = static_cast<AfeAudioEngine*>(arg);
-        auto start_time = esp_timer_get_time();
-        esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
-        void* encoder_handle = nullptr;
-        auto ret = esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t), &encoder_handle);
-        if (encoder_handle == nullptr) {
-            ESP_LOGE(TAG, "Failed to create wake-word encoder: %d", ret);
+    wake_word_encode_task_ = xTaskCreateStatic(
+        [](void* arg) {
+            auto* engine = static_cast<AfeAudioEngine*>(arg);
+            auto start_time = esp_timer_get_time();
+            esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
+            void* encoder_handle = nullptr;
+            auto ret =
+                esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t), &encoder_handle);
+            if (encoder_handle == nullptr) {
+                ESP_LOGE(TAG, "Failed to create wake-word encoder: %d", ret);
+                engine->wake_word_audio_cache_.Clear();
+                {
+                    std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
+                    engine->wake_word_opus_.emplace_back();
+                    engine->wake_word_cv_.notify_all();
+                }
+                vTaskDelete(nullptr);
+                return;
+            }
+
+            int frame_size = 0;
+            int outbuf_size = 0;
+            esp_opus_enc_get_frame_size(encoder_handle, &frame_size, &outbuf_size);
+            frame_size /= sizeof(int16_t);
+            int packets = 0;
+            std::vector<int16_t> input(frame_size);
+            esp_audio_enc_in_frame_t in = {};
+            esp_audio_enc_out_frame_t out = {};
+
+            const size_t cached_samples = engine->wake_word_audio_cache_.Size();
+            for (size_t offset = 0; offset + static_cast<size_t>(frame_size) <= cached_samples;
+                 offset += frame_size) {
+                if (engine->wake_word_audio_cache_.Read(offset, input.data(), frame_size) !=
+                    static_cast<size_t>(frame_size)) {
+                    break;
+                }
+                std::vector<uint8_t> opus_buf(outbuf_size);
+                in.buffer = reinterpret_cast<uint8_t*>(input.data());
+                in.len = frame_size * sizeof(int16_t);
+                out.buffer = opus_buf.data();
+                out.len = outbuf_size;
+                out.encoded_bytes = 0;
+                ret = esp_opus_enc_process(encoder_handle, &in, &out);
+                if (ret == ESP_AUDIO_ERR_OK) {
+                    std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
+                    engine->wake_word_opus_.emplace_back(opus_buf.data(),
+                                                         opus_buf.data() + out.encoded_bytes);
+                    engine->wake_word_cv_.notify_all();
+                    ++packets;
+                } else {
+                    ESP_LOGE(TAG, "Failed to encode wake-word audio: %d", ret);
+                }
+            }
+
             engine->wake_word_audio_cache_.Clear();
+            esp_opus_enc_close(encoder_handle);
+            ESP_LOGI(TAG, "Encoded wake word into %d packets in %ld ms", packets,
+                     static_cast<long>((esp_timer_get_time() - start_time) / 1000));
             {
                 std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
                 engine->wake_word_opus_.emplace_back();
                 engine->wake_word_cv_.notify_all();
             }
             vTaskDelete(nullptr);
-            return;
-        }
-
-        int frame_size = 0;
-        int outbuf_size = 0;
-        esp_opus_enc_get_frame_size(encoder_handle, &frame_size, &outbuf_size);
-        frame_size /= sizeof(int16_t);
-        int packets = 0;
-        std::vector<int16_t> input(frame_size);
-        esp_audio_enc_in_frame_t in = {};
-        esp_audio_enc_out_frame_t out = {};
-
-        const size_t cached_samples = engine->wake_word_audio_cache_.Size();
-        for (size_t offset = 0;
-             offset + static_cast<size_t>(frame_size) <= cached_samples;
-             offset += frame_size) {
-            if (engine->wake_word_audio_cache_.Read(
-                    offset, input.data(), frame_size) != static_cast<size_t>(frame_size)) {
-                break;
-            }
-            std::vector<uint8_t> opus_buf(outbuf_size);
-            in.buffer = reinterpret_cast<uint8_t*>(input.data());
-            in.len = frame_size * sizeof(int16_t);
-            out.buffer = opus_buf.data();
-            out.len = outbuf_size;
-            out.encoded_bytes = 0;
-            ret = esp_opus_enc_process(encoder_handle, &in, &out);
-            if (ret == ESP_AUDIO_ERR_OK) {
-                std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
-                engine->wake_word_opus_.emplace_back(
-                    opus_buf.data(), opus_buf.data() + out.encoded_bytes);
-                engine->wake_word_cv_.notify_all();
-                ++packets;
-            } else {
-                ESP_LOGE(TAG, "Failed to encode wake-word audio: %d", ret);
-            }
-        }
-
-        engine->wake_word_audio_cache_.Clear();
-        esp_opus_enc_close(encoder_handle);
-        ESP_LOGI(TAG, "Encoded wake word into %d packets in %ld ms", packets,
-            static_cast<long>((esp_timer_get_time() - start_time) / 1000));
-        {
-            std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
-            engine->wake_word_opus_.emplace_back();
-            engine->wake_word_cv_.notify_all();
-        }
-        vTaskDelete(nullptr);
-    }, "encode_wake_word", stack_size, this, 2,
-        wake_word_encode_task_stack_, wake_word_encode_task_buffer_);
+        },
+        "encode_wake_word", stack_size, this, 2, wake_word_encode_task_stack_,
+        wake_word_encode_task_buffer_);
 }
 
 bool AfeAudioEngine::GetWakeWordOpus(std::vector<uint8_t>& opus) {

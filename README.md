@@ -1,17 +1,24 @@
 # ESP32-P4/C5 AIbox
 
-当前分支 `6.2in-desk-setup` 使用小智 2.4.2，目标板为 `sila-p4c5-6.2in`：
-ESP32-P4、ESP32-C5 ESP-Hosted Wi-Fi、AXS15260D 6.2 寸屏及 ES8389 音频。
+当前分支 `6.2in-desk-setup` 已升级至小智 **2.6.0** 并迁移至 **ESP-IDF v6.1**，目标板为 `sila-p4c5-6.2in`：
+ESP32-P4、ESP32-C5 ESP-Hosted Wi-Fi（2.12.9）、AXS15260D 6.2 寸屏及 ES8389 音频。
 入口为 `main/main.cc` 和 `main/application.cc`，板级实现在 `main/boards/sila-p4c5-6.2in/`。
 
-默认唤醒词为“你好小智”。主界面保留 XL 时钟、月历及对话布局，界面说明见 [界面文档](main/ui/README.md)。
+默认唤醒词为“你好小智”（`CONFIG_USE_AFE_WAKE_WORD=y` + `wn9_nihaoxiaozhi_tts`）。主界面保留 XL 时钟、月历及对话布局，界面说明见 [界面文档](main/ui/README.md)。
 
 已移除原天气、万年历 MQTT 服务和黄历 HTTP 查询，包括联网启动、定时刷新及黄历弹窗。
 日期、星期和月历由系统时间在本地计算，联网校时继续使用 SNTP；天气栏和农历、宜忌内容不再显示。
 
-当前使用触摸打断：设备端和服务端 AEC 均关闭，回答期间停止录音上传和唤醒词检测。
+当前默认采用触摸打断模式（`CONFIG_TOUCH_ONLY_INTERRUPTION=y`，关闭设备端/服务端 AEC）：ES8389 仅采集单声道麦克风（满档 `+36.5 dB` PGA 增益，无回放参考通道），回答期间关闭语音检测以彻底避免大音量播报/放歌自打断；若需在代码层切换为设备端 AEC，驱动仍保留经实测的 ES8389 硬件防削顶（`18.5 dB` PGA + `REG0x28=181`）、`REG0x73=0x00` 断开 ADCR 模拟麦串扰与 `FD_HIGH_PERF` 对话常开 AEC 支持。
+显示采用 RGB888 整屏逻辑缓冲，PPA 将整帧旋转到 DPI 后台帧缓冲，再同步切换扫描地址。等待两次帧完成事件后复用旧缓冲；在 **ESP-IDF v6.1** 上原生支持 MIPI D-PHY `0x22=0x88`（1~1.5Gbps 模拟电路支持）与整帧 `vtotal` 欠载中断，板级初始化同时保持 DW-GDMA AXI QoS 15/15 优先级与 LDO 稳定延时（并保留 `< 6.0.0` 条件编译兼容）。触摸、配网页和时钟共用此路径。
 在对话页短点表情区、聊天区或状态栏，会清除剩余播报并进入聆听；聆听和连接期间点击不重复触发。
 “首页”按钮仍用于返回时钟页。待机时保留“你好小智”唤醒。
+
+## 内部 SRAM 与 Wi-Fi 稳定性优化（v2.6.0 + IDF 6.1）
+
+- **LVGL PSRAM TLSF 内存池**：启用 `CONFIG_LV_USE_BUILTIN_MALLOC=y` 与 `CONFIG_LV_MEM_SIZE_KILOBYTES=4096`，并在 `main/CMakeLists.txt` 为 ESP32-P4 注入 `LV_MEM_POOL_INCLUDE="lvgl_psram_pool.h"`，将 LVGL 控件、样式、字体和动态表情分配全部迁出内部 SRAM。
+- **PSRAM 内部堆阈值、大栈外迁与保留值**：`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024`、`CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=102400`、`CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y`，并将 `opus_codec`（24KB）、`audio_afe`（8KB）与 2 个 LVGL 绘制线程（2×12KB）任务栈迁入 PSRAM；`taskLVGL`（16KB）保留在内部 SRAM 避免界面 NVS 回调触发写 Flash 断言，`audio_output` 扩至 6KB，关闭 C++ 异常/RTTI（`CONFIG_COMPILER_CXX_EXCEPTIONS=n`），同时开启开机复位原因打印与 `PANIC_REBOOT_DELAY_SECONDS=2`。内部 SRAM 稳定保持在 **130~155+ KB**，彻底消除 `H_SDIO_DRV: mempool OOM`。
+- **ESP-Hosted SDIO RPC 稳定性**：USB-C 桌搭设备重写 `SetPowerSaveLevel` 固定保持 `WIFI_PS_NONE`（`PERFORMANCE`），避免空闲/对话切换反复下发 `Req_WifiSetPs`；UI 定时器内的 `wifi.GetRssi()` 由每 500ms 改为仅首次连网或空闲时每 10 秒轮询一次，消除语音会话期间的 SDIO RPC 阻塞。
 
 已移植 XL 的闹钟和任务计划：秒级倒计时、指定时刻单次提醒、每日闹钟、列表和删除、NVS 保存、联网主动播报与离线响铃。
 首页顶部有计划和闹钟两个入口；具体 MCP 契约、原版交互规则和验证入口见 [提醒文档](main/services/reminder/README.md)。
@@ -22,7 +29,7 @@ ESP32-P4、ESP32-C5 ESP-Hosted Wi-Fi、AXS15260D 6.2 寸屏及 ES8389 音频。
 ## ESP32-P4X（ESP32-P4 芯片 v3.x）适配说明
 
 本仓库各分支自 2026-09 起以 **ESP32-P4X**（ESP32-P4 芯片版本 v3.x，实测 v3.2）为目标板，
-使用 ESP-IDF **v5.5.5**（v3.x 最低要求 v5.5.3 / v6.0）。v3.x 与 v1.x 固件**互不兼容**，
+当前 `6.2in-desk-setup` 分支使用 **ESP-IDF v6.1**（v3.x 最低要求 v5.5.3 / v6.0）。v3.x 与 v1.x 固件**互不兼容**，
 把 v1.x 固件烧进 P4X 会下载失败或起不来。本分支已做的改动：
 
 - `sdkconfig.defaults*` / `sdkconfig`：`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n`、
@@ -45,8 +52,8 @@ ESP32-P4、ESP32-C5 ESP-Hosted Wi-Fi、AXS15260D 6.2 寸屏及 ES8389 音频。
 
 ## 构建与验证
 
-从 `.vscode/settings.json` 的 `idf.currentSetup` 读取 ESP-IDF 路径，执行该路径的 `export.bat` 后运行 `idf.py build`。
-本机使用 `C:/Espressif/python_env/idf5.5_py3.11_env`；必要时设置 `IDF_TOOLS_PATH=C:/Espressif` 和 `IDF_PYTHON_ENV_PATH`。
+使用 **ESP-IDF v6.1**（`C:/Espressif/frameworks/esp-idf-v6.1`）与 Python 虚拟环境 `C:/Espressif/python_env/idf6.1_py3.13_env`，设置 `IDF_TOOLS_PATH=C:/Espressif` 和 `IDF_PYTHON_ENV_PATH` 后执行 `export.bat` 与 `idf.py build`。
+Windows 下根目录 `CMakeLists.txt` 已自动启用 Ninja/CMake 响应文件，避免 85 个组件头文件超过 32KB 命令行限制。
 编译成功以 `Project build complete` 为准。
 
 当前应用为 `build/xiaozhi.bin`，烧录布局以本次构建生成的 `build/flasher_args.json` 为准，不能沿用旧 `p4_6_2in_xiaozhi.bin` 的地址。

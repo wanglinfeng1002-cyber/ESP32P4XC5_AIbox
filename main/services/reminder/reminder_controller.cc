@@ -27,14 +27,17 @@ void ReminderController::RegisterTools() {
     auto tools = xz_reminder_tools(&count);
     for (int i = 0; i < count; ++i) {
         auto tool = tools[i];
-        McpServer::GetInstance().AddTool(new McpTool(tool.name, tool.description,
-            std::string(tool.schema), [tool](const cJSON* args) -> ReturnValue {
+        McpServer::GetInstance().AddTool(std::make_unique<McpTool>(
+            tool.name, tool.description, std::string(tool.schema),
+            [tool](const cJSON* args) -> ToolResult {
                 char* result = tool.call(args);
-                if (!result) throw std::runtime_error("提醒工具参数无效或内存不足");
+                if (!result) {
+                    return std::unexpected("提醒工具参数无效或内存不足");
+                }
                 std::string value(result);
                 free(result);
                 ESP_LOGI(TAG, "MCP 调用完成：%s，结果=%s", tool.name, value.c_str());
-                return value;
+                return ReturnValue(std::move(value));
             }));
     }
     ESP_LOGI(TAG, "已注册闹钟和任务计划的 %d 个 MCP 工具", count);
