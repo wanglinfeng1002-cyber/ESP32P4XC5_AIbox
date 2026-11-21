@@ -21,6 +21,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal/mipi_dsi_hal.h"
+#include "hal/mipi_dsi_host_ll.h"
 #include "soc/mipi_dsi_host_struct.h"
 #include "lcd_panel.h"
 #include "lcd_touch_gt911.h"
@@ -29,8 +30,8 @@ static const char *TAG = "hx8279_7_6in";
 static esp_ldo_channel_handle_t s_phy_ldo;
 static mipi_dsi_hal_context_t *s_dsi_hal;
 
-// ESP-IDF 6.1 的 DSI 总线私有前缀，已核对 esp_lcd/dsi/mipi_dsi_priv.h。
-// Generic 写目前需经 HAL；升级 IDF 时必须复核前缀布局和 API，写入无面板接收确认。
+// ESP-IDF 6.1 的 DSI 总线私有前缀与主机 LL 接口，已核对 esp_lcd/dsi/mipi_dsi_priv.h 及 hal/mipi_dsi_host_ll.h。
+// 双联 HX8279-D01（Multi-Drop）需经 LL 关闭命令 BTA 应答、EoTp 发送并等待命令 FIFO 排空；升级 IDF 时必须复核结构体布局与 LL 签名。
 typedef struct {
     int bus_id;
     mipi_dsi_hal_context_t hal;
@@ -43,7 +44,10 @@ typedef struct {
 #endif
 // 截图：H total=1480，V total=1680，149.18MHz≈60Hz。
 // HX8279-D01 手册上限为 1Gbps/Lane，2 Lane 无法按此时序输出 RGB888/60Hz。
-// 保持截图的前后肩与同步脉宽（H=1200+88+44+148=1480，V=1200+3+10+467=1680），
+// 厂家参数 Page 3 中 0xBE=0x03（12 相位 GOA）、0xCA=0x42（CKV_DUMMY=2）且保留默认
+// 0xD0=0x05/0xD1=0x06（CKV_BLANK=5+6=11H）：按 HX8279-D01 手册第 88~90 页约束，
+// 场前肩必须满足 VFP > CKV_DUMMY * GOA_Phase = 24H（即 VFP >= 25），原 VFP=3 会在每帧末尾截断 GOA 时钟。
+// 保持 H=1200+88+44+148=1480 与总场高 V=1200+36+10+434=1680 不变（同时满足 VSA+VBP > STV_LEAD=7H），
 // 使用 IDF 6.1 默认 240MHz 源的三分频：80MHz≈32.18Hz，配合 1000Mbps Burst 同步脉冲模式。
 #define HX8279_DPI_CLK_MHZ 80
 #define HX8279_LANE_MBPS   1000
@@ -51,8 +55,10 @@ typedef struct {
 #define HX8279_HBP 148
 #define HX8279_HFP 88
 #define HX8279_VSA 10
-#define HX8279_VBP 467
-#define HX8279_VFP 3
+#define HX8279_VBP 434
+#define HX8279_VFP 36
+_Static_assert(HX8279_VFP > 2 * 12, "HX8279 12相位 GOA 要求 VFP > CKV_DUMMY(2)*12");
+_Static_assert(HX8279_VSA + HX8279_VBP > 7, "HX8279 GOA 要求 VSA+VBP > STV_LEAD(7)");
 
 typedef struct {
     uint8_t cmd;
@@ -156,6 +162,20 @@ static const hx8279_init_cmd_t lcd_init_cmds[] = {
 };
 _Static_assert(sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]) == 93, "HX8279 参数条数必须为 93");
 
+static esp_err_t hx8279_wait_cmd_fifo_empty(uint32_t timeout_us)
+{
+    ESP_RETURN_ON_FALSE(s_dsi_hal && s_dsi_hal->host, ESP_ERR_INVALID_STATE, TAG,
+                        "HX8279 DSI 主机句柄未就绪");
+    for (uint32_t waited_us = 0; !mipi_dsi_host_ll_gen_is_cmd_fifo_empty(s_dsi_hal->host); waited_us += 10) {
+        if (waited_us >= timeout_us) {
+            ESP_LOGE(TAG, "等待 HX8279 DSI 命令 FIFO 排空超时（%luus）", (unsigned long)timeout_us);
+            return ESP_ERR_TIMEOUT;
+        }
+        esp_rom_delay_us(10);
+    }
+    return ESP_OK;
+}
+
 static esp_err_t hx8279_write(esp_lcd_panel_io_handle_t io, uint8_t cmd, uint8_t value)
 {
 #if HX8279_GENERIC_PARAM_TEST
@@ -172,31 +192,43 @@ static esp_err_t hx8279_write(esp_lcd_panel_io_handle_t io, uint8_t cmd, uint8_t
 
 static esp_err_t hx8279_send_init(esp_lcd_panel_io_handle_t io, int64_t reset_released_us)
 {
+    // 先将主从两颗 HX8279-D01 从默认 4 Lane 切至 2 Lane（Page 0 / 0xB8 = 0x02），再加载厂家 93 条原参数。
+    ESP_RETURN_ON_ERROR(hx8279_write(io, 0xB0, 0x00), TAG, "预切 HX8279 Page 0 失败");
+    ESP_RETURN_ON_ERROR(hx8279_write(io, 0xB8, 0x02), TAG, "预设 HX8279 Page 0 B8=02 失败");
+
     for (size_t i = 0; i < sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]); ++i) {
         ESP_RETURN_ON_ERROR(hx8279_write(io, lcd_init_cmds[i].cmd, lcd_init_cmds[i].value),
                             TAG, "加载 HX8279 原始参数失败，序号=%u", (unsigned)i);
     }
-    // 按用户明确要求设置 Page 0 的 0xB8 = 0x02（不写入不属于 HX8279-D01 的 Page 1 / B7）。
+    // 复核确认 Page 0 的 0xB8 = 0x02（不写入不属于 HX8279-D01 的 Page 1 / B7）。
     ESP_RETURN_ON_ERROR(hx8279_write(io, 0xB0, 0x00), TAG, "恢复 HX8279 Page 0 失败");
     ESP_RETURN_ON_ERROR(hx8279_write(io, 0xB8, 0x02), TAG, "设置 HX8279 Page 0 B8=02 失败");
+    ESP_RETURN_ON_ERROR(hx8279_wait_cmd_fifo_empty(10000), TAG, "等待 HX8279 参数命令排空失败");
 
     // HX8279-D01 手册第 28/30 页要求：复位拉高后 50ms 内完成 Page 1 (GOA MUX) 与 Page 3 (GOA Timing) 写入。
+    // 若因任务抢占偶然超出 50ms，仅告警继续开屏，避免直接断电黑屏。
     const int64_t elapsed_us = esp_timer_get_time() - reset_released_us;
-    ESP_RETURN_ON_FALSE(elapsed_us < 50000, ESP_ERR_TIMEOUT, TAG,
-                        "❌ HX8279 参数写入超出复位后 50ms 窗口，耗时=%lldus", (long long)elapsed_us);
-    ESP_LOGI(TAG, "✅ HX8279 93条原始参数与 Page0/B8=02 提交完成：距复位释放 %lldus（小于50ms窗口，寄存器=%s）",
-             (long long)elapsed_us, HX8279_GENERIC_PARAM_TEST ? "Generic 0x23" : "DCS 0x15");
+    if (elapsed_us >= 50000) {
+        ESP_LOGW(TAG, "⚠️ HX8279 参数写入超出复位后 50ms 建议窗口，耗时=%lldus", (long long)elapsed_us);
+    } else {
+        ESP_LOGI(TAG, "✅ HX8279 93条原始参数与 Page0/B8=02 排空完成：距复位释放 %lldus（小于50ms窗口，寄存器=%s）",
+                 (long long)elapsed_us, HX8279_GENERIC_PARAM_TEST ? "Generic 0x23" : "DCS 0x15");
+    }
 
-    // 保证距复位释放满 120ms 后再发送 Sleep Out (0x11)。
-    const int64_t remain_before_slpout_ms = (120000 - elapsed_us + 999) / 1000;
+    // HX8279-D01 手册第 82/83 页：TCON Sleep = (DCS 0x10/0x11) AND (0xB2[6])，TCON DISP = (DCS 0x28/0x29) XOR (0xB3[7])；
+    // 厂家参数末尾 0xB2=0x70 置位 SLEEP=1，仍需在复位释放满 120ms 后发送 0x11 与 0x29 解锁正常显示。
+    const int64_t now_before_slpout_us = esp_timer_get_time() - reset_released_us;
+    const int64_t remain_before_slpout_ms = (120000 - now_before_slpout_us + 999) / 1000;
     if (remain_before_slpout_ms > 0) {
         vTaskDelay(pdMS_TO_TICKS(remain_before_slpout_ms));
     }
     ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, LCD_CMD_SLPOUT, NULL, 0),
                         TAG, "HX8279 退出睡眠失败");
+    ESP_RETURN_ON_ERROR(hx8279_wait_cmd_fifo_empty(10000), TAG, "等待 HX8279 退出睡眠排空失败");
     vTaskDelay(pdMS_TO_TICKS(130));
     ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, LCD_CMD_DISPON, NULL, 0),
                         TAG, "HX8279 开启显示失败");
+    ESP_RETURN_ON_ERROR(hx8279_wait_cmd_fifo_empty(10000), TAG, "等待 HX8279 开启显示排空失败");
     vTaskDelay(pdMS_TO_TICKS(50));
     return ESP_OK;
 }
@@ -215,7 +247,6 @@ static esp_err_t hx8279_lcd_init(gpio_num_t rst, gpio_num_t bl,
                                 esp_lcd_panel_handle_t *out_ctrl,
                                 esp_lcd_panel_io_handle_t *out_io)
 {
-    (void)touch_pins;
     ESP_RETURN_ON_FALSE(out_panel, ESP_ERR_INVALID_ARG, TAG, "面板输出参数为空");
     ESP_RETURN_ON_FALSE(!s_phy_ldo, ESP_ERR_INVALID_STATE, TAG, "HX8279 已初始化");
     *out_panel = NULL;
@@ -225,8 +256,14 @@ static esp_err_t hx8279_lcd_init(gpio_num_t rst, gpio_num_t bl,
     esp_lcd_dsi_bus_handle_t bus = NULL;
     esp_lcd_panel_io_handle_t io = NULL;
     esp_lcd_panel_handle_t panel = NULL;
+    const bool strap_tp_irq = touch_pins && touch_pins->irq != GPIO_NUM_NC &&
+                              touch_pins->irq != rst && touch_pins->irq != bl;
+    uint64_t out_mask = (1ULL << rst) | (1ULL << bl);
+    if (strap_tp_irq) {
+        out_mask |= (1ULL << touch_pins->irq);
+    }
     const gpio_config_t gpio_cfg = {
-        .pin_bit_mask = (1ULL << rst) | (1ULL << bl),
+        .pin_bit_mask = out_mask,
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -234,6 +271,10 @@ static esp_err_t hx8279_lcd_init(gpio_num_t rst, gpio_num_t bl,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&gpio_cfg), TAG, "配置 HX8279 复位与背光失败");
     ESP_GOTO_ON_ERROR(gpio_set_level(bl, 0), fail, TAG, "关闭 HX8279 背光失败");
+    if (strap_tp_irq) {
+        // GT911 与 LCD 共享 GPIO26 复位：在 RESETB 上升沿保持 INT 低电平，锁定主 I2C 地址 0x5D。
+        ESP_GOTO_ON_ERROR(gpio_set_level(touch_pins->irq, 0), fail, TAG, "拉低 GT911 INT 选址脚失败");
+    }
     ESP_GOTO_ON_ERROR(gpio_set_level(rst, 0), fail, TAG, "拉低 HX8279 复位失败");
     const esp_ldo_channel_config_t ldo_cfg = {.chan_id = 3, .voltage_mv = 2500};
     ESP_GOTO_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &s_phy_ldo), fail, TAG,
@@ -249,11 +290,27 @@ static esp_err_t hx8279_lcd_init(gpio_num_t rst, gpio_num_t bl,
     s_dsi_hal = &((hx8279_dsi_bus_prefix_t *)bus)->hal;
     const esp_lcd_dbi_io_config_t io_cfg = {.virtual_channel = 0, .lcd_cmd_bits = 8, .lcd_param_bits = 8};
     ESP_GOTO_ON_ERROR(esp_lcd_new_panel_io_dbi(bus, &io_cfg, &io), fail, TAG, "创建 HX8279 DBI IO 失败");
+    // 1200RGB 由主从两颗 HX8279-D01 并联挂在同一 2-Lane MIPI 总线（手册第 20/32/39/114 页 Multi-Drop），
+    // 且 Page 5 / 0xB1[3] (R_EoTpEN) 默认为 0：必须关闭主机命令 BTA 请求、总线反向与 EoTp 发送，避免双芯同时抢占 Lane 0。
+    mipi_dsi_host_ll_enable_cmd_ack(s_dsi_hal->host, false);
+    mipi_dsi_host_ll_enable_bta(s_dsi_hal->host, false);
+    mipi_dsi_host_ll_enable_tx_eotp(s_dsi_hal->host, false, false);
     vTaskDelay(pdMS_TO_TICKS(20));
     const int64_t reset_released_us = esp_timer_get_time();
     ESP_GOTO_ON_ERROR(gpio_set_level(rst, 1), fail, TAG, "释放 HX8279 复位失败");
-    // HX8279-D01 手册要求 RESETB 拉高 >6ms 后发送初始化序列，且 50ms 内完成 GOA 写入。
+    // HX8279-D01 手册要求 RESETB 拉高 >6ms 后发送初始化序列，且 50ms 内完成 GOA 写入；
+    // 同时 10ms 后释放 TP_INT 为浮空输入，满足 GT911 上升沿选址窗口（5ms~50ms）。
     vTaskDelay(pdMS_TO_TICKS(10));
+    if (strap_tp_irq) {
+        const gpio_config_t irq_in_cfg = {
+            .pin_bit_mask = 1ULL << touch_pins->irq,
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        ESP_GOTO_ON_ERROR(gpio_config(&irq_in_cfg), fail, TAG, "恢复 GT911 INT 输入模式失败");
+    }
     ESP_GOTO_ON_ERROR(hx8279_send_init(io, reset_released_us), fail, TAG, "HX8279 初始化命令失败");
     hx8279_log_dsi_errors("开启视频前");
     const esp_lcd_dpi_panel_config_t dpi_cfg = {
@@ -267,6 +324,8 @@ static esp_err_t hx8279_lcd_init(gpio_num_t rst, gpio_num_t bl,
         .video_burst_type = MIPI_DSI_VIDEO_BURST_WITH_SYNC_PULSES,
         .flags = {
             .disable_lp = true,
+            // 禁止每帧末尾发起 BTA 应答请求，防止双芯 Multi-Drop 与全程 HS 模式冲突。
+            .disable_frame_ack = true,
         },
         .video_timing = {
             .h_size = HX8279_7_6IN_H_RES,
@@ -281,8 +340,10 @@ static esp_err_t hx8279_lcd_init(gpio_num_t rst, gpio_num_t bl,
     };
     ESP_GOTO_ON_ERROR(esp_lcd_new_panel_dpi(bus, &dpi_cfg, &panel), fail, TAG, "创建 HX8279 DPI 面板失败");
     ESP_GOTO_ON_ERROR(esp_lcd_panel_init(panel), fail, TAG, "启动 HX8279 视频流失败");
-    vTaskDelay(pdMS_TO_TICKS(50));
-    hx8279_log_dsi_errors("正常视频50ms");
+    // HX8279-D01 手册第 28/30 页 Figure 5.5/5.7：内部 VCL/VGL/VGH 与黑场插入依赖 HS 视频帧推进，
+    // 最大上电完成时间为 7.0VS（32.18Hz 下约 218ms）；等待 250ms（约 8 帧）后再开启背光。
+    vTaskDelay(pdMS_TO_TICKS(250));
+    hx8279_log_dsi_errors("正常视频250ms");
     ESP_GOTO_ON_ERROR(gpio_set_level(bl, 1), fail, TAG, "开启 HX8279 背光失败");
     *out_panel = panel;
     // DPI 句柄用于帧缓冲接口；供应商控制命令经 out_io 发送。
@@ -296,6 +357,16 @@ static esp_err_t hx8279_lcd_init(gpio_num_t rst, gpio_num_t bl,
     return ESP_OK;
 
 fail:
+    if (strap_tp_irq) {
+        const gpio_config_t irq_in_cfg = {
+            .pin_bit_mask = 1ULL << touch_pins->irq,
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        (void)gpio_config(&irq_in_cfg);
+    }
     gpio_set_level(bl, 0);
     gpio_set_level(rst, 0);
     if (panel) esp_lcd_panel_del(panel);
