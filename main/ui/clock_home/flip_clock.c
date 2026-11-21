@@ -1,8 +1,10 @@
 // -*- coding: utf-8 -*-
-// 来源：AC792N-XiaoZhi-XL/components/flip_clock。保留原版时分翻片、本地月历、配色和图标。
+// 来源：AC792N-XiaoZhi-XL/components/flip_clock。保留原版时分翻片、配色和图标。
 // P4 适配：系统时间、PSRAM、Wi-Fi 和控制回调；不接入杰理蓝牙、旋钮或开机动画。
 #include "flip_clock.h"
+#include "studio_style.h"
 #include "app_assets.h"
+#include "app_nav_button.h"
 #include "xz_reminder.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -46,37 +48,27 @@ static int clock_weekday(int year, int month, int day)
     int h = (day + 13 * (month + 1) / 5 + K + K / 4 + J / 4 + 5 * J) % 7;
     return (h + 6) % 7;
 }
-#define DIGIT_W            150
-#define DIGIT_H_MAX        236
-#define DIGIT_H_MIN        230
-#define CARD_RADIUS        20
+#define DIGIT_W            170
+#define DIGIT_H_MAX        340
+#define DIGIT_H_MIN        300
+#define CARD_RADIUS        18
 #define SPLIT_H            3
-#define PAIR_GAP           10
-#define COLON_W            36
-#define DOT_SIZE           14
-#define DOT_GAP            44
+#define PAIR_GAP           12
+#define COLON_W            26
+#define DOT_SIZE           18
+#define DOT_GAP            68
 #define ANIM_TIME_MS       900
+#define ANIM_SEC_TIME_MS   280
 #define CASCADE_DELAY_MS   60
 #define TEXT_SHADOW_OFS    3
-#define TOP_BAR_H          54
-#define DATE_BAR_H         42
 
 #define DIGIT_SHRINK_PX    10
 
-#define CAL_PANEL_W        580
-#define CAL_PANEL_MARGIN   16
-#define CAL_ROWS           6
-#define CAL_CELL_W         78
-#define CAL_CELL_H         36
-#define CAL_WEEKHDR_H      30
-#define CLOCK_ZONE_W       (1280 - CAL_PANEL_W)
-
-#define RP_STATUS_H        58
+#define CONTROLS_W         564
+#define CONTROLS_H         166
 
 #define RP_BTN_H           64
 #define RP_BTN_W           150
-
-#define CAL_GRID_TOP       (RP_STATUS_H + 30)
 
 #define BRAND_MARK_SIZE    50
 #define BRAND_MARK_X       44
@@ -87,7 +79,7 @@ static int clock_weekday(int year, int month, int day)
 #define COLON_BLINK_MS     500
 #define COLON_OPA_LOW      ((lv_opa_t)60)
 
-#define CLK_BG_HEX         0x000000
+#define CLK_BG_HEX         STUDIO_LINEN
 #define CLK_BG             lv_color_hex(CLK_BG_HEX)
 #define CLK_TEXT_SHADOW    lv_color_hex(0x000000)
 #define CLK_SPLIT_COLOR    lv_color_hex(0x000000)
@@ -104,16 +96,12 @@ typedef struct {
 } flip_theme_t;
 
 static const flip_theme_t s_themes[] = {
-    {   "暖琥珀",
-        0x4A3826, 0x453422, 0x7A5C3E, 0x140C06, 0xFFF6EA, 0xC7AC8E, 0xFFB25E
-    },
-
-    {   "浅灰",
-        0x54565C, 0x4F5157, 0x767980, 0x15161A, 0xFFFFFF, 0xA8ACB4, 0xC8D2DE
-    },
-    {   "午夜蓝",
-        0x2E3E5C, 0x2A3A56, 0x4A6288, 0x0A0F18, 0xF2F7FF, 0x93A6C4, 0x6FA8FF
-    },
+    {   "象牙白", STUDIO_PAPER, 0xEEDDC5, 0xFFFAE9, 0xBE9D79,
+        STUDIO_INK, STUDIO_MUTED, 0x864C29 },
+    {   "浅枫木", 0xEBC89E, 0xE0B98E, 0xF9DAB3, 0xAB845F,
+        0x382419, 0x66482F, 0x74411E },
+    {   "赤陶", 0xEBC4AE, 0xDFB49D, 0xF8D7BC, 0xAB8473,
+        0x3D2922, 0x67493C, 0x813F2E },
 };
 #define THEME_CNT          ((int)(sizeof(s_themes) / sizeof(s_themes[0])))
 
@@ -182,7 +170,7 @@ typedef struct {
     uint8_t   animating;
 } flip_digit_t;
 
-#define DIGIT_COUNT   4
+#define DIGIT_COUNT   6
 
 struct flip_clock {
     lv_obj_t *root;
@@ -193,11 +181,9 @@ struct flip_clock {
     lv_obj_t *brand_mark;
     lv_obj_t *date_lbl;
 
-    lv_obj_t *cal_panel;
-    lv_obj_t *cal_title;
-    lv_obj_t *cal_cell[CAL_ROWS * 7];
+    lv_obj_t *controls_panel;
+    lv_obj_t *view_label;
     lv_obj_t *btn_vol, *btn_bright, *btn_mic;
-    lv_obj_t *cal_wd[7];
     lv_obj_t *btn_ico[3];
     lv_obj_t *btn_obj[3];
     lv_obj_t *wifi_bar[4];
@@ -215,7 +201,6 @@ struct flip_clock {
     lv_obj_t *rem_icon;
     lv_obj_t *rem_badge;
     int st_rem_cnt;
-    int last_day;
     lv_obj_t *colon_dot[4];
     int colon_dot_cnt;
     lv_timer_t *colon_timer;
@@ -229,8 +214,7 @@ struct flip_clock {
     int rebake_theme;
 
     uint8_t visible;
-    int last_sec;
-    int last_min;
+    int last_second_of_day;
 };
 
 static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
@@ -362,21 +346,6 @@ static void paint_card_face(uint8_t *data, uint32_t stride,
         return;
     }
 
-#if 1
-
-    {
-        uint16_t face = lv_color_to_u16(lv_color_hex(is_top ? th->face_top : th->face_bot));
-        uint16_t seam = lv_color_to_u16(lv_color_hex(th->edge_lo));
-
-        for (int32_t y = 0; y < h; y++) {
-
-            int32_t d_fold = is_top ? (h - 1 - y) : y;
-            fill_row(data, stride, y, w, d_fold < 2 ? seam : face);
-        }
-    }
-    return;
-#else
-
     uint32_t face24 = is_top ? th->face_top : th->face_bot;
 
     uint16_t face = lv_color_to_u16(lv_color_hex(face24));
@@ -425,7 +394,7 @@ static void paint_card_face(uint8_t *data, uint32_t stride,
         p[w - 2] = blend565(lo, p[w - 2], 3);
         p[w - 1] = blend565(lo, p[w - 1], 7);
     }
-#endif
+
 }
 
 static void round_card_corners(uint8_t *data, uint32_t stride,
@@ -803,6 +772,7 @@ static int flip_digit_init(flip_digit_t *d, lv_obj_t *parent,
     lv_obj_set_style_bg_opa(d->cont, LV_OPA_TRANSP, 0);
 
     lv_obj_set_style_radius(d->cont, CARD_RADIUS, 0);
+    lv_obj_set_style_clip_corner(d->cont, true, 0);
 
     int32_t half_h = h / 2;
     (void)font;
@@ -876,7 +846,7 @@ static void flip_digit_set_val_no_anim(flip_digit_t *d, int val)
     lv_obj_set_style_bg_opa(d->split_highlight, LV_OPA_TRANSP, 0);
 }
 
-static void flip_digit_set_val(flip_digit_t *d, int val, uint32_t delay_ms)
+static void flip_digit_set_val(flip_digit_t *d, int val, uint32_t delay_ms, uint32_t duration_ms)
 {
     if (!d->cont || val < 0 || val > 9 || val == d->current_val) {
         return;
@@ -902,7 +872,7 @@ static void flip_digit_set_val(flip_digit_t *d, int val, uint32_t delay_ms)
     lv_obj_set_style_image_recolor_opa(d->bot_flap, FLAP_DARK_OPA, 0);
     lv_obj_add_flag(d->bot_flap, LV_OBJ_FLAG_HIDDEN);
 
-    uint32_t half_t = ANIM_TIME_MS / 2;
+    uint32_t half_t = duration_ms >= 2 ? (duration_ms / 2) : (ANIM_TIME_MS / 2);
 
     lv_anim_t a_top;
     lv_anim_init(&a_top);
@@ -1014,6 +984,7 @@ static void popup_base(const char *title) {
     lv_obj_set_scrollbar_mode(s_popup_card, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_border_width(s_popup_card, 0, 0);
     lv_obj_set_style_radius(s_popup_card, 24, 0);
+    studio_add_ivory_panel(s_popup_card);
     lv_obj_set_style_pad_all(s_popup_card, 0, 0);
     lv_obj_set_style_shadow_width(s_popup_card, 0, 0);
     lv_obj_set_style_text_font(s_popup_card, small_font(), 0);
@@ -1022,6 +993,7 @@ static void popup_base(const char *title) {
     lv_obj_align(s_popup_title, LV_ALIGN_TOP_LEFT, 20, 14);
     lv_obj_t *close = lv_button_create(s_popup_card);
     s_popup_close = close;
+    studio_add_wood_key(close, STUDIO_KEY_MAPLE);
     lv_obj_set_style_shadow_width(close, 0, 0);
     lv_obj_set_size(close, 86, 42);
     lv_obj_align(close, LV_ALIGN_TOP_RIGHT, -16, 12);
@@ -1140,17 +1112,17 @@ static void wifi_icon_cb(lv_event_t *e) {
 }
 static void build_status_icons(struct flip_clock *c) {
     for (int i = 0; i < 4; ++i) {
-        c->wifi_bar[i] = lv_obj_create(c->cal_panel);
+        c->wifi_bar[i] = lv_obj_create(c->controls_panel);
         plain_obj_init(c->wifi_bar[i]);
         lv_obj_set_size(c->wifi_bar[i], 8, 8 + 6 * i);
         lv_obj_align(c->wifi_bar[i], LV_ALIGN_TOP_RIGHT, -12 * (3 - i) - 24, 44 - 8 - 6 * i);
         lv_obj_set_style_bg_opa(c->wifi_bar[i], LV_OPA_COVER, 0);
         lv_obj_set_style_radius(c->wifi_bar[i], 2, 0);
     }
-    s_wifi_status = lv_label_create(c->cal_panel);
+    s_wifi_status = lv_label_create(c->controls_panel);
     lv_obj_set_style_text_font(s_wifi_status, small_font(), 0);
     lv_obj_align(s_wifi_status, LV_ALIGN_TOP_RIGHT, -92, 15);
-    c->wifi_hit = lv_obj_create(c->cal_panel);
+    c->wifi_hit = lv_obj_create(c->controls_panel);
     plain_obj_init(c->wifi_hit);
     lv_obj_set_size(c->wifi_hit, 96, 54);
     lv_obj_align(c->wifi_hit, LV_ALIGN_TOP_RIGHT, 0, 0);
@@ -1218,20 +1190,20 @@ static void build_ctrl_buttons(struct flip_clock *c)
     const flip_theme_t *th = theme_at(s_theme_idx);
 
     s_popup_owner = c;
-    int32_t inner_w = CAL_PANEL_W - CAL_PANEL_MARGIN * 2;
+    int32_t inner_w = CONTROLS_W;
     int32_t gap = (inner_w - RP_BTN_W * 3) / 4;
 
-    c->btn_vol    = make_ctrl_btn(c->cal_panel, HOME_ICON_VOLUME,
+    c->btn_vol    = make_ctrl_btn(c->controls_panel, HOME_ICON_VOLUME,
                                   gap, btn_vol_cb, th);
     c->btn_obj[0] = c->btn_vol;
     c->btn_ico[0] = s_last_btn_ico;
 
-    c->btn_bright = make_ctrl_btn(c->cal_panel, HOME_ICON_BRIGHTNESS,
+    c->btn_bright = make_ctrl_btn(c->controls_panel, HOME_ICON_BRIGHTNESS,
                                   gap * 2 + RP_BTN_W, btn_bright_cb, th);
     c->btn_obj[1] = c->btn_bright;
     c->btn_ico[1] = s_last_btn_ico;
 
-    c->btn_mic    = make_ctrl_btn(c->cal_panel, HOME_ICON_AI_CHAT,
+    c->btn_mic    = make_ctrl_btn(c->controls_panel, HOME_ICON_AI_CHAT,
                                   gap * 3 + RP_BTN_W * 2, btn_mic_cb, th);
     c->btn_obj[2] = c->btn_mic;
     c->btn_ico[2] = s_last_btn_ico;
@@ -1241,14 +1213,14 @@ static void build_date_bar(struct flip_clock *c, int32_t w)
     const flip_theme_t *th = theme_at(s_theme_idx);
 
     c->date_lbl = lv_label_create(c->root);
-    lv_obj_set_width(c->date_lbl, CLOCK_ZONE_W - BOTTOM_TEXT_X - 16);
+    lv_obj_set_width(c->date_lbl, w);
+    lv_obj_set_style_text_align(c->date_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(c->date_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(c->date_lbl, small_font(), 0);
     lv_obj_set_style_text_color(c->date_lbl, lv_color_hex(th->subtext), 0);
     lv_label_set_text(c->date_lbl, "--");
-    lv_obj_align(c->date_lbl, LV_ALIGN_BOTTOM_LEFT, BOTTOM_TEXT_X, -4);
+    lv_obj_align(c->date_lbl, LV_ALIGN_BOTTOM_MID, 0, -18);
 
-    (void)w;
 }
 static lv_obj_t *create_colon(struct flip_clock *c, lv_obj_t *parent)
 {
@@ -1276,7 +1248,6 @@ static lv_obj_t *create_colon(struct flip_clock *c, lv_obj_t *parent)
     }
     return col;
 }
-static void cal_render_month(struct flip_clock *, const struct clock_time *);
 static void (*s_theme_cb)(void);
 void flip_clock_set_theme_changed_cb(void (*cb)(void))
 {
@@ -1311,11 +1282,6 @@ static void apply_theme_widgets(struct flip_clock *c, const flip_theme_t *th)
         }
     }
 
-    for (int i = 0; i < 7; i++) {
-        if (c->cal_wd[i]) {
-            lv_obj_set_style_text_color(c->cal_wd[i], lv_color_hex(th->subtext), 0);
-        }
-    }
     for (int i = 0; i < 3; i++) {
         if (c->btn_obj[i]) {
             lv_obj_set_style_bg_color(c->btn_obj[i], lv_color_hex(th->edge_lo), 0);
@@ -1342,17 +1308,6 @@ static void apply_theme_widgets(struct flip_clock *c, const flip_theme_t *th)
     refresh_status_icons(c);
 
     popup_apply_theme(th);
-
-    {
-        struct clock_time st;
-        if (clock_read_rtc(&st) != 0) {
-            memset(&st, 0, sizeof(st));
-            st.year = 0;
-            st.month = 1;
-            st.day = 0;
-        }
-        cal_render_month(c, &st);
-    }
 
     if (s_theme_cb) {
         s_theme_cb();
@@ -1426,132 +1381,32 @@ int flip_clock_get_theme(flip_clock_t *clock)
     (void)clock;
     return s_theme_idx;
 }
-static int cal_days_in_month(int y, int m)
+static void build_controls_panel(struct flip_clock *c)
 {
-    static const int t[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (m < 1 || m > 12) {
-        return 30;
-    }
-    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) {
-        return 29;
-    }
-    return t[m - 1];
+    c->controls_panel = lv_obj_create(c->root);
+    plain_obj_init(c->controls_panel);
+    lv_obj_set_size(c->controls_panel, CONTROLS_W, CONTROLS_H);
+    lv_obj_center(c->controls_panel);
+    lv_obj_set_style_radius(c->controls_panel, 16, 0);
+    lv_obj_set_style_bg_color(c->controls_panel, lv_color_hex(STUDIO_PAPER), 0);
+    lv_obj_set_style_bg_opa(c->controls_panel, LV_OPA_COVER, 0);
+    studio_add_ivory_panel(c->controls_panel);
 }
 
-static void cal_render_month(struct flip_clock *c, const struct clock_time *st)
-{
-    if (!c->cal_title || !st || !st->year) {
-        return;
-    }
-
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%u 年 %u 月", st->year, st->month);
-    lv_label_set_text(c->cal_title, buf);
-
-
-    int first_wd = clock_weekday(st->year, st->month, 1);
-    if (first_wd < 0 || first_wd > 6) {
-        first_wd = 0;
-    }
-    int days = cal_days_in_month(st->year, st->month);
-
-    for (int i = 0; i < CAL_ROWS * 7; i++) {
-        lv_obj_t *cell = c->cal_cell[i];
-        if (!cell) {
-            continue;
-        }
-        int day = i - first_wd + 1;
-
-        if (day < 1 || day > days) {
-            lv_label_set_text(cell, "");
-            lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
-            lv_obj_clear_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-            continue;
-        }
-
-        char d[4];
-        snprintf(d, sizeof(d), "%d", day);
-        lv_label_set_text(cell, d);
-        lv_obj_clear_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-
-        if (day == (int)st->day) {
-
-            lv_obj_set_style_bg_color(cell, lv_color_hex(theme_at(s_theme_idx)->accent), 0);
-            lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
-            lv_obj_set_style_text_color(cell, lv_color_hex(CLK_BG_HEX), 0);
-        } else {
-            lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
-
-            int wd = i % 7;
-            lv_obj_set_style_text_color(cell,
-                                        lv_color_hex((wd == 0 || wd == 6)
-                                                     ? theme_at(s_theme_idx)->accent
-                                                     : theme_at(s_theme_idx)->text), 0);
-        }
-    }
-}
-static void build_calendar_panel(struct flip_clock *c, int32_t scr_w, int32_t scr_h)
-{
-    static const char *const wd_cn[7] = { "日", "一", "二", "三", "四", "五", "六" };
-    const flip_theme_t *th = theme_at(s_theme_idx);
-
-    c->cal_panel = lv_obj_create(c->root);
-    plain_obj_init(c->cal_panel);
-    lv_obj_set_size(c->cal_panel, CAL_PANEL_W - CAL_PANEL_MARGIN, scr_h - 2 * CAL_PANEL_MARGIN);
-    lv_obj_align(c->cal_panel, LV_ALIGN_RIGHT_MID, -CAL_PANEL_MARGIN, 0);
-    lv_obj_set_style_bg_opa(c->cal_panel, LV_OPA_TRANSP, 0);
-
-    int32_t grid_w = CAL_CELL_W * 7;
-    int32_t x0 = ((CAL_PANEL_W - CAL_PANEL_MARGIN) - grid_w) / 2;
-
-    c->cal_title = lv_label_create(c->cal_panel);
-    lv_obj_add_flag(c->cal_title, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(c->cal_title, "--");
-
-    for (int i = 0; i < 7; i++) {
-        lv_obj_t *h = lv_label_create(c->cal_panel);
-        lv_obj_set_style_text_font(h, small_font(), 0);
-        lv_obj_set_style_text_color(h, lv_color_hex(th->subtext), 0);
-        lv_label_set_text(h, wd_cn[i]);
-        lv_obj_set_size(h, CAL_CELL_W, CAL_WEEKHDR_H);
-        lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(h, LV_ALIGN_TOP_LEFT, x0 + i * CAL_CELL_W, CAL_GRID_TOP);
-        c->cal_wd[i] = h;
-    }
-
-    for (int r = 0; r < CAL_ROWS; r++) {
-        for (int i = 0; i < 7; i++) {
-            lv_obj_t *cell = lv_label_create(c->cal_panel);
-            lv_obj_set_style_text_font(cell, small_font(), 0);
-            lv_obj_set_style_text_color(cell, lv_color_hex(th->text), 0);
-            lv_label_set_text(cell, "");
-            lv_obj_set_size(cell, CAL_CELL_W - 4, CAL_CELL_H - 4);
-            lv_obj_set_style_text_align(cell, LV_TEXT_ALIGN_CENTER, 0);
-
-            lv_obj_set_style_radius(cell, (CAL_CELL_H - 4) / 2, 0);
-            lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
-            lv_obj_set_style_pad_top(cell, (CAL_CELL_H - 4 - 22) / 2, 0);
-            lv_obj_align(cell, LV_ALIGN_TOP_LEFT,
-                         x0 + i * CAL_CELL_W + 2,
-                         CAL_GRID_TOP + CAL_WEEKHDR_H + r * CAL_CELL_H);
-
-            c->cal_cell[r * 7 + i] = cell;
-        }
-    }
-    (void)scr_w;
-}
 static void apply_time(struct flip_clock *c, const struct clock_time *st, int animate)
 {
     int vals[DIGIT_COUNT] = {
         st->hour / 10, st->hour % 10,
         st->min  / 10, st->min  % 10,
+        st->sec  / 10, st->sec  % 10,
     };
 
     for (int i = 0; i < DIGIT_COUNT; i++) {
         if (animate) {
-
             uint32_t delay = (uint32_t)(DIGIT_COUNT - 1 - i) * CASCADE_DELAY_MS;
-            flip_digit_set_val(&c->digits[i], vals[i], delay);
+            // 秒位使用较短翻页时长，避免 6 位全屏时钟每秒 90% 时间满载刷屏。
+            uint32_t dur = (i >= 4) ? ANIM_SEC_TIME_MS : ANIM_TIME_MS;
+            flip_digit_set_val(&c->digits[i], vals[i], delay, dur);
         } else {
             flip_digit_set_val_no_anim(&c->digits[i], vals[i]);
         }
@@ -1571,7 +1426,7 @@ static void apply_time(struct flip_clock *c, const struct clock_time *st, int an
         }
         snprintf(buf, sizeof(buf), "%04u年%02u月%02u日  %s",
                  st->year, st->month, st->day, week_cn[wd]);
-        lv_label_set_text(c->date_lbl, buf);
+        if (strcmp(lv_label_get_text(c->date_lbl), buf) != 0) lv_label_set_text(c->date_lbl, buf);
     }
 }
 
@@ -1582,23 +1437,64 @@ static void clock_tick_cb(lv_timer_t *t) {
     refresh_reminder_icons(c);
     struct clock_time now;
     if (clock_read_rtc(&now)) return;
-    int minute = (int)(now.hour * 60 + now.min);
-    int date = (int)(now.year * 10000 + now.month * 100 + now.day);
-    if (date != c->last_day) {
-        c->last_day = date;
-        cal_render_month(c, &now);
-    }
-    if (minute != c->last_min) {
-        bool animate = c->last_min >= 0;
-        c->last_min = minute;
+    int second = (int)((now.hour * 60 + now.min) * 60 + now.sec);
+    if (second != c->last_second_of_day) {
+        bool animate = lv_obj_has_flag(c->controls_panel, LV_OBJ_FLAG_HIDDEN) &&
+                       c->last_second_of_day >= 0 && second == (c->last_second_of_day + 1) % 86400;
+        c->last_second_of_day = second;
         apply_time(c, &now, animate);
+    }
+}
+static void show_controls(struct flip_clock *c, bool controls)
+{
+    lv_obj_set_flag(c->controls_panel, LV_OBJ_FLAG_HIDDEN, !controls);
+    lv_obj_set_flag(c->digit_row, LV_OBJ_FLAG_HIDDEN, controls);
+    lv_obj_set_flag(c->date_lbl, LV_OBJ_FLAG_HIDDEN, controls);
+    if (controls) {
+        for (int i = 0; i < DIGIT_COUNT; i++) {
+            flip_digit_stop_anim(&c->digits[i]);
+        }
+        if (c->colon_timer) {
+            lv_timer_pause(c->colon_timer);
+        }
+    } else if (c->visible && c->colon_timer) {
+        lv_timer_resume(c->colon_timer);
+    }
+    lv_label_set_text(c->view_label, controls ? "时钟" : "设置");
+    // 设置面板上方有提醒与配网入口。系统通知放到侧边，保留这些入口的热区。
+    lv_obj_set_width(s_notice_bar, controls ? 300 : 440);
+    lv_obj_set_width(s_notice_title, controls ? 276 : 416);
+    lv_obj_set_width(s_notice_detail, controls ? 276 : 416);
+    lv_obj_align(s_notice_bar, controls ? LV_ALIGN_TOP_LEFT : LV_ALIGN_TOP_MID,
+                 controls ? 16 : 0, controls ? 72 : 0);
+}
+
+static void toggle_controls_cb(lv_event_t *e)
+{
+    struct flip_clock *c = lv_event_get_user_data(e);
+    show_controls(c, lv_obj_has_flag(c->controls_panel, LV_OBJ_FLAG_HIDDEN));
+    flip_clock_sync_now(c, 0);
+}
+
+static void btn_home_cb(lv_event_t *e) {
+    (void)e;
+    if (s_action_cb) s_action_cb(FLIP_ACTION_HOME, 0);
+}
+static void clock_root_gesture_cb(lv_event_t *e) {
+    if (lv_event_get_code(e) != LV_EVENT_GESTURE) return;
+    lv_indev_t *indev = lv_indev_active();
+    if (!indev) return;
+    lv_dir_t dir = lv_indev_get_gesture_dir(indev);
+    if (dir == LV_DIR_TOP || dir == LV_DIR_BOTTOM) {
+        if (s_action_cb) s_action_cb(FLIP_ACTION_HOME, 0);
+        lv_indev_wait_release(indev);
     }
 }
 void flip_clock_set_initial_theme(int index) { s_theme_idx = index >= 0 && index < THEME_CNT ? index : 0; }
 flip_clock_t *flip_clock_create(lv_obj_t *parent)
 {
 
-    FCLK_LOG(" P4 小智首页：XL 时分钟与月历");
+    FCLK_LOG("创建全屏时分秒翻页时钟");
 
     struct flip_clock *c = (struct flip_clock *)calloc(1, sizeof(struct flip_clock));
     if (!c) {
@@ -1624,7 +1520,7 @@ flip_clock_t *flip_clock_create(lv_obj_t *parent)
     }
 
     s_card_w = DIGIT_W;
-    s_card_h = clamp_i32(scr_h - TOP_BAR_H - DATE_BAR_H - 16, DIGIT_H_MIN, DIGIT_H_MAX);
+    s_card_h = clamp_i32(scr_h - 120, DIGIT_H_MIN, DIGIT_H_MAX);
 
     const lv_font_t *font = &lv_font_segoeui_260;
     int32_t line_h = lv_font_get_line_height(font);
@@ -1640,6 +1536,7 @@ flip_clock_t *flip_clock_create(lv_obj_t *parent)
     lv_obj_set_style_bg_color(c->root, CLK_BG, 0);
     lv_obj_set_style_bg_opa(c->root, LV_OPA_COVER, 0);
 
+    studio_add_backdrop(c->root);
     if (build_digit_bitmaps(c->root, font, s_theme_idx) != 0) {
         FCLK_LOG(" 半页位图烘焙失败,放弃创建翻页时钟");
         lv_obj_delete(c->root);
@@ -1647,7 +1544,7 @@ flip_clock_t *flip_clock_create(lv_obj_t *parent)
         return NULL;
     }
 
-    build_calendar_panel(c, scr_w, scr_h);
+    build_controls_panel(c);
     build_status_icons(c);
     build_reminder_icon(c);
     c->st_rem_cnt = -1;
@@ -1661,29 +1558,38 @@ flip_clock_t *flip_clock_create(lv_obj_t *parent)
     lv_obj_set_flex_align(c->digit_row, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(c->digit_row, PAIR_GAP, 0);
-#if 0
-
-    lv_obj_align(c->digit_row, LV_ALIGN_CENTER, 0, (TOP_BAR_H - DATE_BAR_H) / 2);
-#else
-
-    lv_obj_align(c->digit_row, LV_ALIGN_LEFT_MID,
-                 (CLOCK_ZONE_W - (DIGIT_COUNT * s_card_w + COLON_W + DIGIT_COUNT * PAIR_GAP)) / 2,
-                 (TOP_BAR_H - DATE_BAR_H) / 2);
-#endif
+    lv_obj_align(c->digit_row, LV_ALIGN_CENTER, 0, 0);
 
     for (int i = 0; i < DIGIT_COUNT; i++) {
         flip_digit_init(&c->digits[i], c->digit_row, s_card_w, s_card_h, font);
-        if (i == 1) {
+        if (i == 1 || i == 3) {
             create_colon(c, c->digit_row);
         }
     }
 
     build_date_bar(c, scr_w);
+    lv_obj_t *toggle = lv_button_create(c->root);
+    studio_add_wood_key(toggle, STUDIO_KEY_WALNUT);
+    lv_obj_set_size(toggle, 100, 38);
+    lv_obj_align(toggle, LV_ALIGN_TOP_RIGHT, -14, 8);
+    lv_obj_set_style_radius(toggle, 8, 0);
+    lv_obj_set_style_shadow_width(toggle, 0, 0);
+    lv_obj_set_style_bg_color(toggle, lv_color_hex(STUDIO_WALNUT), 0);
+    lv_obj_set_style_text_color(toggle, lv_color_hex(STUDIO_PAPER), 0);
+    lv_obj_set_style_text_font(toggle, small_font(), 0);
+    lv_obj_set_ext_click_area(toggle, 6);
+    c->view_label = lv_label_create(toggle);
+    lv_obj_center(c->view_label);
+    lv_obj_add_event_cb(toggle, toggle_controls_cb, LV_EVENT_CLICKED, c);
+    show_controls(c, false);
+
+    // 左上角增加返回桌面按钮，同时支持上下滑返回多应用桌面
+    app_nav_button_create_home(c->root, LV_ALIGN_TOP_LEFT, 14, 8, btn_home_cb, NULL);
+    lv_obj_add_flag(c->root, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(c->root, clock_root_gesture_cb, LV_EVENT_GESTURE, NULL);
 
     c->visible = 1;
-    c->last_sec = -1;
-    c->last_min = -1;
-    c->last_day = -1;
+    c->last_second_of_day = -1;
 
     c->tick_timer = lv_timer_create(clock_tick_cb, 1000, c);
 
@@ -1742,6 +1648,7 @@ void flip_clock_set_visible(flip_clock_t *clock, int visible)
     c->visible = visible ? 1 : 0;
     popup_close();
     if (visible) {
+        show_controls(c, false);
         lv_obj_clear_flag(c->root, LV_OBJ_FLAG_HIDDEN);
         lv_timer_resume(c->tick_timer);
         lv_timer_resume(c->colon_timer);
@@ -1763,11 +1670,10 @@ void flip_clock_sync_now(flip_clock_t *clock, int animate) {
     if (clock_read_rtc(&now)) {
         lv_label_set_text(c->date_lbl, "等待联网校时");
         for (int i = 0; i < DIGIT_COUNT; ++i) flip_digit_set_val_no_anim(&c->digits[i], 0);
-        c->last_min = -1;
+        c->last_second_of_day = -1;
     } else {
-        c->last_min = now.hour * 60 + now.min;
+        c->last_second_of_day = (now.hour * 60 + now.min) * 60 + now.sec;
         apply_time(c, &now, animate);
-        cal_render_month(c, &now);
     }
     clock_tick_cb(c->tick_timer);
 }

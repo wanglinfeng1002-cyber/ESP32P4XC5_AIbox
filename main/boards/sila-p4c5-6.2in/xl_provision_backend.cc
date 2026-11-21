@@ -41,6 +41,14 @@ struct Request {
 
 QueueHandle_t s_queue = nullptr;
 bool s_open = false;
+void (*s_close_cb)() = nullptr;
+
+void OnProvisionClosedByUser() {
+    s_open = false;
+    if (s_close_cb != nullptr) {
+        s_close_cb();
+    }
+}
 
 // ── HTTP 小工具：把响应体收进 std::string ──────────────────────────────────
 esp_err_t HttpEventHandler(esp_http_client_event_t* evt) {
@@ -305,6 +313,11 @@ void XlProvisionStart() {
         return;
     }
     xz_provision_set_request_cb(OnProvisionRequest);
+    xz_provision_set_close_cb(OnProvisionClosedByUser);
+}
+
+void XlProvisionSetCloseCallback(void (*cb)()) {
+    s_close_cb = cb;
 }
 
 void XlProvisionOpen() {

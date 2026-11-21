@@ -4,9 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "app_assets.h"
+#include "studio_style.h"
 #include "esp_log.h"
 #include "flip_clock.h"
-#include "xz_emoji.h"
 #include "lvgl.h"
 
 #define XZ_STATUS_H 56
@@ -22,28 +22,13 @@ static bool s_home;
 static xz_shell_state_t s_state;
 static xz_shell_wake_cb_t s_wake_cb;
 static xz_shell_wake_cb_t s_home_cb;
+static xz_shell_wake_cb_t s_auto_chat_active_cb;
+static xz_shell_wake_cb_t s_auto_chat_idle_cb;
+static bool s_chat_active;
 
-/* 表情区目标显示边长。历史上 64x64 的静态表情就是按 4 倍放到这个尺寸的，
-   现在换成 240x240 的动态表情后不能再写死倍数，得按素材实际尺寸反算。 */
 #define XZ_EMOJI_VIEW_PX 256
-
-static void emoji_apply_scale(const lv_image_dsc_t *dsc) {
-    static int32_t s_last_src_w = -1;
-    if (!s_emo_image || !dsc) return;
-    const int32_t src_w = (int32_t)dsc->header.w;
-    if (src_w <= 0 || src_w == s_last_src_w) return;   /* 同尺寸不用每帧重算 */
-    s_last_src_w = src_w;
-
-    /* ⚠️ lv_image_set_scale 的单位是 LV_SCALE_NONE(256)=1:1，不是 1024。
-       原来写死的 1024 是 4 倍，专门给 64x64 静态表情用的；240x240 的动态表情
-       照这个倍数会被放到 960x960，远超 460x396 的表情区，而且每帧都要缩放。 */
-    int32_t scale = LV_SCALE_NONE * XZ_EMOJI_VIEW_PX / src_w;
-    /* 差一成以内就别缩了：缩放是逐帧开销，240 和 256 肉眼分不出来 */
-    if (scale > LV_SCALE_NONE * 9 / 10 && scale < LV_SCALE_NONE * 11 / 10) {
-        scale = LV_SCALE_NONE;
-    }
-    lv_image_set_scale(s_emo_image, scale);
-}
+static xz_emotion_resolver_t s_emotion_resolver;
+static void *s_emotion_context;
 
 static void paint_bubble(lv_obj_t *bubble, const flip_theme_colors_t *tc) {
     xz_shell_role_t role = (xz_shell_role_t)(intptr_t)lv_obj_get_user_data(bubble);
@@ -58,12 +43,10 @@ static void apply_theme(void) {
     flip_theme_colors_t tc;
     flip_clock_get_theme_colors(&tc);
     lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(tc.bg), 0);
-    lv_obj_set_style_bg_color(s_status_bar, lv_color_hex(tc.surface2), 0);
     lv_obj_set_style_text_color(s_status_label, lv_color_hex(tc.accent), 0);
     lv_obj_set_style_text_color(s_clock_label, lv_color_hex(tc.subtext), 0);
-    lv_obj_set_style_bg_color(s_emo_panel, lv_color_hex(tc.bg), 0);
-    lv_obj_set_style_bg_color(s_home_button, lv_color_hex(tc.surface), 0);
-    lv_obj_set_style_text_color(s_home_button, lv_color_hex(tc.accent), 0);
+    lv_obj_set_style_bg_color(s_home_button, lv_color_hex(STUDIO_WALNUT), 0);
+    lv_obj_set_style_text_color(s_home_button, lv_color_hex(STUDIO_PAPER), 0);
     for (uint32_t i = 0; i < lv_obj_get_child_count(s_chat_panel); ++i) {
         paint_bubble(lv_obj_get_child(lv_obj_get_child(s_chat_panel, i), 0), &tc);
     }
@@ -71,13 +54,37 @@ static void apply_theme(void) {
 
 void xz_shell_set_wake_cb(xz_shell_wake_cb_t cb) { s_wake_cb = cb; }
 void xz_shell_set_home_cb(xz_shell_wake_cb_t cb) { s_home_cb = cb; }
+void xz_shell_set_auto_page_cb(xz_shell_wake_cb_t on_chat_active,
+                               xz_shell_wake_cb_t on_chat_idle) {
+    s_auto_chat_active_cb = on_chat_active;
+    s_auto_chat_idle_cb = on_chat_idle;
+}
+void xz_shell_set_clock_visible(bool visible) {
+    if (!s_home_layer || !s_clock) return;
+    if (visible) {
+        lv_obj_remove_flag(s_home_layer, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_home_layer);
+        flip_clock_set_visible(s_clock, true);
+        s_home = true;
+    } else {
+        flip_clock_set_visible(s_clock, false);
+        lv_obj_add_flag(s_home_layer, LV_OBJ_FLAG_HIDDEN);
+        s_home = false;
+    }
+}
+void xz_shell_set_chat_active(bool active) {
+    s_chat_active = active;
+    if (active) {
+        xz_shell_set_clock_visible(false);
+    }
+}
 static void home_cb(lv_event_t *e) { (void)e; if (s_home_cb) s_home_cb(); }
 
 static void touch_cb(lv_event_t *e) {
     (void)e;
     // 回答时点击打断，聆听和连接期间忽略点击，避免重复建链或关闭录音。
-    if (!s_home && (s_state == XZ_SHELL_IDLE || s_state == XZ_SHELL_ERROR ||
-                    s_state == XZ_SHELL_SPEAKING) && s_wake_cb) s_wake_cb();
+    if (s_chat_active && (s_state == XZ_SHELL_IDLE || s_state == XZ_SHELL_ERROR ||
+                          s_state == XZ_SHELL_SPEAKING) && s_wake_cb) s_wake_cb();
 }
 
 static void bind_touch(lv_obj_t *obj) {
@@ -94,13 +101,16 @@ esp_err_t xz_shell_create(void) {
     int emo_w = w * 36 / 100;
     lv_obj_set_style_text_font(scr, app_assets_font_ui_25(), 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    studio_add_backdrop(scr);
     s_status_bar = lv_obj_create(scr);
+
     lv_obj_remove_style_all(s_status_bar);
     lv_obj_set_size(s_status_bar, w, XZ_STATUS_H);
     /* ⚠️ lv_obj_remove_style_all 不会清 LV_OBJ_FLAG_SCROLLABLE，
        不显式关掉这块条也能被手指拖动。除了聊天记录，其余区域一律不滚。 */
     lv_obj_remove_flag(s_status_bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_opa(s_status_bar, LV_OPA_COVER, 0);
+    studio_add_ivory_panel(s_status_bar);
     bind_touch(s_status_bar);
     s_status_label = lv_label_create(s_status_bar);
     lv_label_set_text(s_status_label, "等待联网");
@@ -111,6 +121,7 @@ esp_err_t xz_shell_create(void) {
     lv_label_set_text(s_clock_label, "--:--");
     lv_obj_align(s_clock_label, LV_ALIGN_RIGHT_MID, -120, 0);
     lv_obj_t *home = lv_button_create(s_status_bar);
+    studio_add_wood_key(home, STUDIO_KEY_WALNUT);
     s_home_button = home;
     lv_obj_set_style_shadow_width(home, 0, 0);
     lv_obj_set_size(home, 82, 40);
@@ -123,17 +134,20 @@ esp_err_t xz_shell_create(void) {
     lv_obj_set_size(s_emo_panel, emo_w, h - XZ_STATUS_H);
     lv_obj_remove_flag(s_emo_panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_pos(s_emo_panel, 0, XZ_STATUS_H);
-    lv_obj_set_style_bg_opa(s_emo_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(s_emo_panel, LV_OPA_TRANSP, 0);
     bind_touch(s_emo_panel);
     s_emo_image = lv_image_create(s_emo_panel);
-    lv_image_set_src(s_emo_image, xz_emoji_get("neutral"));
     lv_image_set_antialias(s_emo_image, true);
-    emoji_apply_scale(xz_emoji_get("neutral"));
+    xz_shell_set_emotion("neutral");
     lv_obj_center(s_emo_image);
     s_chat_panel = lv_obj_create(scr);
     lv_obj_remove_style_all(s_chat_panel);
-    lv_obj_set_size(s_chat_panel, w - emo_w, h - XZ_STATUS_H);
-    lv_obj_set_pos(s_chat_panel, emo_w, XZ_STATUS_H);
+    lv_obj_set_size(s_chat_panel, w - emo_w - 30, h - XZ_STATUS_H - 32);
+    lv_obj_set_style_bg_color(s_chat_panel, lv_color_hex(STUDIO_PAPER), 0);
+    lv_obj_set_style_bg_opa(s_chat_panel, LV_OPA_COVER, 0);
+    studio_add_ivory_panel(s_chat_panel);
+    lv_obj_set_style_radius(s_chat_panel, 16, 0);
+    lv_obj_set_pos(s_chat_panel, emo_w + 8, XZ_STATUS_H + 14);
     lv_obj_set_style_pad_all(s_chat_panel, 16, 0);
     lv_obj_set_style_pad_row(s_chat_panel, 10, 0);
     lv_obj_set_flex_flow(s_chat_panel, LV_FLEX_FLOW_COLUMN);
@@ -154,7 +168,7 @@ esp_err_t xz_shell_create(void) {
     apply_theme();
     s_home = true;
     s_state = XZ_SHELL_IDLE;
-    ESP_LOGI("xz_shell", "主界面已创建：XL 时钟月历、三区对话、21 种历史表情");
+    ESP_LOGI("xz_shell", "主界面已创建：全屏翻页时钟、三区对话、暖木机器人表情");
     return ESP_OK;
 }
 
@@ -173,25 +187,39 @@ void xz_shell_set_status(xz_shell_state_t state, const char *text) {
     s_state = state;
     if (text && *text) lv_label_set_text(s_status_label, text);
     if (state == XZ_SHELL_LISTENING || state == XZ_SHELL_SPEAKING) {
-        xz_shell_exit_standby();
+        if (s_auto_chat_active_cb) {
+            s_auto_chat_active_cb();
+        } else {
+            xz_shell_exit_standby();
+        }
     } else if (state == XZ_SHELL_IDLE) {
         xz_shell_end_bot_turn();
         xz_shell_set_emotion("neutral");
-        xz_shell_enter_standby();
+        if (s_auto_chat_idle_cb) {
+            s_auto_chat_idle_cb();
+        } else {
+            xz_shell_enter_standby();
+        }
     }
 }
 
+void xz_shell_set_emotion_resolver(xz_emotion_resolver_t resolver, void *context) {
+    s_emotion_resolver = resolver;
+    s_emotion_context = context;
+}
+
 void xz_shell_set_emotion(const char *emotion) {
-    if (!s_emo_image) return;
-    const lv_image_dsc_t *dsc = xz_emoji_get(emotion);
-    lv_image_set_src(s_emo_image, dsc);
-    emoji_apply_scale(dsc);
+    const char *name = emotion && *emotion ? emotion : "neutral";
+    const lv_image_dsc_t *dsc = s_emotion_resolver ? s_emotion_resolver(name, s_emotion_context) : NULL;
+    xz_shell_set_emotion_image(dsc ? dsc : studio_robot_portrait());
 }
 
 void xz_shell_set_emotion_image(const lv_image_dsc_t *dsc) {
     if (!s_emo_image || !dsc) return;
     lv_image_set_src(s_emo_image, dsc);
-    emoji_apply_scale(dsc);
+    // PNG 的原始描述符宽度为零，控件在解析图源后才有实际尺寸。
+    int32_t width = lv_image_get_src_width(s_emo_image);
+    if (width > 0) lv_image_set_scale(s_emo_image, LV_SCALE_NONE * XZ_EMOJI_VIEW_PX / width);
 }
 
 void xz_shell_end_bot_turn(void) { s_bot_row = s_bot_label = NULL; }
@@ -199,7 +227,13 @@ void xz_shell_end_bot_turn(void) { s_bot_row = s_bot_label = NULL; }
 void xz_shell_add_message(xz_shell_role_t role, const char *text) {
     if (!text || !*text || !s_chat_panel) return;
     if (role == XZ_ROLE_USER) xz_shell_end_bot_turn();
-    if (role != XZ_ROLE_SYSTEM) xz_shell_exit_standby();
+    if (role != XZ_ROLE_SYSTEM) {
+        if (s_auto_chat_active_cb) {
+            s_auto_chat_active_cb();
+        } else {
+            xz_shell_exit_standby();
+        }
+    }
     if (role == XZ_ROLE_ASSISTANT && s_bot_label) {
         const char *old = lv_label_get_text(s_bot_label);
         size_t old_len = strlen(old), add_len = strlen(text);
@@ -242,6 +276,7 @@ void xz_shell_add_message(xz_shell_role_t role, const char *text) {
     flip_theme_colors_t tc;
     flip_clock_get_theme_colors(&tc);
     paint_bubble(bubble, &tc);
+    if (role != XZ_ROLE_SYSTEM) studio_add_wood_key(bubble, role == XZ_ROLE_USER ? STUDIO_KEY_WALNUT : STUDIO_KEY_MAPLE);
     if (role == XZ_ROLE_ASSISTANT) { s_bot_row = row; s_bot_label = label; }
     lv_obj_update_layout(s_chat_panel);
     lv_obj_scroll_to_view(row, LV_ANIM_ON);

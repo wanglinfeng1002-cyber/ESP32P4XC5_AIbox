@@ -106,6 +106,7 @@ cmd /c "`"C:\Espressif\frameworks\esp-idf-v5.5.4\export.bat`" && idf.py build"
 
 - 提交前必须执行 `git status --short`，确认没有遗漏关键文件。
 - 提交应保持原子性，只包含当前任务相关改动。
+- 本项目的固件、界面、资源或固件配置修改完成并编译通过后，默认自动烧录，无需再次确认。每次按当前连接核对目标板，写入后校验、重启并读取启动日志，完成后释放串口。目标板无法确认或未连接时，保留构建产物并报告。
 - 烧录失败若疑似串口占用，可自动检查占用进程并关闭相关 monitor。
 - Windows 下优先使用 `netstat -ano`、`Get-Process`、`Stop-Process` 排查串口或端口占用；类 Unix 环境可使用 `lsof`。
 

@@ -8,7 +8,7 @@ typedef struct {
 } flip_theme_colors_t;
 typedef enum {
     FLIP_ACTION_CHAT, FLIP_ACTION_WIFI, FLIP_ACTION_VOLUME,
-    FLIP_ACTION_BRIGHTNESS, FLIP_ACTION_THEME
+    FLIP_ACTION_BRIGHTNESS, FLIP_ACTION_THEME, FLIP_ACTION_HOME
 } flip_action_t;
 // 全部接口由 LVGL 线程调用；硬件和 NVS 操作交给 action 回调的工作任务。
 void flip_clock_set_action_cb(void (*cb)(flip_action_t, int));

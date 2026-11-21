@@ -3,28 +3,38 @@
 #include "xz_provision.h"
 #include <string.h>
 #include "app_assets.h"
+#include "studio_style.h"
 #include "flip_clock.h"
 #include "lvgl.h"
 
 static lv_obj_t *s_panel, *s_status, *s_list, *s_ssid, *s_password, *s_keyboard;
 static xz_provision_request_cb_t s_request;
+static xz_provision_close_cb_t s_close_cb;
 static wifi_scanner_scan_result_t s_scan;
 static int s_selected = -1;
 static flip_theme_colors_t s_colors;
 
-static void style_button(lv_obj_t *button) {
+static void style_button(lv_obj_t *button, studio_key_t material) {
+    studio_add_wood_key(button, material);
     lv_obj_set_style_bg_color(button, lv_color_hex(s_colors.accent), 0);
     lv_obj_set_style_text_color(button, lv_color_hex(s_colors.bg), 0);
+    lv_obj_set_style_radius(button, 12, 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(STUDIO_WALNUT), LV_STATE_PRESSED);
     lv_obj_set_style_shadow_width(button, 0, 0);
 }
 
 void xz_provision_set_request_cb(xz_provision_request_cb_t cb) { s_request = cb; }
+void xz_provision_set_close_cb(xz_provision_close_cb_t cb) { s_close_cb = cb; }
 void xz_provision_close(void) {
     if (s_panel) lv_obj_delete(s_panel);
     s_panel = s_status = s_list = s_ssid = s_password = s_keyboard = NULL;
     s_selected = -1;
 }
-static void close_cb(lv_event_t *e) { (void)e; xz_provision_close(); }
+static void close_cb(lv_event_t *e) {
+    (void)e;
+    xz_provision_close();
+    if (s_close_cb) s_close_cb();
+}
 static void scan_cb(lv_event_t *e) {
     (void)e;
     lv_label_set_text(s_status, "正在扫描附近网络…");
@@ -50,7 +60,7 @@ static void connect_cb(lv_event_t *e) {
 }
 static lv_obj_t *button(lv_obj_t *parent, const char *text, int x, int y, int w, lv_event_cb_t cb) {
     lv_obj_t *btn = lv_button_create(parent);
-    style_button(btn);
+    style_button(btn, cb == connect_cb ? STUDIO_KEY_SAGE : STUDIO_KEY_WALNUT);
     lv_obj_set_pos(btn, x, y); lv_obj_set_size(btn, w, 44);
     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *label = lv_label_create(btn);
@@ -62,7 +72,7 @@ void xz_provision_open(void) {
     flip_theme_colors_t tc;
     flip_clock_get_theme_colors(&tc);
     s_colors = tc;
-    s_panel = lv_obj_create(lv_screen_active());
+    s_panel = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_panel);
     lv_obj_set_size(s_panel, LV_PCT(100), LV_PCT(100));
     lv_obj_set_style_bg_color(s_panel, lv_color_hex(tc.bg), 0);
@@ -71,6 +81,7 @@ void xz_provision_open(void) {
     lv_obj_set_style_text_font(s_panel, app_assets_font_ui_25(), 0);
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
+    studio_add_ivory_panel(s_panel);
     s_status = lv_label_create(s_panel);
     lv_obj_set_pos(s_status, 24, 20);
     lv_obj_set_width(s_status, 800);
@@ -83,7 +94,9 @@ void xz_provision_open(void) {
     /* 网络可能超过一屏，这一块是页面上唯一需要滚的，且只允许竖向 */
     lv_obj_set_scroll_dir(s_list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(s_list, LV_SCROLLBAR_MODE_AUTO);
+    // 外层 s_panel 已有象牙纸面，滚动列表使用纯色底 + 细边框以减少滚动重采样开销。
     lv_obj_set_style_bg_color(s_list, lv_color_hex(tc.surface), 0);
+    lv_obj_set_style_bg_opa(s_list, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(s_list, lv_color_hex(tc.surface2), 0);
     s_ssid = lv_label_create(s_panel);
     lv_obj_set_pos(s_ssid, 420, 66);
@@ -103,10 +116,16 @@ void xz_provision_open(void) {
     lv_obj_set_size(s_keyboard, 840, 268);
     lv_obj_align(s_keyboard, LV_ALIGN_TOP_LEFT, 420, 176);
     lv_keyboard_set_textarea(s_keyboard, s_password);
+    lv_obj_set_style_radius(s_keyboard, 11, 0);
+    lv_obj_set_style_radius(s_keyboard, 7, LV_PART_ITEMS);
+    lv_obj_set_style_border_color(s_keyboard, lv_color_hex(STUDIO_RIM), LV_PART_ITEMS);
+    lv_obj_set_style_border_width(s_keyboard, 1, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(s_keyboard, lv_color_hex(STUDIO_RIM), LV_PART_ITEMS | LV_STATE_PRESSED);
     // LV_FONT_DEFAULT 是 Montserrat 14，在这块 6.2 寸屏上的键帽里小得看不清；
     // 换 Montserrat 24（LVGL 内置字体自带 LV_SYMBOL_* 图标，退格/换行键不会变方块）。
     lv_obj_set_style_text_font(s_keyboard, app_assets_font_number_24(), LV_PART_ITEMS);
     lv_obj_set_style_bg_color(s_keyboard, lv_color_hex(tc.bg), 0);
+    lv_obj_set_style_bg_opa(s_keyboard, LV_OPA_50, 0);
     lv_obj_set_style_bg_color(s_keyboard, lv_color_hex(tc.surface), LV_PART_ITEMS);
     lv_obj_set_style_text_color(s_keyboard, lv_color_hex(tc.text), LV_PART_ITEMS);
     if (s_request) s_request(NULL, NULL);
@@ -122,7 +141,10 @@ void xz_provision_update(wifi_scanner_event_t event, const wifi_scanner_scan_res
         lv_label_set_text(s_status, scan->count ? "选择网络并输入密码" : "没有找到网络，请重新扫描");
         for (size_t i = 0; i < s_scan.count; ++i) {
             lv_obj_t *btn = lv_button_create(s_list);
-            style_button(btn);
+            style_button(btn, STUDIO_KEY_MAPLE);
+            lv_obj_set_style_bg_color(btn, lv_color_hex(STUDIO_LINEN), 0);
+            lv_obj_set_style_text_color(btn, lv_color_hex(STUDIO_INK), 0);
+            lv_obj_set_style_text_color(btn, lv_color_hex(STUDIO_INK), LV_STATE_PRESSED);
             lv_obj_set_size(btn, LV_PCT(100), 52);
             lv_obj_add_event_cb(btn, select_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
             lv_obj_t *label = lv_label_create(btn);

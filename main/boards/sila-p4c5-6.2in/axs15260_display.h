@@ -10,7 +10,7 @@
 //
 // 二、为什么要重写 SetupUI 一系列虚函数
 // 本板界面不是 xiaozhi 默认的「状态栏 + 表情 + 字幕」，而是 XL 桌搭那套
-// 「翻页时钟月历首页 + 三区对话页」（main/ui/）。基类 LcdDisplay::SetupUI() 会建
+// 「翻页时钟首页 + 三区对话页」（main/ui/）。基类 LcdDisplay::SetupUI() 会建
 // status_bar_/content_/emoji_label_ 等控件，后续 SetStatus/SetEmotion 都直接操作
 // 它们；这里既然完全换了一套界面，就必须把这些入口一起接管，否则基类会对空指针下手。
 #pragma once
@@ -36,10 +36,7 @@ public:
     virtual void SetTheme(Theme* theme) override;
     virtual void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
 
-    // 在 LVGL 任务里真正切换表情：优先播 assets 分区里的 3D 动态 GIF，
-    // 取不到再退回固件内置的静态表情。由 UiTick 排队后调用。
-    void ApplyEmotion(const char* name);
-
 private:
+    const lv_image_dsc_t* ResolveEmotion(const char* name);
     lv_timer_t* tick_timer_ = nullptr;
 };

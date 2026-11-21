@@ -291,7 +291,6 @@ public:
         codec_i2c_bus_ = CreateI2cBus(I2C_NUM_0, AUDIO_CODEC_I2C_SDA_PIN, AUDIO_CODEC_I2C_SCL_PIN);
         InitializeDisplay();
         InitializeTouch();
-        GetBacklight()->RestoreBrightness();
         ReminderController::GetInstance().RegisterTools();
         ESP_LOGI(TAG, "SilaP4C5 6.2 寸板级初始化完成");
     }

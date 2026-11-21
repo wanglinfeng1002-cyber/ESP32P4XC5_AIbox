@@ -57,9 +57,38 @@ AudioProbe g_audio_probe;
 }  // namespace
 #endif
 
-AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
+namespace {
+std::mutex g_pcm_tap_mutex;
+AudioService::InputPcmTapCb g_pcm_tap_cb = nullptr;
+void* g_pcm_tap_ctx = nullptr;
+std::atomic<bool> g_pcm_tap_active{false};
+std::atomic<AudioService*> g_audio_service_instance{nullptr};
+}  // namespace
+
+void AudioService::SetGlobalInputPcmTap(InputPcmTapCb cb, void* user_ctx) {
+    {
+        std::lock_guard<std::mutex> lock(g_pcm_tap_mutex);
+        g_pcm_tap_cb = cb;
+        g_pcm_tap_ctx = user_ctx;
+        g_pcm_tap_active.store(cb != nullptr, std::memory_order_release);
+    }
+    AudioService* inst = g_audio_service_instance.load(std::memory_order_acquire);
+    if (inst != nullptr && inst->event_group_ != nullptr) {
+        if (cb != nullptr) {
+            xEventGroupSetBits(inst->event_group_, AS_EVENT_PCM_TAP_RUNNING);
+        } else {
+            xEventGroupClearBits(inst->event_group_, AS_EVENT_PCM_TAP_RUNNING);
+        }
+    }
+}
+
+AudioService::AudioService() {
+    event_group_ = xEventGroupCreate();
+    g_audio_service_instance.store(this, std::memory_order_release);
+}
 
 AudioService::~AudioService() {
+    g_audio_service_instance.store(nullptr, std::memory_order_release);
     if (event_group_ != nullptr) {
         vEventGroupDelete(event_group_);
     }
@@ -344,13 +373,27 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     audio_debugger_->Feed(data);
 #endif
 
+    if (g_pcm_tap_active.load(std::memory_order_acquire)) {
+        InputPcmTapCb cb = nullptr;
+        void* ctx = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_pcm_tap_mutex);
+            cb = g_pcm_tap_cb;
+            ctx = g_pcm_tap_ctx;
+        }
+        if (cb != nullptr && !data.empty()) {
+            cb(data.data(), data.size(), codec_->input_channels(), ctx);
+        }
+    }
+
     return true;
 }
 
 void AudioService::AudioInputTask() {
     constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
                                                   AS_EVENT_WAKE_WORD_RUNNING |
-                                                  AS_EVENT_AUDIO_PROCESSOR_RUNNING;
+                                                  AS_EVENT_AUDIO_PROCESSOR_RUNNING |
+                                                  AS_EVENT_PCM_TAP_RUNNING;
 
     while (true) {
         EventBits_t bits = xEventGroupWaitBits(
@@ -421,6 +464,12 @@ void AudioService::AudioInputTask() {
             if (ReadAudioData(data, 16000, samples)) {
                 audio_engine_->SetPlaybackActive(!IsPlaybackIdle());
                 audio_engine_->Feed(std::move(data));
+                continue;
+            }
+        } else if (bits & AS_EVENT_PCM_TAP_RUNNING) {
+            int samples = 160;  // 10ms
+            std::vector<int16_t> data;
+            if (ReadAudioData(data, 16000, samples)) {
                 continue;
             }
         }

@@ -1,14 +1,9 @@
-# 6.2 寸 XL 桌搭界面专用 16MB 分区表（单 app 槽）。
-# 和 partitions/v2/16m.csv 的两处差别：
-# 1) XL 界面把整套中文字体、翻页时钟大字体、天气与首页图标全编进固件，
-#    应用镜像约 5.7MB，装不进 16m.csv 的 4MB 槽；
-# 2) 21 个 240x240 的 3D 动态表情（约 7.0MB）要放进 assets，
-#    连同唤醒词模型和字体一共约 9.9MB，双 OTA 槽腾不出这个空间。
-# 因此这里砍掉备用 OTA 槽（经用户确认：以后只走 USB 烧录，不做 OTA 回滚），
-# 把省下的 6MB 全给 assets。
+# 6.2 寸 XL 桌搭多应用桌面专用 16MB 分区表（单 app 槽，无 OTA）。
+# 1) ota_0 扩大到 8MB（0x800000），容纳完整中文/数字字体、桌面与游戏图标、股票/游戏/频谱与小智 v2.6.0；
+# 2) 21 个 160x160 的 3D 动态表情 + 唤醒词模型 + 字体共约 7.38MB，放入 7.875MB 的 assets 分区。
 # Name,   Type, SubType, Offset,    Size,     Flags
 nvs,      data, nvs,     0x9000,    0x4000,
 otadata,  data, ota,     0xd000,    0x2000,
 phy_init, data, phy,     0xf000,    0x1000,
-ota_0,    app,  ota_0,   0x20000,   0x600000,
-assets,   data, spiffs,  0x620000,  0x9E0000,
+ota_0,    app,  ota_0,   0x20000,   0x800000,
+assets,   data, spiffs,  0x820000,  0x7E0000,

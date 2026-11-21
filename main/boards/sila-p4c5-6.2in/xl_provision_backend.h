@@ -24,5 +24,8 @@ void XlProvisionOpen();
 // 关闭配网叠加层（LVGL 线程调用）
 void XlProvisionClose();
 
+// 设置配网叠加层由用户点击“返回”关闭时的通知回调
+void XlProvisionSetCloseCallback(void (*cb)());
+
 // 叠加层当前是否打开
 bool XlProvisionIsOpen();

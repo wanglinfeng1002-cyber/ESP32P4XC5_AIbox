@@ -280,22 +280,33 @@ elseif(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN)
     set(BOARD_DIR "sila-p4c5-6.2in")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
     set(BUILTIN_ICON_FONT font_material_symbols_30_4)
-    # 21 个 240x240 的 3D 动态表情（fluentui-emoji-animated，MIT），放在
-    # main/assets/emoji3d_240，由 assets 分区加载；不是内置的 twemoji_64。
-    set(DEFAULT_EMOJI_COLLECTION emoji3d_240)
-    # 此板不用 xiaozhi 默认界面，而是 XL 桌搭那套翻页时钟月历首页 +
+    # 聊天页按情绪名从资源分区读取暖木机器人的静态 PNG。
+    set(DEFAULT_EMOJI_COLLECTION studio_emotions)
+    # 此板不用 xiaozhi 默认界面，而是 XL 桌搭那套翻页时钟首页 +
     # 三区对话页（main/ui/），由 boards/sila-p4c5-6.2in/axs15260_display.cc 接管。
+    set(DESKTOP_ART ui/launcher/art/desk_studio.art)
     file(GLOB XL_UI_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/clock_home/*.c
-        ${CMAKE_CURRENT_SOURCE_DIR}/ui/emoji/*.c
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/shell/*.c
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/provision/*.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui/games/*.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui/stock/*.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui/audio_spectrum/*.cc
     )
     list(APPEND SOURCES ${XL_UI_SOURCES}
+        "ui/launcher/desktop_home.c"
+        "ui/launcher/desktop_theme.c"
+        "ui/launcher/home_weather.c"
         "ui/flip_clock/fonts/lv_font_segoeui_260.c"
         "app/generated_assets/app_font_dingtalk_20.c"
-        "app/generated_assets/app_static_images.c"
+        "app/generated_assets/app_font_alimama_40.c"
+        "app/generated_assets/desktop_digits_72.c"
         "app/app_assets.c"
+        "app/app_nav_button.c"
+        "app/app_page_catalog.c"
+        "app/app_page_runtime.c"
+        "app/app_screen.c"
+        "app/app_task_manager.c"
         "services/reminder/xz_reminder.c"
         "services/reminder/reminder_platform.c"
         "services/reminder/reminder_tools.c"
@@ -309,6 +320,10 @@ elseif(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN)
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/emoji
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/shell
         ${CMAKE_CURRENT_SOURCE_DIR}/ui/provision
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui/launcher
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui/games
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui/stock
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui/audio_spectrum
         ${CMAKE_CURRENT_SOURCE_DIR}/services/wifi
     )
 elseif(CONFIG_BOARD_TYPE_SILA_P4C5_2_8IN)
@@ -1235,6 +1250,9 @@ if(CONFIG_BOARD_TYPE_ESP_VOCAT AND IDF_VERSION_MAJOR LESS 6)
         espressif__touch_button_sensor
     )
 endif()
+if(IDF_TARGET STREQUAL "esp32p4")
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA espressif__esp-dsp)
+endif()
 if(CONFIG_BOARD_TYPE_ESP32_P4_FUNCTION_EV_BOARD)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA
         esp_driver_sdmmc
@@ -1248,7 +1266,7 @@ if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_driver_usb_serial_jtag)
 endif()
 idf_component_register(SRCS ${SOURCES}
-                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
+                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS} ${DESKTOP_ART}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     WHOLE_ARCHIVE
                     PRIV_REQUIRES
@@ -1285,6 +1303,15 @@ idf_component_register(SRCS ${SOURCES}
                         xiaozhi-fonts
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
+
+if(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN)
+    # 跟踪本机配置的增删，确保移除授权码后增量构建也能清除旧值。
+    file(GLOB desktop_local_config CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ui/desktop_services.local.h")
+    if(desktop_local_config)
+        set_property(SOURCE ui/launcher/home_weather.c ui/stock/stock_api.c
+                     APPEND PROPERTY COMPILE_DEFINITIONS DESKTOP_HAS_LOCAL_SERVICES)
+    endif()
+endif()
 
 if(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN AND CONFIG_LV_OS_FREERTOS)
     include(${CMAKE_CURRENT_SOURCE_DIR}/boards/sila-p4c5-6.2in/lvgl_freertos_compat.cmake)
@@ -1486,6 +1513,7 @@ function(build_default_assets_bin)
     if(DEFAULT_EMOJI_COLLECTION)
         list(APPEND BUILD_ARGS "--emoji_collection" "${DEFAULT_EMOJI_COLLECTION}")
         file(GLOB DEFAULT_EMOJI_FILES CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/${DEFAULT_EMOJI_COLLECTION}/*.png"
             "${NOTO_FONTS_PATH}/png/${DEFAULT_EMOJI_COLLECTION}/*"
         )
         list(APPEND DEFAULT_ASSETS_DEPENDENCIES ${DEFAULT_EMOJI_FILES})

@@ -7,7 +7,6 @@
 
 #include "application.h"
 #include "board.h"
-#include "display/lvgl_display/gif/lvgl_gif.h"
 #include "display/lvgl_display/lvgl_theme.h"
 #include "settings.h"
 #include "wifi_board.h"
@@ -30,9 +29,20 @@
 
 extern "C" {
 #include "app_assets.h"
+#include "app_page_runtime.h"
+#include "app_screen.h"
+#include "app_task_manager.h"
+#include "audio_spectrum_page.h"
+#include "desktop_home.h"
 #include "flip_clock.h"
-#include "xz_shell.h"
+#include "lv_main_menu.h"
+#include "ui_stock_viewer.h"
 #include "xz_reminder.h"
+#include "xz_shell.h"
+}
+
+extern "C" bool wifi_scanner_is_connected(void) {
+    return WifiManager::GetInstance().IsConnected();
 }
 
 #define TAG "Axs15260Display"
@@ -51,6 +61,10 @@ static uint8_t s_front_buffer = 0;
 static bool s_retiring[2] = {};
 static uint32_t s_retired_at[2] = {};
 static std::atomic<uint32_t> s_frame_count{0};
+// 状态由持有 LVGL 锁的代码更新；DPI 中断只递增帧计数。
+enum class StartupBacklight { BuildingDesktop, AwaitingSubmit, AwaitingScan, On };
+static StartupBacklight s_startup_backlight = StartupBacklight::BuildingDesktop;
+static uint32_t s_first_desktop_submit;
 static SemaphoreHandle_t s_frame_done = nullptr;
 static ppa_client_handle_t s_ppa = nullptr;
 static uint32_t s_panel_width = 0;
@@ -117,6 +131,11 @@ static void FlushFrame(lv_display_t* display, const lv_area_t*, uint8_t* pixels)
         s_retired_at[s_front_buffer] = s_frame_count.load(std::memory_order_relaxed);
         s_retiring[s_front_buffer] = true;
         s_front_buffer = back;
+        if (s_startup_backlight == StartupBacklight::AwaitingSubmit) {
+            s_first_desktop_submit = s_frame_count.load(std::memory_order_relaxed);
+            s_startup_backlight = StartupBacklight::AwaitingScan;
+            ESP_LOGI(TAG, "桌面首帧已提交，背光保持关闭，DPI 帧计数=%" PRIu32, s_first_desktop_submit);
+        }
     } else {
         ESP_LOGE(TAG, "显示提交失败：整帧旋转或缓冲切换错误，原因=%s", esp_err_to_name(ret));
     }
@@ -215,9 +234,6 @@ struct UiMsg {
 };
 
 QueueHandle_t s_ui_queue = nullptr;
-/* DrainUiQueue 是自由函数，切表情要拿到 current_theme_ 和 gif_controller_，
-   这里存一份实例指针；本板只会有一个显示对象。 */
-Axs15260Display* s_display = nullptr;
 HomeNotice s_home_notice;
 
 void PostUi(UiKind kind, xz_shell_role_t role, xz_shell_state_t state, const char* text,
@@ -264,9 +280,7 @@ void DrainUiQueue() {
             s_home_notice.Notify(msg->text, msg->duration_ms, esp_timer_get_time() / 1000);
             break;
         case UiKind::kEmotion:
-            if (s_display != nullptr) {
-                s_display->ApplyEmotion(msg->text);
-            }
+            xz_shell_set_emotion(msg->text);
             break;
         case UiKind::kMessage:
             if (msg->role == XZ_ROLE_SYSTEM) {
@@ -288,29 +302,143 @@ void DrainUiQueue() {
     }
 }
 
+void ReturnToDesktopHome(void* user_ctx) {
+    (void)user_ctx;
+    app_task_manager_request_switch(APP_PAGE_HOME);
+}
+
+void PageHomeEnter(void*) {
+    xz_shell_set_clock_visible(false);
+    xz_shell_set_chat_active(false);
+    desktop_home_set_visible(true);
+}
+
+void PageHomeExit(void*) {
+    desktop_home_set_visible(false);
+}
+
+void PageFlipClockEnter(void*) {
+    desktop_home_set_visible(false);
+    xz_shell_set_chat_active(false);
+    xz_shell_set_clock_visible(true);
+}
+
+void PageFlipClockExit(void*) {
+    xz_shell_set_clock_visible(false);
+}
+
+void PageAiChatEnter(void*) {
+    desktop_home_set_visible(false);
+    xz_shell_set_chat_active(true);
+    // 用户主动从桌面或时钟点进 AI 聊天且已联网待机时，直接开启一次聆听
+    auto& app = Application::GetInstance();
+    if (app.GetDeviceState() == kDeviceStateIdle && WifiManager::GetInstance().IsConnected()) {
+        app.Schedule([]() {
+            auto& a = Application::GetInstance();
+            if (a.GetDeviceState() == kDeviceStateIdle) {
+                a.ToggleChatState();
+            }
+        });
+    }
+}
+
+void PageAiChatExit(void*) {
+    xz_shell_set_chat_active(false);
+}
+
+void PageStockEnter(void*) {
+    desktop_home_set_visible(false);
+    ui_stock_viewer_set_back_cb(ReturnToDesktopHome, nullptr);
+    ui_stock_viewer_create(lv_layer_top());
+    ui_stock_viewer_show();
+}
+
+void PageStockExit(void*) {
+    ui_stock_viewer_destroy();
+}
+
+void PageGameEnter(void*) {
+    desktop_home_set_visible(false);
+    ui_main_menu_set_home_cb(ReturnToDesktopHome, nullptr);
+    ui_main_menu_create(lv_layer_top());
+}
+
+void PageGameExit(void*) {
+    app_destroy_current_screen();
+}
+
+void PageAudioSpectrumEnter(void*) {
+    desktop_home_set_visible(false);
+    audio_spectrum_page_set_back_cb(ReturnToDesktopHome, nullptr);
+    audio_spectrum_page_enter(lv_layer_top());
+}
+
+void PageAudioSpectrumExit(void*) {
+    audio_spectrum_page_exit();
+}
+
+bool s_provision_saw_config_mode = false;
+
+void PageProvisionEnter(void*) {
+    desktop_home_set_visible(false);
+    auto& app = Application::GetInstance();
+    if (app.GetDeviceState() == kDeviceStateActivating ||
+        app.GetDeviceState() == kDeviceStateUpgrading) {
+        ESP_LOGW(TAG, "当前设备正在激活或升级，暂不切入配网模式");
+        app_task_manager_request_switch(APP_PAGE_HOME);
+        return;
+    }
+    s_provision_saw_config_mode = WifiManager::GetInstance().IsConfigMode();
+    if (!s_provision_saw_config_mode) {
+        app.Schedule([]() {
+            static_cast<WifiBoard&>(Board::GetInstance()).EnterWifiConfigMode();
+        });
+    }
+    XlProvisionOpen();
+}
+
+void PageProvisionExit(void*) {
+    s_provision_saw_config_mode = false;
+    XlProvisionClose();
+}
+
+void RegisterDesktopPages() {
+    app_task_manager_init();
+    const app_page_ops_t home_ops = {PageHomeEnter, PageHomeExit, nullptr};
+    const app_page_ops_t clock_ops = {PageFlipClockEnter, PageFlipClockExit, nullptr};
+    const app_page_ops_t chat_ops = {PageAiChatEnter, PageAiChatExit, nullptr};
+    const app_page_ops_t stock_ops = {PageStockEnter, PageStockExit, nullptr};
+    const app_page_ops_t game_ops = {PageGameEnter, PageGameExit, nullptr};
+    const app_page_ops_t spectrum_ops = {PageAudioSpectrumEnter, PageAudioSpectrumExit, nullptr};
+    const app_page_ops_t prov_ops = {PageProvisionEnter, PageProvisionExit, nullptr};
+
+    app_task_manager_register_page(APP_PAGE_HOME, &home_ops);
+    app_task_manager_register_page(APP_PAGE_FLIP_CLOCK, &clock_ops);
+    app_task_manager_register_page(APP_PAGE_AI_CHAT, &chat_ops);
+    app_task_manager_register_page(APP_PAGE_STOCK, &stock_ops);
+    app_task_manager_register_page(APP_PAGE_GAME, &game_ops);
+    app_task_manager_register_page(APP_PAGE_AUDIO_SPECTRUM, &spectrum_ops);
+    app_task_manager_register_page(APP_PAGE_PROVISION, &prov_ops);
+}
+
 // 首页按钮全部在 LVGL 任务里回调；音量/亮度/网络这些会阻塞的动作交给主任务执行，
 // 绝不在 LVGL 回调里直接做，否则渲染会被 I2C/NVS 拖住。
 void OnHomeAction(flip_action_t action, int value) {
     auto& app = Application::GetInstance();
     switch (action) {
+    case FLIP_ACTION_HOME:
+        app_task_manager_request_switch(APP_PAGE_HOME);
+        break;
     case FLIP_ACTION_CHAT:
-        app.Schedule([]() { Application::GetInstance().ToggleChatState(); });
+        app_task_manager_request_switch(APP_PAGE_AI_CHAT);
         break;
     case FLIP_ACTION_WIFI:
         if (app.GetDeviceState() == kDeviceStateActivating ||
             app.GetDeviceState() == kDeviceStateUpgrading) {
-            // 当前状态不允许切换网络，展示已有激活信息，避免打开必然扫描失败的列表。
             flip_clock_show_notice_details();
             break;
         }
-        // 直接在屏上配网（网络列表 + 虚拟键盘），不需要手机连热点。
-        // 已联网时先回到配网模式，否则 AP 的网页服务器没开，拿不到网络列表。
-        if (!WifiManager::GetInstance().IsConfigMode()) {
-            app.Schedule([]() {
-                static_cast<WifiBoard&>(Board::GetInstance()).EnterWifiConfigMode();
-            });
-        }
-        XlProvisionOpen();
+        app_task_manager_request_switch(APP_PAGE_PROVISION);
         break;
     case FLIP_ACTION_VOLUME:
         s_volume = value;
@@ -345,6 +473,19 @@ void OnHomeAction(flip_action_t action, int value) {
 void UiTick(lv_timer_t* timer) {
     (void)timer;
 
+    if (s_startup_backlight == StartupBacklight::AwaitingScan) {
+        // IDF 6.1 在 DMA 完成中断中挂接下一帧；提交时可能已有旧帧中断在途。
+        // 留出一次在途中断、一次换缓冲和一次完整扫描，然后才恢复背光。
+        const uint32_t frames = s_frame_count.load(std::memory_order_relaxed) - s_first_desktop_submit;
+        if (frames >= 3) {
+            Board::GetInstance().GetBacklight()->RestoreBrightness();
+            s_startup_backlight = StartupBacklight::On;
+            ESP_LOGI(TAG, "桌面首帧扫描完成，已恢复背光，提交后 DPI 完成 %" PRIu32 " 帧", frames);
+        }
+    } else if (s_startup_backlight == StartupBacklight::AwaitingSubmit) {
+        lv_obj_invalidate(lv_screen_active());
+    }
+
     // 界面消息每 50ms 排一次，聊天字幕才跟得上语音
     DrainUiQueue();
 
@@ -358,11 +499,12 @@ void UiTick(lv_timer_t* timer) {
     time_t now = time(nullptr);
     struct tm tm_now;
     char hhmm[8] = "--:--";
-    // tm_year >= 125 即 2025 年之后，用来判断是否已经校过时
-    if (localtime_r(&now, &tm_now) != nullptr && tm_now.tm_year >= 125) {
+    const bool clock_valid = localtime_r(&now, &tm_now) != nullptr && tm_now.tm_year >= 125;
+    if (clock_valid) {
         strftime(hhmm, sizeof(hhmm), "%H:%M", &tm_now);
     }
     xz_shell_set_clock(hhmm);
+    desktop_home_set_clock(hhmm, clock_valid ? &tm_now : nullptr);
 
     auto& wifi = WifiManager::GetInstance();
     const DeviceState app_state = Application::GetInstance().GetDeviceState();
@@ -370,6 +512,11 @@ void UiTick(lv_timer_t* timer) {
     const auto notice = s_home_notice.Get(wifi.IsConnected(), wifi.IsConfigMode(),
                                           esp_timer_get_time() / 1000);
     flip_clock_set_notice(notice.title.c_str(), notice.detail.c_str());
+    desktop_home_set_notice(notice.title.c_str(), notice.detail.c_str());
+    const bool allow_weather_fetch =
+        (app_task_manager_current_page() == APP_PAGE_HOME) &&
+        (app_state == kDeviceStateIdle);
+    home_weather_poll(wifi.IsConnected() && !wifi.IsConfigMode(), allow_weather_fetch);
     static int s_last_level = -1;
     static int s_rssi_div = 0;
 
@@ -390,12 +537,18 @@ void UiTick(lv_timer_t* timer) {
         s_last_level = level;
     }
 
-    // 没配网就直接把触摸配网页弹出来（不需要用户先知道去点右上角）；
-    // 配好了自动收起。AP 的网页服务器要等到配网模式起来才能取列表。
+    // 没配网就直接把触摸配网页弹出来；配网完成连上 Wi-Fi 后自动返回桌面。
     if (wifi.IsConfigMode()) {
+        s_provision_saw_config_mode = true;
         XlProvisionOpen();
     } else if (wifi.IsConnected()) {
-        XlProvisionClose();
+        if (app_task_manager_current_page() == APP_PAGE_PROVISION) {
+            if (s_provision_saw_config_mode) {
+                app_task_manager_request_switch(APP_PAGE_HOME);
+            }
+        } else {
+            XlProvisionClose();
+        }
     }
 }
 
@@ -498,16 +651,42 @@ void Axs15260Display::SetupUI() {
     flip_clock_set_control_values(s_volume, s_brightness);
     flip_clock_set_action_cb(OnHomeAction);
 
+    xz_shell_set_emotion_resolver([](const char* name, void* ctx) {
+        return static_cast<Axs15260Display*>(ctx)->ResolveEmotion(name);
+    }, this);
     if (xz_shell_create() != ESP_OK) {
         ESP_LOGE(TAG, "XL 界面创建失败");
         return;
     }
-    // 状态栏「首页」按钮：打断当前会话回到时钟页
+    // 开机默认进入多应用图标桌面，先隐藏时钟页，按需切换
+    xz_shell_set_clock_visible(false);
+    xz_shell_set_chat_active(false);
+    if (desktop_home_create(lv_screen_active()) != ESP_OK) {
+        ESP_LOGE(TAG, "多应用桌面创建失败");
+        return;
+    }
+
+    RegisterDesktopPages();
+
+    // 任意页面语音唤醒小智时自动切入 AI 聊天页，对话结束回到桌面
+    xz_shell_set_auto_page_cb(
+        []() {
+            if (app_task_manager_current_page() != APP_PAGE_AI_CHAT) {
+                app_task_manager_request_switch(APP_PAGE_AI_CHAT);
+            }
+        },
+        []() {
+            if (app_task_manager_current_page() == APP_PAGE_AI_CHAT) {
+                app_task_manager_request_switch(APP_PAGE_HOME);
+            }
+        });
+
+    // 状态栏「首页」按钮：打断当前会话回到多应用桌面
     xz_shell_set_home_cb([]() {
         Application::GetInstance().Schedule([]() {
             Application::GetInstance().AbortSpeaking(kAbortReasonNone);
         });
-        xz_shell_enter_standby();
+        app_task_manager_request_switch(APP_PAGE_HOME);
     });
     // 对话页短点击：待机进入对话，回答期间打断；主任务再次检查状态。
     xz_shell_set_wake_cb([]() {
@@ -520,20 +699,26 @@ void Axs15260Display::SetupUI() {
         });
     });
 
-    s_display = this;
     s_ui_queue = xQueueCreate(32, sizeof(UiMsg*));
     if (s_ui_queue == nullptr) {
         ESP_LOGE(TAG, "创建界面消息队列失败");
         return;
     }
     XlProvisionStart();
+    XlProvisionSetCloseCallback([]() {
+        if (app_task_manager_current_page() == APP_PAGE_PROVISION) {
+            app_task_manager_request_switch(APP_PAGE_HOME);
+        }
+    });
     tick_timer_ = lv_timer_create(UiTick, 50, nullptr);
 
     auto codec = Board::GetInstance().GetAudioCodec();
     if (codec != nullptr) {
         codec->SetOutputVolume(s_volume);
     }
-    ESP_LOGI(TAG, "XL 桌搭界面已就绪：翻页时钟月历首页 + 三区对话页");
+    s_startup_backlight = StartupBacklight::AwaitingSubmit;
+    lv_obj_invalidate(lv_screen_active());
+    ESP_LOGI(TAG, "✅ 多应用桌面已就绪：6 图标启动器 + 时钟 + 小智AI + 股票 + 游戏厅 + ES8389频谱 + 配网");
 }
 
 // 下面几个入口都可能被小栈任务（如 sys_evt，2.3KB）调到，
@@ -575,43 +760,14 @@ void Axs15260Display::ShowNotification(const std::string& notification, int dura
     ShowNotification(notification.c_str(), duration_ms);
 }
 
-void Axs15260Display::ApplyEmotion(const char* name) {
-    // 表情集由 Assets 从 assets 分区装载后挂到主题上（见 main/assets.cc），
-    // 开机头几秒还没装好，那时候只能用内置静态表情顶着。
+const lv_image_dsc_t* Axs15260Display::ResolveEmotion(const char* name) {
     auto* theme = static_cast<LvglTheme*>(current_theme_);
-    auto collection = theme != nullptr ? theme->emoji_collection() : nullptr;
-    auto image = collection != nullptr ? collection->GetEmojiImage(name) : nullptr;
-
-    // ⚠️ 先把控件切回静态图源再释放旧 Gif，避免控件在释放瞬间短暂持有野指针。
-    if (gif_controller_) {
-        xz_shell_set_emotion("neutral");
-        gif_controller_->Stop();
-        gif_controller_.reset();
-    }
-
-    if (image == nullptr) {
-        xz_shell_set_emotion(name);
-        return;
-    }
-
-    if (image->IsGif()) {
-        gif_controller_ = std::make_unique<LvglGif>(image->image_dsc());
-        if (gif_controller_->IsLoaded()) {
-            // 每解一帧就把新的 dsc 推给表情控件
-            gif_controller_->SetFrameCallback([this]() {
-                xz_shell_set_emotion_image(gif_controller_->image_dsc());
-            });
-            xz_shell_set_emotion_image(gif_controller_->image_dsc());
-            gif_controller_->Start();
-            return;
-        }
-        ESP_LOGW(TAG, "动态表情 %s 解码失败，退回静态表情", name);
-        gif_controller_.reset();
-        xz_shell_set_emotion(name);
-        return;
-    }
-
-    xz_shell_set_emotion_image(image->image_dsc());
+    auto collection = theme ? theme->emoji_collection() : nullptr;
+    if (!collection) return nullptr;
+    std::string key = std::string("studio_") + name;
+    auto image = collection->GetEmojiImage(key.c_str());
+    if (!image && key != "studio_neutral") image = collection->GetEmojiImage("studio_neutral");
+    return image && !image->IsGif() ? image->image_dsc() : nullptr;
 }
 
 // 状态栏由 flip_clock/xz_shell 自己画，基类那套图标标签在本板不存在
@@ -619,7 +775,7 @@ void Axs15260Display::UpdateStatusBar(bool update_all) {
     (void)update_all;
 }
 
-// 配色由首页亮度菜单里的三个主题控制（暖琥珀/浅灰/午夜蓝），不接 xiaozhi 主题
+// 配色由首页亮度菜单里的三个主题控制（象牙白/浅枫木/赤陶），不接 xiaozhi 主题
 void Axs15260Display::SetTheme(Theme* theme) {
     current_theme_ = theme;
 }

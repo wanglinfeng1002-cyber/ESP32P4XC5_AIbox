@@ -13,11 +13,17 @@ typedef void (*xz_shell_wake_cb_t)(void);
 esp_err_t xz_shell_create(void);
 void xz_shell_set_wake_cb(xz_shell_wake_cb_t cb);
 void xz_shell_set_home_cb(xz_shell_wake_cb_t cb);
+// 多应用桌面联动：当小智进入聆听/说话或返回待机时通知页面管理器自动切页
+void xz_shell_set_auto_page_cb(xz_shell_wake_cb_t on_chat_active,
+                               xz_shell_wake_cb_t on_chat_idle);
+void xz_shell_set_clock_visible(bool visible);
+void xz_shell_set_chat_active(bool active);
 void xz_shell_set_status(xz_shell_state_t state, const char *text);
 xz_shell_state_t xz_shell_state_from_status(const char *text);
+typedef const lv_image_dsc_t *(*xz_emotion_resolver_t)(const char *name, void *context);
+void xz_shell_set_emotion_resolver(xz_emotion_resolver_t resolver, void *context);
 void xz_shell_set_emotion(const char *emotion);
-/* 直接指定图源（动态表情每帧都要换 dsc）。dsc 的生命周期由调用方负责，
-   换表情前必须先用新的 dsc 覆盖，否则控件会留着已释放的指针。 */
+// 图源在显示期间由调用方持有。
 void xz_shell_set_emotion_image(const lv_image_dsc_t *dsc);
 void xz_shell_add_message(xz_shell_role_t role, const char *text);
 void xz_shell_clear_messages(void);

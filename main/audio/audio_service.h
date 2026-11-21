@@ -51,6 +51,7 @@
 #define AS_EVENT_AUDIO_TESTING_RUNNING (1 << 0)
 #define AS_EVENT_WAKE_WORD_RUNNING (1 << 1)
 #define AS_EVENT_AUDIO_PROCESSOR_RUNNING (1 << 2)
+#define AS_EVENT_PCM_TAP_RUNNING (1 << 3)
 #define AS_EVENT_AUDIO_INPUT_STOP_REQUEST (1 << 4)
 
 #define AS_OPUS_GET_FRAME_DRU_ENUM(duration_ms)                  \
@@ -115,6 +116,11 @@ class AudioService {
 public:
     AudioService();
     ~AudioService();
+
+    // 全局麦克风 PCM 旁路监听（供实时音乐频谱复用 ES8389 采集流，避免重复占用 I2S/I2C）
+    using InputPcmTapCb = void (*)(const int16_t* data, size_t sample_count, int channels,
+                                   void* user_ctx);
+    static void SetGlobalInputPcmTap(InputPcmTapCb cb, void* user_ctx);
 
     void Initialize(AudioCodec* codec);
     void Start();

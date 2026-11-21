@@ -133,6 +133,7 @@ static void rem_poll_cb(lv_timer_t *t)
         lv_obj_t *del = lv_obj_create(row);
         lv_obj_remove_style_all(del);
         lv_obj_set_size(del, 40, POPUP_BT_ROW_H);
+        studio_add_wood_key(del, STUDIO_KEY_MAPLE);
         lv_obj_add_flag(del, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_clear_flag(del, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_align(del, LV_ALIGN_RIGHT_MID, 0, 0);
@@ -172,7 +173,7 @@ static void build_reminder_icon(struct flip_clock *c)
 {
     const flip_theme_t *th = theme_at(s_theme_idx);
 
-    lv_obj_t *btn = lv_obj_create(c->root);
+    lv_obj_t *btn = lv_obj_create(c->controls_panel);
     lv_obj_remove_style_all(btn);
     lv_obj_set_size(btn, 56, 56);
     lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
@@ -197,7 +198,7 @@ static void build_reminder_icon(struct flip_clock *c)
     lv_obj_align(c->rem_badge, LV_ALIGN_TOP_RIGHT, 0, -4);
 
     /*  每天闹钟图标 */
-    lv_obj_t *abtn = lv_obj_create(c->root);
+    lv_obj_t *abtn = lv_obj_create(c->controls_panel);
     lv_obj_remove_style_all(abtn);
     lv_obj_set_size(abtn, 56, 56);
     lv_obj_clear_flag(abtn, LV_OBJ_FLAG_SCROLLABLE);

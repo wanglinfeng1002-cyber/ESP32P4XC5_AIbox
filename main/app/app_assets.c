@@ -5,15 +5,16 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "app_static_images.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
 static const char *TAG = "app_assets";
 
 LV_FONT_DECLARE(app_font_dingtalk_20);
+LV_FONT_DECLARE(app_font_alimama_40);
 LV_FONT_DECLARE(lv_font_montserrat_24);
 
+static lv_font_t s_title_40_font;
 static bool s_init_done = false;
 
 #if LVGL_VERSION_MAJOR >= 9
@@ -86,11 +87,12 @@ esp_err_t app_assets_init(void) {
 
   const int64_t start_us = esp_timer_get_time();
   // 字体已全部编进固件（generated_assets/*.c），不再挂载素材分区。
+  s_title_40_font = app_font_alimama_40;
+  s_title_40_font.fallback = &app_font_dingtalk_20;
   verify_home_font_glyphs();
   s_init_done = true;
   ESP_LOGI(TAG,
-           "✅ 素材已就绪: 字体=DingTalk25, 图片=%u, 用时 %lld ms",
-           (unsigned)app_static_images_count(),
+           "✅ 素材已就绪: 字体=DingTalk25+Alimama40, 用时 %lld ms",
            (long long)((esp_timer_get_time() - start_us) / 1000));
   return ESP_OK;
 }
@@ -99,8 +101,16 @@ const lv_font_t *app_assets_font_ui_25(void) {
   return &app_font_dingtalk_20;
 }
 
+const lv_font_t *app_assets_font_title_40(void) {
+  return s_init_done ? &s_title_40_font : &app_font_dingtalk_20;
+}
+
 const lv_font_t *app_assets_font_number_24(void) {
   return &lv_font_montserrat_24;
+}
+
+const lv_font_t *app_assets_font_number_40(void) {
+  return &app_font_alimama_40;
 }
 
 const lv_font_t *app_assets_font_body_25(void) {
@@ -111,8 +121,16 @@ const lv_font_t *app_assets_get_font_20(void) {
   return app_assets_font_ui_25();
 }
 
+const lv_font_t *app_assets_get_font_40(void) {
+  return app_assets_font_title_40();
+}
+
 const lv_font_t *app_assets_get_number_24(void) {
   return app_assets_font_number_24();
+}
+
+const lv_font_t *app_assets_get_number_40(void) {
+  return app_assets_font_number_40();
 }
 
 const lv_font_t *app_assets_get_alimama_20(void) {
@@ -120,5 +138,6 @@ const lv_font_t *app_assets_get_alimama_20(void) {
 }
 
 const lv_image_dsc_t *app_assets_get_image(app_image_id_t id) {
-  return app_static_images_get(id);
+  (void)id;
+  return NULL;
 }

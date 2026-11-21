@@ -1,6 +1,12 @@
 # XL 主界面与 AI 对话移植
 
-界面源码本身来自 `D:/Embedded/AC792/AC792N-XiaoZhi-XL`（应用目录
+6.2 寸首页固定使用暖木工作室场景。数字时钟与摆件指针读取同一份本地时间，日期显示到年、月、日和星期。等待校时时数字时钟显示占位符，台钟隐藏指针。右上角显示天气图标、气温、城市和气象发布时间。设备联网后通过 HTTPS 查询 UAPI，按出口 IP 自动定位，每 30 分钟刷新。查询失败后 5 分钟重试；有缓存时标注“上次”，首次获取前显示等待状态。
+
+[ImageGen 原画](../../docs/desktop-themes)中的 `studio-scene.png` 由 `tools/pack_desktop_theme.py` 转为原生分辨率的 RGB565 整景图，在 1280×452 横屏上由 LVGL 合成。时间、日期、通知和应用名称由固件实时绘制。六个应用同时可见，点击摆件或下方名称可直接启动，右侧路由器摆件可直接进入配网。
+
+仓库默认关闭天气和股票查询。要启用，请在本机创建 `main/ui/desktop_services.local.h`，用 C 字符串宏 `DESKTOP_WEATHER_URL` 设置天气查询完整地址，用 `DESKTOP_STOCK_BASE_URL` 和 `DESKTOP_STOCK_LICENCE` 设置行情服务地址和授权码，然后运行 `idf.py build`。Git 忽略此文件。启用服务后生成的本机固件包含所配置的值。
+
+界面源码来自 `AC792N-XiaoZhi-XL`（应用目录
 `sdk/apps/AC7923AF_XiaoZhi_AXS15260D_6_2in`，参考分支 HEAD `51d0200`）。
 
 ⚠️ 2026-09-10 起，本工程的框架已整体换成 xiaozhi-esp32（`xiaozhi-p4c5` 分支那套
@@ -47,25 +53,29 @@
 - 开机版本检查阶段显示实际状态文本，只有收到六位激活码时才显示“激活码”。本次约 150 秒串口采集覆盖提醒播放和配网后重新联网，未见崩溃或死锁；不等同于长期稳定性验证。
 - 最终文案版本为 `build/xiaozhi.bin`（6,066,480 字节，SHA256 `1cbf1f42eea2f202050cc672cf3c3b67c315b45fb62860d02e9b404ec7445c00`），应用烧录日志为 `.cache/home-notice-final-flash.log`，最终启动日志为 `.cache/home-notice-final-boot.log`。
 
-- 开机直接创建时钟月历首页，首帧完成后点亮背光，不加载开机动画。
-- 首页左侧 700 像素：四张 150×236 的时分翻页卡、日期和星期；右侧 580 像素：Wi-Fi 状态、当月月历、音量、亮度和 AI 按钮。
+- 开机进入暖木桌面，点台钟或“翻页时钟”打开全屏时钟。
+- 翻页时钟进入时默认全屏显示时、分、秒，六张 170×332 翻页卡横向居中，日期和星期在底部。右上角“设置”保留提醒、配网、音量、亮度和 AI 入口，点“时钟”回到六位时钟。
 - 首页背景不触发对话；点击 AI 图标或说“你好小智”进入聊天。点击 Wi-Fi 区域可扫描、输入密码并连接网络，获取 IP 后保存凭据。
-- 右上角只保留 Wi-Fi 信号图标；未联网时不写「点击配网」，而是直接弹出配网页。
-- 亮度菜单包含暖琥珀、浅灰、午夜蓝三个主题；音量控制本机 ES8389。音量、亮度与主题在停止操作 1.5 秒后写入 NVS。
+- 时钟设置面板右上角的 Wi-Fi 信号图标可进入配网。
+- 亮度菜单包含象牙白、浅枫木、赤陶三个主题；音量控制本机 ES8389。音量、亮度与主题在停止操作 1.5 秒后写入 NVS。
 - 对话页状态栏高 56，表情区宽 460，聊天区宽 820。用户气泡右对齐，小智左对齐，系统提示居中。
 - 同一轮 TTS 的分句合并为一条回复，TTS 结束或新用户消息结束合并；单泡合并上限 4096 字节，超过后另起一泡。历史最多 40 条。
 - 聆听/回答状态自动退出首页；活动对话不会因 20 秒没有触摸而返回时钟。服务端结束会话后回首页并重新开启唤醒检测；聊天页的“首页”按钮停止当前录音/播放并请求打断。
-- 无有效系统时间时显示 `00:00` 和“等待联网校时”；联网后启用 SNTP。日期、星期和月历在本地计算，不再请求天气、万年历或黄历数据，也不显示对应的占位内容。
+- 无有效系统时间时显示 `00:00:00` 和“等待联网校时”；联网后启用 SNTP。日期和星期在本地计算，不再请求天气、万年历或黄历数据，也不显示对应的占位内容。
+
+## 暖木子页面
+
+音乐频谱、AI 聊天、翻页时钟、股票行情、游戏大厅和配网设置共用 `docs/desktop-themes/studio-room.png` 的空桌面场景。固件保存一份 320×113 的 RGB888 底图，在 LVGL 中放大到 1280×452。游戏大厅另用 `studio-games.png` 的三件木质游戏摆件作为入口。2048 用带木纹的数字块，小恐龙在桌面跑道上跳过木雕障碍，打砖块使用深色台面、木框和带刻纹的道具砖。频谱使用深色表盘，行情保留红涨绿跌，聊天待机时显示桌面机器人，其他表情继续由对话状态驱动。频谱、聊天、行情和配网页使用 ImageGen 生成的象牙色哑光底图（`docs/desktop-themes/studio-ivory.png`），每个底板绘制一次。木质按键、游戏棋子和仪表木框保留材质，翻页数字卡片使用素色倒角。时钟的三个已保存主题索引依次对应象牙白、浅枫木和赤陶。
 
 ## 文件归属
 
 | 文件 | 内容 |
 | --- | --- |
-| `clock_home/flip_clock.c` | 从 XL 提取的数字预渲染、翻片动画、月历、布局、配色及 P4 控制适配 |
+| `clock_home/flip_clock.c` | 从 XL 提取的数字预渲染、翻片动画、布局、配色及 P4 控制适配 |
 | `clock_home/flip_clock_home_icons.inc` | XL 原有首页图标像素 |
 | `clock_home/flip_clock_weather_icons.c` | XL 原有天气图标像素 |
 | `shell/xz_shell.c` | 三区对话页、表情切换、分句合并与首页切换 |
-| `emoji/` | 历史分支的 21 种 Twemoji64 表情 |
+| `../assets/studio_emotions/` | 暖木机器人的 21 种静态情绪表情 |
 | `../boards/sila-p4c5-6.2in/axs15260_display.cc` | 面板/LVGL 初始化，以及本界面与 xiaozhi 框架之间的全部适配 |
 
 `clock_home` 使用 LVGL 9.5 的画布与图像 API，数字缓存约 691 KiB 放在 PSRAM。
@@ -75,34 +85,7 @@
 
 ## 表情素材
 
-字体构建改为明确列出正在使用的 DingTalk25、Segoe UI260 和静态图标源文件。已移除未使用的 DingTalk40、Bebas320、Alimama20 字体源，以及标题 40px、大数字 40px、Bebas320 的访问器、旧接口和游戏字体预热调用链；Montserrat40 同时停用。移除项原先已被链接器裁剪，此次主要消除误引用和无效编译，不代表固件缩小约 810 KiB。
-
-双绘制单元的配置、锁顺序与验证方法见 [LVGL 适配说明](../boards/sila-p4c5-6.2in/LVGL_RENDERING.md)。
-
-首选 **21 个 240×240 的 3D 动态表情**（`main/assets/emoji3d_240/*.gif`，
-来自 microsoft/fluentui-emoji-animated，MIT），随 assets 分区烧录，
-由 `Assets`（main/assets.cc）解析 index.json 后挂到主题的表情集上，
-`Axs15260Display::ApplyEmotion()` 用 `LvglGif` 播放，每解一帧推给表情控件。
-
-⚠️ 这套素材 7.0MB，双 OTA 槽腾不出空间，所以 `partitions/v2/16m_xl.csv`
-**砍掉了备用 OTA 槽**（经用户确认：以后只走 USB 烧录）：
-单 app 槽 6MB + assets 9.875MB，实测 assets 镜像 10,167,624 字节，余约 183KB。
-换素材前先算这笔账，超了 `idf.py build` 不会报错，只有烧录时才发现装不下。
-
-⚠️ GIF 解码缓冲约 288KB（`5 × 240 × 240` + LZW 缓存），靠
-`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096` 落到 PSRAM；这项若被改小到大于
-288KB，缓冲会挤进只剩 70KB 的内部 RAM 直接失败。
-
-固件里仍保留下面那 21 个静态 Twemoji（约 258KB）作为兜底：assets 还没装载完
-（开机前 8 秒）、或者遇到素材里没有的情绪名（如 xiaozhi 激活时用的
-`microchip_ai`），就退回静态图。
-
-## 静态兜底表情来源
-
-映射来自本仓库 `xiaozhi-p4c5` 分支（本地引用 `d32596f`）的
-`main/display/lvgl_display/emoji_collection.cc`，对应依赖 `78/xiaozhi-fonts ~1.6.0`。
-实际像素取自本机 `E:/ESP32P4/xiaozhi-esp32-2.2.4/managed_components/78__xiaozhi-fonts`
-的 1.6.0 组件，仅适配 LVGL 头文件路径，未重绘表情。64×64 以四倍缩放显示。
+聊天页使用 ImageGen 生成的 21 张暖木机器人静态 PNG，位于 `main/assets/studio_emotions/`。服务端情绪变化时切换对应图像，资源分区加载前显示内置桌面机器人。
 
 支持 neutral、happy、laughing、funny、sad、angry、crying、loving、embarrassed、
 surprised、shocked、thinking、winking、cool、relaxed、delicious、kissy、confident、
@@ -115,7 +98,7 @@ sleepy、silly、confused。未知情绪回落 neutral；小智 `llm.emotion` �
 设备端及服务端 AEC 关闭，回答期间停用录音上传和唤醒词检测，待机仍可说“你好小智”。
 
 不移植蓝牙音响播放、蓝牙扫描/配对、杰理旋钮、开机动画及品牌 GIF。
-没有绑定 P4 电池数据源，不显示虚构电量。月历显示本地计算的当月日期，日期单元格不再打开黄历查询。
+没有绑定 P4 电池数据源，不显示虚构电量。时钟底部显示本地日期和星期。
 闹钟与任务计划已于 2026-09-10 补齐，详见 [提醒文档](../services/reminder/README.md)。
 
 唤醒模型沿用默认 `CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=y`，不是客户自定义唤醒词。
@@ -123,7 +106,7 @@ sleepy、silly、confused。未知情绪回落 neutral；小智 `llm.emotion` �
 2026-09-09 按用户要求通过 COM107 烧录 ESP32-P4 v1.3，六个分区均通过哈希校验，未提交或推送。
 复位后的串口日志确认：约 2.43 秒创建 XL 首页，2.56 秒开启背光，16.72 秒获得 IP，
 17.04 秒完成 SNTP 校时，18.67 秒连接小智 MQTT，18.74 秒启用 `wn9_nihaoxiaozhi_tts` 监听。
-上述历史验证中的天气和万年历服务现已移除；实际语音触发、TTS 听感及屏幕观感仍需现场确认。
+上述历史验证中的旧天气和万年历服务已移除；当前桌面天气单独查询；实际语音触发、TTS 听感及屏幕观感仍需现场确认。
 现场反馈的无法唤醒问题已定位：16 kHz 输入无需重采样器，但原读取函数把空重采样器判为失败，在读取麦克风前直接返回，唤醒与对话录音都受影响。
 已参照 `xiaozhi-p4c5` 的 `AudioService::ReadAudioData` 增加同采样率 PCM 直通；`tools/tests/xiaozhi_audio_input_test.py` 验证 16 kHz 直通、48 kHz 转换、通道选择与失败处理。
 日志中的“监听已启动”仅表示任务初始化完成；实际采样需检查输入能量日志，识别成功需看到“唤醒词触发”。

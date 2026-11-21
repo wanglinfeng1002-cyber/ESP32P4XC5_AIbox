@@ -80,6 +80,10 @@ CONFIG_LV_USE_SNAPSHOT=y
 CONFIG_LV_USE_BUILTIN_MALLOC=y
 # CONFIG_LV_USE_CLIB_MALLOC is not set
 CONFIG_LV_MEM_SIZE_KILOBYTES=4096
+# Cache decoded PNG emotion bitmaps inside the PSRAM LVGL pool to avoid
+# per-redraw CPU LodePNG decoding on the AI chat page.
+CONFIG_LV_CACHE_DEF_SIZE=1048576
+CONFIG_LV_IMAGE_HEADER_CACHE_DEF_CNT=16
 
 # ============================================================================
 # AXS15260D settings validated on the 6.2in-desk-setup branch.
