@@ -513,10 +513,6 @@ void UiTick(lv_timer_t* timer) {
                                           esp_timer_get_time() / 1000);
     flip_clock_set_notice(notice.title.c_str(), notice.detail.c_str());
     desktop_home_set_notice(notice.title.c_str(), notice.detail.c_str());
-    const bool allow_weather_fetch =
-        (app_task_manager_current_page() == APP_PAGE_HOME) &&
-        (app_state == kDeviceStateIdle);
-    home_weather_poll(wifi.IsConnected() && !wifi.IsConfigMode(), allow_weather_fetch);
     static int s_last_level = -1;
     static int s_rssi_div = 0;
 

@@ -2,7 +2,6 @@
 #include "desktop_home.h"
 #include "desktop_theme.h"
 #include "studio_style.h"
-#include "flip_clock_weather_icons.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,8 +24,6 @@ static lv_obj_t *s_time_label;
 static lv_obj_t *s_date_label;
 static lv_obj_t *s_notice_label;
 static lv_obj_t *s_weather_label;
-static lv_obj_t *s_weather_detail;
-static lv_obj_t *s_weather_icon;
 static lv_obj_t *s_app_hit[DESKTOP_APP_COUNT];
 static lv_obj_t *s_app_label[DESKTOP_APP_COUNT];
 static lv_obj_t *s_dial;
@@ -62,7 +59,6 @@ static void apply_style(void) {
   lv_obj_set_style_text_color(s_date_label, ink, 0);
   lv_obj_set_style_text_color(s_notice_label, ink, 0);
   lv_obj_set_style_text_color(s_weather_label, ink, 0);
-  lv_obj_set_style_text_color(s_weather_detail, ink, 0);
 
   // 相邻物件以两者中心的中点划分热区，文字与物件共享同一次点击。
   for (int i = 0; i < DESKTOP_APP_COUNT; ++i) {
@@ -153,22 +149,13 @@ esp_err_t desktop_home_create(lv_obj_t *parent) {
   lv_label_set_text(s_notice_label, "");
   lv_obj_add_flag(s_notice_label, LV_OBJ_FLAG_HIDDEN);
 
-  s_weather_icon = lv_image_create(s_root);
-  lv_obj_align(s_weather_icon, LV_ALIGN_TOP_RIGHT, -42, 23);
-  lv_obj_add_flag(s_weather_icon, LV_OBJ_FLAG_HIDDEN);
   s_weather_label = lv_label_create(s_root);
   lv_obj_set_width(s_weather_label, 275);
   lv_obj_set_style_text_font(s_weather_label, app_assets_font_ui_25(), 0);
   lv_obj_set_style_text_align(s_weather_label, LV_TEXT_ALIGN_RIGHT, 0);
   lv_label_set_long_mode(s_weather_label, LV_LABEL_LONG_DOT);
-  s_weather_detail = lv_label_create(s_root);
-  lv_obj_set_width(s_weather_detail, 335);
-  lv_obj_align(s_weather_detail, LV_ALIGN_TOP_RIGHT, -45, 79);
-  lv_obj_set_style_text_font(s_weather_detail, app_assets_font_ui_25(), 0);
-  lv_obj_set_style_text_align(s_weather_detail, LV_TEXT_ALIGN_RIGHT, 0);
-  lv_obj_set_style_text_opa(s_weather_detail, LV_OPA_80, 0);
-  lv_label_set_long_mode(s_weather_detail, LV_LABEL_LONG_DOT);
-  desktop_home_set_weather(NULL, false);
+  lv_obj_align(s_weather_label, LV_ALIGN_TOP_RIGHT, -45, 34);
+  lv_label_set_text(s_weather_label, "天气未启用");
 
   for (int i = 0; i < DESKTOP_APP_COUNT; ++i) {
     const app_page_descriptor_t *app = app_page_catalog_home_nav_get(i);
@@ -238,36 +225,6 @@ void desktop_home_set_clock(const char *hhmm, const struct tm *local_time) {
   if (s_date_label && strcmp(lv_label_get_text(s_date_label), date_week) != 0) {
     lv_label_set_text(s_date_label, date_week);
   }
-}
-
-static const lv_image_dsc_t *weather_icon(const char *condition) {
-  if (strstr(condition, "雷")) return &flip_weather_img_thunderstorm;
-  if (strstr(condition, "雪")) return &flip_weather_img_snow;
-  if (strstr(condition, "雨")) return &flip_weather_img_rain;
-  if (strstr(condition, "多云")) return &flip_weather_img_partly_cloudy;
-  if (strstr(condition, "阴") || strstr(condition, "云")) return &flip_weather_img_cloudy;
-  if (strstr(condition, "晴")) return &flip_weather_img_sunny;
-  return NULL;
-}
-
-void desktop_home_set_weather(const home_weather_t *weather, bool stale) {
-  if (!s_weather_label) return;
-  const lv_image_dsc_t *icon = weather ? weather_icon(weather->condition) : NULL;
-  if (icon) {
-    lv_image_set_src(s_weather_icon, icon);
-    lv_obj_remove_flag(s_weather_icon, LV_OBJ_FLAG_HIDDEN);
-  } else {
-    lv_obj_add_flag(s_weather_icon, LV_OBJ_FLAG_HIDDEN);
-  }
-  lv_obj_align(s_weather_label, LV_ALIGN_TOP_RIGHT, icon ? -103 : -45, 34);
-  if (!weather) {
-    lv_label_set_text(s_weather_label, stale ? "天气暂不可用" : "天气待更新");
-    lv_label_set_text(s_weather_detail, "");
-    return;
-  }
-  lv_label_set_text_fmt(s_weather_label, "%s  %d℃", weather->condition, weather->temperature);
-  lv_label_set_text_fmt(s_weather_detail, "%s%s  %s", stale ? "上次 · " : "",
-                        weather->city, weather->report_time);
 }
 
 void desktop_home_set_notice(const char *title, const char *detail) {

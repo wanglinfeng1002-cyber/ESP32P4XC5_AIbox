@@ -296,7 +296,6 @@ elseif(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN)
     list(APPEND SOURCES ${XL_UI_SOURCES}
         "ui/launcher/desktop_home.c"
         "ui/launcher/desktop_theme.c"
-        "ui/launcher/home_weather.c"
         "ui/flip_clock/fonts/lv_font_segoeui_260.c"
         "app/generated_assets/app_font_dingtalk_20.c"
         "app/generated_assets/app_font_alimama_40.c"
@@ -1303,15 +1302,6 @@ idf_component_register(SRCS ${SOURCES}
                         xiaozhi-fonts
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
-
-if(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN)
-    # 跟踪本机配置的增删，确保移除授权码后增量构建也能清除旧值。
-    file(GLOB desktop_local_config CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ui/desktop_services.local.h")
-    if(desktop_local_config)
-        set_property(SOURCE ui/launcher/home_weather.c ui/stock/stock_api.c
-                     APPEND PROPERTY COMPILE_DEFINITIONS DESKTOP_HAS_LOCAL_SERVICES)
-    endif()
-endif()
 
 if(CONFIG_BOARD_TYPE_SILA_P4C5_6_2IN AND CONFIG_LV_OS_FREERTOS)
     include(${CMAKE_CURRENT_SOURCE_DIR}/boards/sila-p4c5-6.2in/lvgl_freertos_compat.cmake)

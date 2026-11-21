@@ -11,9 +11,7 @@
  * 优化项:
  *   - 左侧列表支持长按删除自选股
  *   - 右侧 header 使用 flex 布局避免文字重叠
- *   - 底部信息栏成交量取实时行情数据
  *   - 列表行有按下态视觉反馈
- *   - 弹窗查询任务使用取消标志避免 vTaskDelete 资源泄漏
  *   - lbl_code 统一字体
  *   - 弹窗高度适配 452px 屏幕
  */
@@ -21,16 +19,9 @@
 #include "ui_stock_viewer.h"
 #include "app_nav_button.h"
 #include "studio_style.h"
-#include "app_page_runtime.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/idf_additions.h"
-#include "freertos/task.h"
-#include "stock_api.h"
 #include "stock_store.h"
 #include "kline_cache.h"
-static inline bool sd_scanner_is_mounted(void) { return false; }
-#include "wifi_scanner.h"
 #include "app_assets.h"
 #include <inttypes.h>
 #include <string.h>
@@ -47,13 +38,7 @@ static const char *TAG = "ui_stock";
 #define DKLINE_BARS  120    /* 日K线最多120根(含SD卡历史缓存) */
 #define PANEL_W      320   /* 左侧面板宽度 */
 #define ITEM_H       80    /* 每支股票行高(填满452px屏幕) */
-#define RT_MS        8000
 #define SWIPE_THRESHOLD 60 /* 滑动切换阈值(像素) */
-#define STOCK_TASK_PRIO 2  /* 🧵 股票网络任务低优先级，退出后不抢游戏/LVGL */
-#define STOCK_QUERY_STACK_BYTES 6144  /* 🧵 查询任务栈放到 PSRAM，避免内部 RAM 不足 */
-#define STOCK_DATA_STACK_BYTES 8192  /* 📊 实时任务栈放到 PSRAM，避免内部 RAM 连续块不足 */
-#define STOCK_TIMELINE_STACK_BYTES 6144  /* 📈 分时任务栈放到 PSRAM，提升页面切换后的创建成功率 */
-#define STOCK_CLEANUP_STACK_BYTES 3072  /* 🧹 清理任务栈同样使用 PSRAM，减少内部 RAM 压力 */
 
 /* 图表模式 */
 typedef enum {
@@ -86,7 +71,6 @@ typedef enum {
 static char         s_codes[MAX_STOCKS][20] = {0};
 static int          s_count  = 0;
 static int          s_sel    = 0;
-static bool         s_kline_dirty = true;
 
 static stock_info_t           s_rt[MAX_STOCKS]       = {0};
 static stock_timeline_point_t s_timeline[KLINE_BARS] = {0};
@@ -94,7 +78,6 @@ static int                    s_timeline_count       = 0;
 static stock_kline_point_t    s_dkline[DKLINE_BARS]  = {0};
 static int                    s_dkline_count         = 0;
 static chart_mode_t           s_chart_mode           = CHART_MODE_TIMELINE;
-static bool                   s_dkline_loaded        = false; /* 当前选中股票日K是否已加载 */
 
 /* ─── UI 控件 ────────────────────────────────────── */
 typedef struct {
@@ -334,28 +317,12 @@ static lv_obj_t *s_info_vol   = NULL;
 static lv_obj_t *s_modal       = NULL;
 static lv_obj_t *s_ta_input    = NULL;
 static lv_obj_t *s_lbl_result  = NULL;
-static lv_obj_t *s_btn_confirm = NULL;
 static char      s_input_buf[8]   = {0};
-static char      s_query_code[8]  = {0};
-static char      s_query_name[32] = {0};
-static char      s_query_result_text[64] = {0};
-static bool      s_query_result_ok = false;
-static uint32_t  s_query_seq = 0;
 
 /* 删除确认弹窗 */
 static lv_obj_t *s_del_modal   = NULL;
 static int       s_del_target  = -1;
 
-/* 任务 */
-static TaskHandle_t s_data_task     = NULL;
-static TaskHandle_t s_query_task    = NULL;
-static TaskHandle_t s_timeline_task = NULL;  /* 分时数据独立任务 */
-static TaskHandle_t s_cleanup_task  = NULL;  /* 🧹 退出后异步释放股票页缓存 */
-static volatile bool s_query_cancel = false;  /* 查询取消标志 */
-static volatile bool s_stock_visible = false;  /* 页面可见时才允许后台刷新 UI */
-static volatile bool s_stock_stop = true;      /* 页面隐藏时通知刷新任务退出 */
-static volatile bool s_cleanup_pending = false;
-static volatile bool s_release_async_queued = false;
 
 /* ─── 前向声明 ───────────────────────────────────── */
 static void _build_left_panel(lv_obj_t *parent);
@@ -370,13 +337,6 @@ static void _set_selected(int idx);
 static lv_color_t _col(float pc);
 static void _open_add_modal(void);
 static void _close_modal(void);
-static void _data_task_fn(void *arg);
-static void _timeline_task_fn(void *arg);
-static void _query_task_fn(void *arg);
-static BaseType_t _start_query_task(void);
-static void _start_visible_tasks(void);
-static void _stop_visible_tasks(void);
-static bool _stock_task_delay_ms(uint32_t ms);
 static void _remove_stock(int idx);
 static void _open_del_confirm(int idx);
 static void _close_del_confirm(void);
@@ -390,11 +350,6 @@ static void _stock_load_codes(void);
 static void _stock_back_event_cb(lv_event_t *e);
 static void _stock_enable_gesture_bubble_tree(lv_obj_t *obj);
 static void _request_return_home(const char *reason);
-static bool _stock_tasks_active(void);
-static void _schedule_stock_cleanup(void);
-static void _stock_cleanup_task_fn(void *arg);
-static void _queue_stock_release_if_idle(void);
-static void _stock_release_ui_async(void *user_data);
 static bool _ensure_chart_canvas(void);
 static void _release_chart_canvas_cache(void);
 static int _timeline_slot_from_time(const char *time);
@@ -412,11 +367,6 @@ static void _stock_load_codes(void) {
 }
 
 /* ── 工具 ── */
-
-/* 判断是否为指数代码(399xxx=深市指数) */
-static bool _is_index_code(const char *code) {
-    return (code && strncmp(code, "399", 3) == 0);
-}
 
 static lv_color_t _col(float pc) {
     if (pc >  0.001f) return C_UP;
@@ -553,6 +503,7 @@ static bool _ensure_chart_canvas(void) {
     lv_obj_set_pos(s_canvas, 0, 0);
     lv_canvas_fill_bg(s_canvas, C_BG_MAIN, LV_OPA_COVER);
     lv_obj_remove_flag(s_canvas, LV_OBJ_FLAG_CLICKABLE);
+    if (s_no_data_label) lv_obj_move_foreground(s_no_data_label);
     s_px_buf = s_canvas_buf;
     s_px_stride = (int32_t)lv_canvas_get_draw_buf(s_canvas)->header.stride;
     ESP_LOGI(TAG, "📊 Canvas 画布创建成功: %dx%d, RGB888, stride=%ld",
@@ -581,27 +532,20 @@ static void _release_chart_canvas_cache(void) {
 
 void ui_stock_viewer_destroy(void) {
     ui_stock_viewer_hide();
-    ESP_LOGI(TAG, "✅ 股票查看器已挂起，等待后台任务退出后释放缓存");
 }
 
 void ui_stock_viewer_show(void) {
     if (!s_root) return;
-    s_cleanup_pending = false;
-    s_release_async_queued = false;
     s_returning_home = false;
     _ensure_chart_canvas();
     lv_obj_clear_flag(s_root, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_root);
-    s_stock_visible = true;
-    s_stock_stop = false;
     _redraw_current_chart();
-    _start_visible_tasks();
     ESP_LOGI(TAG, "🖥️ 股票查看器已显示");
 }
 
 void ui_stock_viewer_hide(void) {
     if (!s_root) return;
-    _stop_visible_tasks();
     lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);
     _clear_crosshair_ex(false);
     if (s_modal) {
@@ -610,7 +554,7 @@ void ui_stock_viewer_hide(void) {
     if (s_del_modal) {
         _close_del_confirm();
     }
-    _schedule_stock_cleanup();
+    _release_chart_canvas_cache();
     ESP_LOGI(TAG, "🖥️ 股票查看器已隐藏");
 }
 
@@ -625,10 +569,9 @@ void ui_stock_viewer_add_stock(const char *code) {
     strncpy(s_codes[idx], code, sizeof(s_codes[0]) - 1);
     memset(&s_rt[idx], 0, sizeof(stock_info_t));
     snprintf(s_rt[idx].code, sizeof(s_rt[0].code), "%s", code);
-    snprintf(s_rt[idx].name, sizeof(s_rt[0].name), "%s", s_query_name);
+    snprintf(s_rt[idx].name, sizeof(s_rt[0].name), "%s", code);
     s_count++;
     s_sel         = idx;
-    s_kline_dirty = true;
     _stock_save_codes();
 }
 
@@ -648,7 +591,6 @@ static void _remove_stock(int idx) {
     memset(&s_rt[s_count], 0, sizeof(stock_info_t));
     /* 修正选中索引 */
     if (s_sel >= s_count) s_sel = s_count > 0 ? s_count - 1 : 0;
-    s_kline_dirty = true;
     _stock_save_codes();
 }
 
@@ -980,7 +922,7 @@ static void _build_right_panel(lv_obj_t *parent) {
     /* "暂无数据" 标签 */
     s_no_data_label = lv_label_create(s_chart_container);
     /* "暂无数据" */
-    lv_label_set_text(s_no_data_label, "暂无数据");
+    lv_label_set_text(s_no_data_label, "暂无本地行情");
     lv_obj_center(s_no_data_label);
     lv_obj_set_style_text_color(s_no_data_label, C_TEXT_SEC, 0);
     lv_obj_set_style_text_font(s_no_data_label, app_assets_font_body_25(), 0);
@@ -1997,8 +1939,6 @@ static void _set_selected(int idx) {
     if (idx < 0 || idx >= s_count || idx == s_sel) return;
     int64_t t0 = esp_timer_get_time();
     s_sel = idx;
-    s_kline_dirty = true;
-    s_dkline_loaded = false;  /* 切换股票时重置日K加载标志 */
 
     /* 💾 从 SD 卡加载日K缓存，实现秒显 */
     int cached = kline_cache_load(s_codes[idx], s_dkline, DKLINE_BARS);
@@ -2009,8 +1949,6 @@ static void _set_selected(int idx) {
         s_dkline_count = 0;
     }
 
-    /* 不清空旧分时数据(保留上一支的图表避免空白闪烁, 新数据到后立即覆盖) */
-
     _update_list();
     _update_header();
     _update_info_bar();
@@ -2020,11 +1958,6 @@ static void _set_selected(int idx) {
     int64_t t3 = esp_timer_get_time();
     ESP_LOGI(TAG, "⏰ 切换耗时: SD=%lldms UI=%lldms 绘制=%lldms 总=%lldms",
              (t1 - t0) / 1000, (t2 - t1) / 1000, (t3 - t2) / 1000, (t3 - t0) / 1000);
-
-    /* ⚡ 唤醒分时任务立即拉取新股票分时(独立任务, 不被日K阻塞) */
-    if (s_stock_visible && !s_stock_stop && s_timeline_task) {
-        xTaskNotifyGive(s_timeline_task);
-    }
 }
 
 
@@ -2057,12 +1990,10 @@ static lv_obj_t *_make_btn(lv_obj_t *parent, const char *txt, int w, int h,
 
 static void _numkey_press(lv_event_t *e);
 static void _numkey_del(lv_event_t *e);
-static void _numkey_query(lv_event_t *e);
 static void _close_modal(void);
 static void _close_modal_event(lv_event_t *e);
 static void _confirm_add(lv_event_t *e);
 static void _refresh_input_display(void);
-static void _query_result_async(void *user_data);
 
 static void _open_add_modal(void) {
     if (s_count >= MAX_STOCKS) {
@@ -2071,8 +2002,6 @@ static void _open_add_modal(void) {
         return;
     }
     memset(s_input_buf, 0, sizeof(s_input_buf));
-    memset(s_query_code, 0, sizeof(s_query_code));
-    memset(s_query_name, 0, sizeof(s_query_name));
 
     s_modal = lv_obj_create(lv_screen_active());
     lv_obj_remove_style_all(s_modal);
@@ -2145,22 +2074,11 @@ static void _open_add_modal(void) {
                                 lv_color_hex(0xFFFFFF), _numkey_press);
     lv_obj_set_pos(bzero, 112, 0);
 
-    lv_obj_t *bquery = _make_btn(action_row, "查询", 138, 48,
-                                 C_ACCENT, _numkey_query);
-    lv_obj_set_pos(bquery, 198, 0);
-    lv_obj_set_style_bg_opa(bquery, LV_OPA_70, LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(bquery, LV_OPA_COVER,
+    lv_obj_t *add_button = _make_btn(action_row, "添加", 138, 48, C_ACCENT, _confirm_add);
+    lv_obj_set_pos(add_button, 198, 0);
+    lv_obj_set_style_bg_opa(add_button, LV_OPA_70, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(add_button, LV_OPA_COVER,
                             LV_PART_MAIN | LV_STATE_PRESSED);
-
-    /* 确认添加按钮(初始隐藏) */
-    s_btn_confirm = _make_btn(card,
-        "确认添加",
-        128, 36, C_ACCENT, _confirm_add);
-    lv_obj_align(s_btn_confirm, LV_ALIGN_TOP_RIGHT, -4, 0);
-    lv_obj_set_style_bg_opa(s_btn_confirm, LV_OPA_70, LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_btn_confirm, LV_OPA_COVER,
-                            LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_add_flag(s_btn_confirm, LV_OBJ_FLAG_HIDDEN);
 
     /* 关闭按钮 "X" */
     lv_obj_t *bclose = lv_obj_create(card);
@@ -2198,15 +2116,9 @@ static void _numkey_press(lv_event_t *e) {
     const char *txt = lv_label_get_text(lbl);
     if (!txt || !txt[0]) return;
 
-    if (s_query_task) {
-        s_query_cancel = true;
-    }
     if (s_lbl_result) {
         lv_label_set_text(s_lbl_result, "");
         lv_obj_set_style_text_color(s_lbl_result, C_TEXT_SEC, 0);
-    }
-    if (s_btn_confirm) {
-        lv_obj_add_flag(s_btn_confirm, LV_OBJ_FLAG_HIDDEN);
     }
 
     int len = strlen(s_input_buf);
@@ -2217,15 +2129,9 @@ static void _numkey_press(lv_event_t *e) {
 }
 
 static void _numkey_del(lv_event_t *e) {
-    if (s_query_task) {
-        s_query_cancel = true;
-    }
     if (s_lbl_result) {
         lv_label_set_text(s_lbl_result, "");
         lv_obj_set_style_text_color(s_lbl_result, C_TEXT_SEC, 0);
-    }
-    if (s_btn_confirm) {
-        lv_obj_add_flag(s_btn_confirm, LV_OBJ_FLAG_HIDDEN);
     }
 
     int len = strlen(s_input_buf);
@@ -2235,51 +2141,11 @@ static void _numkey_del(lv_event_t *e) {
     }
 }
 
-static void _numkey_query(lv_event_t *e) {
-    int len = strlen(s_input_buf);
-    if (len != 6) {
-        if (s_lbl_result)
-            lv_label_set_text(s_lbl_result,
-                "请输入6位代码");
-        return;
-    }
-
-    /* 取消之前的查询 */
-    if (s_query_task) {
-        s_query_cancel = true;
-        if (s_lbl_result) {
-            lv_label_set_text(s_lbl_result, "正在取消上次查询");
-        }
-        return;
-    }
-
-    if (s_lbl_result)
-        lv_label_set_text(s_lbl_result, "查询中...");
-    if (s_btn_confirm)
-        lv_obj_add_flag(s_btn_confirm, LV_OBJ_FLAG_HIDDEN);
-
-    snprintf(s_query_code, sizeof(s_query_code), "%s", s_input_buf);
-    s_query_cancel = false;
-    s_query_seq++;
-    if (_start_query_task() != pdPASS) {
-        s_query_task = NULL;
-        if (s_lbl_result) {
-            lv_label_set_text(s_lbl_result, "查询任务创建失败");
-            lv_obj_set_style_text_color(s_lbl_result, C_DOWN, 0);
-        }
-    }
-}
 
 static void _close_modal(void) {
-    /* 取消查询任务 */
-    if (s_query_task) {
-        s_query_cancel = true;
-    }
     if (s_modal) { lv_obj_delete(s_modal); s_modal = NULL; }
     s_ta_input   = NULL;
     s_lbl_result = NULL;
-    s_btn_confirm = NULL;
-    s_query_seq++;
 }
 
 static void _close_modal_event(lv_event_t *e) {
@@ -2288,7 +2154,10 @@ static void _close_modal_event(lv_event_t *e) {
 }
 
 static void _confirm_add(lv_event_t *e) {
-    if (strlen(s_input_buf) != 6) return;
+    if (strlen(s_input_buf) != 6) {
+        lv_label_set_text(s_lbl_result, "请输入6位代码");
+        return;
+    }
     /* 检查重复 */
     for (int i = 0; i < s_count; i++) {
         if (strcmp(s_codes[i], s_input_buf) == 0) {
@@ -2302,485 +2171,4 @@ static void _confirm_add(lv_event_t *e) {
     _update_list();
     _update_header();
     _update_info_bar();
-}
-
-static void _query_result_async(void *user_data) {
-    uint32_t seq = (uint32_t)(uintptr_t)user_data;
-    if (seq != s_query_seq || !s_stock_visible || !s_lbl_result) {
-        return;
-    }
-
-    lv_label_set_text(s_lbl_result, s_query_result_text);
-    lv_obj_set_style_text_color(s_lbl_result,
-                                s_query_result_ok ? C_ACCENT : C_DOWN, 0);
-    if (s_btn_confirm) {
-        if (s_query_result_ok) {
-            lv_obj_clear_flag(s_btn_confirm, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_btn_confirm, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-}
-
-static BaseType_t _start_query_task(void) {
-    const UBaseType_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    BaseType_t ret = xTaskCreateWithCaps(_query_task_fn, "stock_q",
-                                         STOCK_QUERY_STACK_BYTES, NULL,
-                                         STOCK_TASK_PRIO, &s_query_task, caps);
-    if (ret != pdPASS) {
-        size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        size_t int_lfb = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        size_t ps_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        size_t ps_lfb = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        ESP_LOGE(TAG,
-                 "❌ 股票查询任务创建失败: ret=%ld 内部RAM=%u/%u PSRAM=%u/%u",
-                 (long)ret, (unsigned)int_free, (unsigned)int_lfb,
-                 (unsigned)ps_free, (unsigned)ps_lfb);
-        return ret;
-    }
-
-    ESP_LOGI(TAG, "✅ 股票查询任务已创建(PSRAM栈 %d 字节)", STOCK_QUERY_STACK_BYTES);
-    app_page_runtime_track_task(APP_PAGE_STOCK, "stock_q", s_query_task);
-    return ret;
-}
-
-static BaseType_t _create_stock_psram_task(TaskFunction_t task_fn,
-                                           const char *name,
-                                           uint32_t stack_bytes,
-                                           UBaseType_t priority,
-                                           TaskHandle_t *handle) {
-    const UBaseType_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    BaseType_t ret = xTaskCreateWithCaps(task_fn, name, stack_bytes, NULL,
-                                         priority, handle, caps);
-    if (ret != pdPASS) {
-        size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        size_t int_lfb = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        size_t ps_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        size_t ps_lfb = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        ESP_LOGE(TAG,
-                 "❌ 股票任务创建失败: name=%s ret=%ld stack=%" PRIu32 " 内部RAM=%u/%u PSRAM=%u/%u",
-                 name, (long)ret, stack_bytes, (unsigned)int_free,
-                 (unsigned)int_lfb, (unsigned)ps_free, (unsigned)ps_lfb);
-    } else {
-        ESP_LOGI(TAG, "✅ 股票任务已创建: name=%s PSRAM栈=%" PRIu32 " 字节",
-                 name, stack_bytes);
-        if (handle && *handle) {
-            app_page_runtime_track_task(APP_PAGE_STOCK, name, *handle);
-        }
-    }
-    return ret;
-}
-
-static void _start_visible_tasks(void) {
-    if (!s_root || s_stock_stop) {
-        return;
-    }
-    if (!s_data_task) {
-        if (_create_stock_psram_task(_data_task_fn, "stock_data",
-                                     STOCK_DATA_STACK_BYTES, STOCK_TASK_PRIO,
-                                     &s_data_task) != pdPASS) {
-            s_data_task = NULL;
-        }
-    }
-    if (!s_timeline_task) {
-        if (_create_stock_psram_task(_timeline_task_fn, "timeline",
-                                     STOCK_TIMELINE_STACK_BYTES, STOCK_TASK_PRIO,
-                                     &s_timeline_task) != pdPASS) {
-            s_timeline_task = NULL;
-        }
-    } else {
-        xTaskNotifyGive(s_timeline_task);
-    }
-}
-
-static void _stop_visible_tasks(void) {
-    s_stock_visible = false;
-    s_stock_stop = true;
-    if (s_timeline_task) {
-        xTaskNotifyGive(s_timeline_task);
-    }
-    if (s_query_task) {
-        s_query_cancel = true;
-    }
-}
-
-static bool _stock_tasks_active(void) {
-    return s_data_task || s_timeline_task || s_query_task;
-}
-
-static void _schedule_stock_cleanup(void) {
-    if (!s_root || s_stock_visible) {
-        return;
-    }
-
-    s_cleanup_pending = true;
-    _queue_stock_release_if_idle();
-
-    if (!_stock_tasks_active() || s_cleanup_task) {
-        return;
-    }
-
-    if (_create_stock_psram_task(_stock_cleanup_task_fn, "stock_clean",
-                                 STOCK_CLEANUP_STACK_BYTES, 1,
-                                 &s_cleanup_task) != pdPASS) {
-        s_cleanup_task = NULL;
-        ESP_LOGW(TAG, "⚠️ 股票缓存清理任务创建失败，等待下次页面切换重试");
-    }
-}
-
-static void _stock_cleanup_task_fn(void *arg) {
-    (void)arg;
-    const TickType_t step = pdMS_TO_TICKS(100);
-    int waited_ms = 0;
-
-    while (s_cleanup_pending && !s_stock_visible && _stock_tasks_active() && waited_ms < 6000) {
-        if (s_timeline_task) {
-            xTaskNotifyGive(s_timeline_task);
-        }
-        s_query_cancel = true;
-        vTaskDelay(step);
-        waited_ms += 100;
-    }
-
-    _queue_stock_release_if_idle();
-
-    if (s_cleanup_pending && _stock_tasks_active()) {
-        ESP_LOGW(TAG, "⚠️ 股票后台任务仍在退出，暂缓释放 UI 缓存");
-    }
-
-    s_cleanup_task = NULL;
-    app_page_runtime_untrack_current_task();
-    vTaskDeleteWithCaps(NULL);
-}
-
-static void _queue_stock_release_if_idle(void) {
-    if (!s_cleanup_pending || s_release_async_queued || s_stock_visible || _stock_tasks_active()) {
-        return;
-    }
-
-    s_release_async_queued = true;
-    if (app_page_runtime_lvgl_async_call(_stock_release_ui_async, NULL) !=
-        ESP_OK) {
-        s_release_async_queued = false;
-    }
-}
-
-static void _stock_release_ui_async(void *user_data) {
-    (void)user_data;
-    s_release_async_queued = false;
-
-    if (!s_cleanup_pending || s_stock_visible || _stock_tasks_active()) {
-        return;
-    }
-
-    _release_chart_canvas_cache();
-    s_cleanup_pending = false;
-
-    ESP_LOGI(TAG, "🧹 股票页面重资源已释放，页面骨架继续缓存");
-}
-
-static bool _stock_task_delay_ms(uint32_t ms) {
-    uint32_t left = ms;
-    while (!s_stock_stop && left > 0) {
-        uint32_t step = left > 100 ? 100 : left;
-        vTaskDelay(pdMS_TO_TICKS(step));
-        left -= step;
-    }
-    return !s_stock_stop;
-}
-
-
-/* ════════════════════════════════════════════════════
-   后台查询任务(取消标志模式,避免 vTaskDelete 泄漏)
-   ════════════════════════════════════════════════════ */
-static void _query_task_fn(void *arg) {
-    TaskHandle_t self = xTaskGetCurrentTaskHandle();
-    uint32_t seq = s_query_seq;
-    char code[8];
-    strncpy(code, s_query_code, sizeof(code) - 1);
-    code[sizeof(code) - 1] = '\0';
-
-    ESP_LOGI(TAG, "🔍 查询股票: %s", code);
-
-    /* 第一步: 通过 hslt/list 查名称 */
-    char name_buf[32] = {0};
-    esp_err_t ret = stock_api_get_name_by_code(code, name_buf, sizeof(name_buf));
-
-    if (s_query_cancel) goto done;
-
-    if (ret == ESP_OK && strlen(name_buf) > 0) {
-        snprintf(s_query_name, sizeof(s_query_name), "%s", name_buf);
-    } else {
-        /* 可能是指数,尝试直接获取实时行情 */
-        stock_info_t tmp = {0};
-        ret = stock_api_get_realtime(code, &tmp);
-        if (s_query_cancel) goto done;
-
-        if (ret == ESP_OK && tmp.current_price > 0.001f) {
-            snprintf(s_query_name, sizeof(s_query_name), "%s",
-                     strlen(tmp.name) > 0 ? tmp.name : code);
-        } else {
-            /* 未找到 */
-            s_query_result_ok = false;
-            snprintf(s_query_result_text, sizeof(s_query_result_text),
-                     "未找到该股票");
-            app_page_runtime_lvgl_async_call(_query_result_async,
-                                             (void *)(uintptr_t)seq);
-            goto done;
-        }
-    }
-
-    if (s_query_cancel) goto done;
-
-    /* 显示查询结果 */
-    s_query_result_ok = true;
-    snprintf(s_query_result_text, sizeof(s_query_result_text), "%s",
-             s_query_name);
-    app_page_runtime_lvgl_async_call(_query_result_async,
-                                     (void *)(uintptr_t)seq);
-
-done:
-    if (s_query_task == self) {
-        s_query_task = NULL;
-    }
-    _queue_stock_release_if_idle();
-    app_page_runtime_untrack_current_task();
-    vTaskDeleteWithCaps(NULL);
-}
-
-/* ════════════════════════════════════════════════════
-   后台数据刷新任务
-   ════════════════════════════════════════════════════ */
-static void _data_task_fn(void *arg) {
-    TaskHandle_t self = xTaskGetCurrentTaskHandle();
-    ESP_LOGI(TAG, "📡 股票实时任务启动");
-
-    if (!_stock_task_delay_ms(1000)) goto done;
-    while (!s_stock_stop && !wifi_scanner_is_connected()) {
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-    if (s_stock_stop) goto done;
-
-    ESP_LOGI(TAG, "✅ WiFi 已连接, 开始拉取股票数据");
-    if (s_timeline_task) xTaskNotifyGive(s_timeline_task);
-
-    while (!s_stock_stop) {
-        if (s_count == 0) {
-            _stock_task_delay_ms(RT_MS);
-            continue;
-        }
-
-        char csv[128] = {0};
-        bool has_stock = false;
-        for (int i = 0; i < s_count; i++) {
-            if (_is_index_code(s_codes[i])) continue;
-            if (has_stock) strcat(csv, ",");
-            strcat(csv, s_codes[i]);
-            has_stock = true;
-        }
-
-        stock_info_t batch[MAX_STOCKS] = {0};
-        if (has_stock) {
-            int got = stock_api_get_realtime_batch(csv, batch, s_codes, s_count);
-            if (s_stock_stop) break;
-            if (got > 0) {
-                for (int i = 0; i < s_count; i++) {
-                    if (_is_index_code(s_codes[i])) continue;
-                    if (strlen(batch[i].name) > 0) {
-                        memcpy(&s_rt[i], &batch[i], sizeof(stock_info_t));
-                    } else {
-                        char saved_name[32];
-                        snprintf(saved_name, sizeof(saved_name), "%s", s_rt[i].name);
-                        memcpy(&s_rt[i], &batch[i], sizeof(stock_info_t));
-                        if (strlen(s_rt[i].name) == 0) {
-                            snprintf(s_rt[i].name, sizeof(s_rt[0].name), "%s", saved_name);
-                        }
-                    }
-                }
-            }
-        }
-
-        for (int i = 0; i < s_count && !s_stock_stop; i++) {
-            if (!_is_index_code(s_codes[i])) continue;
-            stock_info_t idx_rt = {0};
-            esp_err_t ret = stock_api_get_index_realtime(s_codes[i], &idx_rt);
-            if (s_stock_stop) break;
-            if (ret == ESP_OK && idx_rt.current_price > 0.001f) {
-                char saved_name[32];
-                snprintf(saved_name, sizeof(saved_name), "%s", s_rt[i].name);
-                memcpy(&s_rt[i], &idx_rt, sizeof(stock_info_t));
-                if (strlen(s_rt[i].name) == 0) {
-                    snprintf(s_rt[i].name, sizeof(s_rt[0].name), "%s", saved_name);
-                }
-            }
-        }
-
-        if (s_stock_visible && !s_stock_stop) {
-            if (app_page_runtime_lvgl_lock(60)) {
-                _update_list();
-                _update_header();
-                _update_info_bar();
-                app_page_runtime_lvgl_unlock();
-            }
-        }
-
-        if (!s_stock_stop && s_timeline_task) xTaskNotifyGive(s_timeline_task);
-
-        if (!s_stock_stop && s_sel < s_count && !s_dkline_loaded) {
-            int snap_sel = s_sel;
-            char snap_code[20];
-            strncpy(snap_code, s_codes[snap_sel], sizeof(snap_code) - 1);
-            snap_code[sizeof(snap_code) - 1] = '\0';
-
-            ESP_LOGI(TAG, "📊 开始拉取日K: %s", snap_code);
-
-            stock_kline_point_t *cached = heap_caps_malloc(
-                DKLINE_BARS * sizeof(stock_kline_point_t),
-                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            stock_kline_point_t *fresh = heap_caps_malloc(
-                60 * sizeof(stock_kline_point_t),
-                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-            if (!cached || !fresh) {
-                ESP_LOGE(TAG, "❌ K线临时缓冲区分配失败");
-                if (cached) free(cached);
-                if (fresh) free(fresh);
-            } else {
-                int cached_cnt = 0;
-
-                if (s_dkline_count == 0) {
-                    cached_cnt = kline_cache_load(snap_code, cached, DKLINE_BARS);
-                    if (cached_cnt > 0) {
-                        memcpy(s_dkline, cached, cached_cnt * sizeof(stock_kline_point_t));
-                        s_dkline_count = cached_cnt;
-                        if (s_stock_visible && !s_stock_stop) {
-                            if (app_page_runtime_lvgl_lock(60)) {
-                                _redraw_current_chart();
-                                app_page_runtime_lvgl_unlock();
-                            }
-                        }
-                    }
-                } else {
-                    cached_cnt = s_dkline_count;
-                    memcpy(cached, s_dkline, cached_cnt * sizeof(stock_kline_point_t));
-                }
-
-                int fresh_cnt = stock_api_get_kline(snap_code, fresh, 60);
-                if (s_stock_stop) {
-                    free(cached);
-                    free(fresh);
-                    break;
-                }
-
-                if (s_sel != snap_sel) {
-                    ESP_LOGW(TAG, "⚠️ 日K拉取期间股票已切换，丢弃 %s 数据", snap_code);
-                    free(cached);
-                    free(fresh);
-                    goto skip_dkline;
-                }
-
-                if (fresh_cnt > 0) {
-                    s_dkline_count = kline_cache_merge(cached, cached_cnt,
-                                                       fresh, fresh_cnt,
-                                                       s_dkline, DKLINE_BARS);
-                    s_dkline_loaded = true;
-                    kline_cache_save(snap_code, s_dkline, s_dkline_count);
-                    ESP_LOGI(TAG, "✅ 日K合并完成: %s, %d 根", snap_code, s_dkline_count);
-
-                    if (s_stock_visible && !s_stock_stop) {
-                        if (app_page_runtime_lvgl_lock(60)) {
-                            if (s_chart_mode == CHART_MODE_DAILY_K) {
-                                _redraw_current_chart();
-                            }
-                            _update_info_bar();
-                            app_page_runtime_lvgl_unlock();
-                        }
-                    }
-                } else {
-                    ESP_LOGW(TAG, "⚠️ 日K拉取失败: %s, 下轮重试", snap_code);
-                    if (s_dkline_count > 0) {
-                        s_dkline_loaded = true;
-                    }
-                }
-
-                free(cached);
-                free(fresh);
-            }
-            skip_dkline: ;
-        }
-
-        _stock_task_delay_ms(RT_MS);
-    }
-
-done:
-    if (s_data_task == self) {
-        s_data_task = NULL;
-    }
-    _queue_stock_release_if_idle();
-    ESP_LOGI(TAG, "✅ 股票实时任务已停止");
-    app_page_runtime_untrack_current_task();
-    vTaskDeleteWithCaps(NULL);
-}
-
-/* ════════════════════════════════════════════════════
-   分时数据独立任务(低优先级, 页面退出后不抢占游戏刷新)
-   ════════════════════════════════════════════════════ */
-static void _timeline_task_fn(void *arg) {
-    TaskHandle_t self = xTaskGetCurrentTaskHandle();
-    ESP_LOGI(TAG, "📊 分时数据任务启动");
-
-    /* 等待 WiFi */
-    while (!s_stock_stop && !wifi_scanner_is_connected()) {
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-    if (s_stock_stop) goto done;
-
-    while (!s_stock_stop) {
-        /* 等待唤醒: 来自 _set_selected(切换) 或 _data_task(定时) */
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(RT_MS));
-        if (s_stock_stop) break;
-
-        if (s_sel >= s_count || s_count == 0) continue;
-
-        int snap_sel = s_sel;
-        float pre = s_rt[snap_sel].pre_close;
-        int64_t t0 = esp_timer_get_time();
-
-        int cnt = stock_api_get_timeline(s_codes[snap_sel], pre,
-                                          s_timeline, KLINE_BARS);
-
-        int64_t t1 = esp_timer_get_time();
-        if (s_stock_stop) break;
-
-        /* 拉取期间用户可能已切换, 丢弃过期数据 */
-        if (s_sel != snap_sel) {
-            ESP_LOGW(TAG, "⚠️ 分时拉取期间股票已切换, 丢弃");
-            continue;
-        }
-
-        s_timeline_count = cnt;
-        s_kline_dirty = false;
-
-        if (s_stock_visible && !s_stock_stop) {
-            if (app_page_runtime_lvgl_lock(60)) {
-                if (s_chart_mode == CHART_MODE_TIMELINE) {
-                    _redraw_current_chart();
-                }
-                _update_info_bar();
-                app_page_runtime_lvgl_unlock();
-            }
-        }
-
-        ESP_LOGI(TAG, "📊 分时刷新: %s, %d 点, %lldms",
-                 s_codes[snap_sel], cnt, (t1 - t0) / 1000);
-    }
-
-done:
-    if (s_timeline_task == self) {
-        s_timeline_task = NULL;
-    }
-    _queue_stock_release_if_idle();
-    ESP_LOGI(TAG, "✅ 股票分时任务已停止");
-    app_page_runtime_untrack_current_task();
-    vTaskDeleteWithCaps(NULL);
 }

@@ -13,7 +13,7 @@
  */
 #pragma once
 
-#include "stock_api.h"
+#include "stock_types.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
