@@ -1,6 +1,6 @@
 // -*- coding: utf-8 -*-
 // JD9365TX 5.08 寸 720x720 MIPI-DSI（IVO G050PH 模组，Jadard In-Cell 触摸），
-// 自包含为一份 lcd_panel_desc_t。
+// 同时适配 11.6 寸 GXTI116-I4024E30A-01，两款共用初始化流程及触摸协议。
 //
 // 初始化序列取自厂家 2 Lane 版《9084----code 2lane.txt》（54 条，脚本转换）；
 // 与 4 Lane 版仅 Page 0 / 0xCC 一项不同：0x31=2 Lane，0x33=4 Lane。
@@ -32,20 +32,16 @@
 #include "freertos/task.h"
 #include "hal/mipi_dsi_hal.h"
 #include "lvgl.h"
-#include "soc/mipi_dsi_host_reg.h"
-#include "soc/soc.h"
 
 #include "lcd_panel.h"
 #include "touch_recovery.h"
 
-static const char *TAG = "jd9365tx_5_08in";
+static const char *TAG = "jd9365tx";
 
 // ============ MIPI DSI / DPI 参数 ============
 #define LCD_MIPI_DSI_LANE_NUM           2      // P4 硬件上限
-// ⚠️ 非突发模式下 lane 速率必须匹配像素流：pclk*bpp/lane = 40*16/2 = 320Mbps；
-//    配过高（如 750）会导致行相位错开、画面水平回卷半屏。
-#define LCD_MIPI_DSI_LANE_RATE_MBPS     320
-#define DPI_CLK_FREQ_MHZ                40     // 240/6 整除，取整分频无偏差
+#define JD9365TX_11_6IN_H_RES           408
+#define JD9365TX_11_6IN_V_RES           1920
 #define MIPI_DSI_PHY_PWR_LDO_CHAN       3
 #define MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV 2500
 
@@ -174,16 +170,164 @@ static const jd9365tx_init_cmd_t lcd_init_cmds[] = {
     {0x29, (uint8_t[]){0x00}, 0, 50},
 };
 
+// 厂家 20261109 2 Lane 表，Page 0 / CC=0x31。
+static const jd9365tx_init_cmd_t lcd_init_cmds_11_6in[] = {
+    {0xDF, (const uint8_t[]){0x90, 0x84, 0x14}, 3, 0},
+    {0xDE, (const uint8_t[]){0x00}, 1, 0},
+    {0xBB, (const uint8_t[]){0x45, 0x5D, 0xB5, 0x22, 0x22, 0xAA}, 6, 0},
+    {0xDE, (const uint8_t[]){0x02}, 1, 0},
+    {0xB7, (const uint8_t[]){0x0F, 0x00, 0x6E, 0xCC, 0xFF}, 5, 0},
+    {0xDE, (const uint8_t[]){0x00}, 1, 0},
+    {0xB2, (const uint8_t[]){0x01, 0x23, 0x62, 0x88, 0x98, 0x23, 0x2D, 0x07}, 8, 0},
+    {0xB3, (const uint8_t[]){0x00, 0x01, 0x50, 0x50, 0x3C, 0x3C, 0xA0, 0x00, 0x20, 0xB6}, 10, 0},
+    {0xBC, (const uint8_t[]){0x0C, 0x28, 0x88}, 3, 0},
+    {0xBD, (const uint8_t[]){0x00, 0x2A, 0x96}, 3, 0},
+    {0xBF, (const uint8_t[]){0x10, 0x35, 0xC3}, 3, 0},
+    {0xC0, (const uint8_t[]){0xBD, 0xBD}, 2, 0},
+    {0xC3, (const uint8_t[]){0x03, 0x09, 0x00, 0x03, 0x1E, 0x9F}, 6, 0},
+    {0xC4, (const uint8_t[]){0x04, 0xA0, 0x09, 0x93, 0x04, 0x1F, 0x05, 0x39, 0x05, 0x39, 0x05, 0x39,
+                       0x00, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0}, 24, 0},
+    {0xC5, (const uint8_t[]){0x01, 0x00, 0x8C, 0x00, 0x5E, 0x01, 0x7D, 0x09, 0x60, 0x01, 0x98, 0x07,
+                       0x80, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0E,
+                       0x01, 0x92, 0x02, 0x00, 0x02, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 36, 0},
+    {0xC6, (const uint8_t[]){0x00, 0xA0, 0x00, 0xC8, 0x00, 0x1D, 0x14, 0x82, 0x00, 0x00, 0x00, 0x01,
+                       0x00, 0x01, 0x00, 0x01}, 16, 0},
+    {0xC8, (const uint8_t[]){0x30, 0xC0, 0x66}, 3, 0},
+    {0xCB, (const uint8_t[]){0x7A, 0x70, 0x67, 0x59, 0x4E, 0x4B, 0x3C, 0x40, 0x2B, 0x44, 0x42, 0x42,
+                       0x5F, 0x4C, 0x52, 0x43, 0x3F, 0x32, 0x21, 0x15, 0x0E, 0x7A, 0x70, 0x67,
+                       0x59, 0x4E, 0x4B, 0x3C, 0x40, 0x2B, 0x44, 0x42, 0x42, 0x5F, 0x4C, 0x52,
+                       0x43, 0x3F, 0x32, 0x21, 0x15, 0x0E}, 42, 0},
+    {0xCC, (const uint8_t[]){0x31}, 1, 0},
+    {0xCD, (const uint8_t[]){0x18, 0x0A, 0x18, 0x0A, 0x18, 0x0A, 0x18, 0x0A, 0x18, 0x18, 0x17, 0x17}, 12, 0},
+    {0xCE, (const uint8_t[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, 56, 0},
+    {0xCF, (const uint8_t[]){0x40, 0x00, 0x00, 0x3F, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                       0x3F, 0xFF, 0xFF, 0x00, 0x00, 0x00}, 18, 0},
+    {0xD0, (const uint8_t[]){0x00, 0x3F, 0x09, 0x07, 0x3F, 0x3F, 0x2A, 0x2B, 0x1F, 0x1D, 0x1B, 0x19,
+                       0x17, 0x15, 0x13, 0x11, 0x03, 0x01, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F}, 23, 0},
+    {0xD1, (const uint8_t[]){0x00, 0x3F, 0x08, 0x06, 0x3F, 0x3F, 0x2A, 0x2B, 0x1E, 0x1C, 0x1A, 0x18,
+                       0x16, 0x14, 0x12, 0x10, 0x02, 0x00, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F}, 23, 0},
+    {0xD2, (const uint8_t[]){0x00, 0x3F, 0x00, 0x02, 0x3F, 0x3F, 0x2A, 0x2B, 0x10, 0x12, 0x14, 0x16,
+                       0x18, 0x1A, 0x1C, 0x1E, 0x06, 0x08, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F}, 23, 0},
+    {0xD3, (const uint8_t[]){0x00, 0xBF, 0x81, 0x83, 0xBF, 0xBF, 0x2A, 0x2B, 0x11, 0x13, 0x15, 0x17,
+                       0x19, 0x1B, 0x1D, 0x1F, 0x07, 0x09, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F}, 23, 0},
+    {0xD4, (const uint8_t[]){0x00, 0x60, 0x09, 0x03, 0x02, 0x40, 0x01, 0x00, 0x00, 0x00, 0x07, 0x83,
+                       0x07, 0xA1, 0x03, 0x44, 0x45, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                       0x07, 0x20, 0x07, 0xA4, 0x01, 0x03, 0x00, 0x0A, 0x00, 0x0A, 0x07, 0xA6,
+                       0x07, 0xA6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                       0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x20, 0x00}, 56, 0},
+    {0xD5, (const uint8_t[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3E, 0x00, 0x00,
+                       0x00, 0x0A, 0x3B, 0x00, 0x00, 0x08, 0x66, 0xF7, 0xA0, 0x07, 0x00, 0x00,
+                       0x20, 0x00, 0x2F, 0x04}, 28, 0},
+    {0xD7, (const uint8_t[]){0x00, 0x01, 0x6E, 0x01, 0x6E, 0x01, 0x6E, 0x01, 0x6E, 0x01, 0x6E, 0x01,
+                       0x6E, 0x01, 0x6E}, 15, 0},
+    {0xDE, (const uint8_t[]){0x01}, 1, 0},
+    {0xB7, (const uint8_t[]){0x50, 0x09}, 2, 0},
+    {0xC7, (const uint8_t[]){0x14, 0x14, 0x04, 0x04, 0x47}, 5, 0},
+    {0xCD, (const uint8_t[]){0x30, 0x53}, 2, 0},
+    {0xCE, (const uint8_t[]){0x09, 0x00, 0xE0, 0x00, 0xE0}, 5, 0},
+    {0xDE, (const uint8_t[]){0x02}, 1, 0},
+    {0xB3, (const uint8_t[]){0x4A, 0xE3, 0xE2, 0x2F, 0x43}, 5, 0},
+    {0xB4, (const uint8_t[]){0x7F}, 1, 0},
+    {0xBB, (const uint8_t[]){0x00, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x41, 0x40, 0x43, 0x00}, 11, 0},
+    {0xBD, (const uint8_t[]){0x1B}, 1, 0},
+    {0xBF, (const uint8_t[]){0x0F, 0x03}, 2, 0},
+    {0xC1, (const uint8_t[]){0x48, 0x40, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02, 0x02, 0x00, 0x00, 0x00,
+                       0x00}, 13, 0},
+    {0xC2, (const uint8_t[]){0x02, 0x42, 0x50, 0x00, 0x02, 0xE0, 0x31, 0x73, 0xFE}, 9, 0},
+    {0xC3, (const uint8_t[]){0x20, 0xFF}, 2, 0},
+    {0xC4, (const uint8_t[]){0x00, 0x11, 0x07, 0x00, 0x0E, 0x01, 0x08}, 7, 0},
+    {0xC6, (const uint8_t[]){0x4A, 0x00}, 2, 0},
+    {0xE5, (const uint8_t[]){0x00, 0xA0, 0xA0, 0x19, 0xC8, 0x09, 0x00, 0xC2, 0x01, 0x30, 0x05, 0x00,
+                       0x00, 0x05, 0x00}, 15, 0},
+    {0xE6, (const uint8_t[]){0x10, 0x29, 0xC6, 0x00, 0x00}, 5, 0},
+    {0xE9, (const uint8_t[]){0x10, 0xA0, 0xA0}, 3, 0},
+    {0xEC, (const uint8_t[]){0x1C, 0x77, 0x0D}, 3, 0},
+    {0xDE, (const uint8_t[]){0x03}, 1, 0},
+    {0xD1, (const uint8_t[]){0x00, 0x00, 0x39, 0xFF, 0x08}, 5, 0},
+    {0xED, (const uint8_t[]){0x00}, 1, 0},
+    {0xEE, (const uint8_t[]){0x00, 0x04, 0xC8}, 3, 0},
+    {0xDE, (const uint8_t[]){0x00}, 1, 0},
+    {0x35, NULL, 0, 30},
+    {0x11, NULL, 0, 120},
+    {0x29, NULL, 0, 50},
+};
+
+typedef struct {
+    const char *name;
+    unsigned lane_rate_mbps;
+    unsigned dpi_clock_mhz;
+    lcd_color_format_t color_format;
+    esp_lcd_video_timing_t timing;
+    unsigned reset_high_ms;
+    unsigned reset_low_ms;
+    unsigned reset_release_ms;
+    unsigned reset_passes;
+    const jd9365tx_init_cmd_t *commands;
+    size_t command_count;
+} jd9365tx_panel_config_t;
+
+static const jd9365tx_panel_config_t panel_5_08in = {
+    .name = "5.08 寸",
+    // 非突发模式按像素流配置速率，40 MHz × 16 bit / 2 Lane = 320 Mbps。
+    .lane_rate_mbps = 320,
+    .dpi_clock_mhz = 40,
+    .color_format = LCD_COLOR_FMT_RGB565,
+    .timing = {
+        .h_size = JD9365TX_5_08IN_H_RES,
+        .v_size = JD9365TX_5_08IN_V_RES,
+        .hsync_pulse_width = 20,
+        .hsync_back_porch = 40,
+        .hsync_front_porch = 20,
+        .vsync_pulse_width = 2,
+        .vsync_back_porch = 19,
+        .vsync_front_porch = 120,
+    },
+    .reset_high_ms = 10,
+    .reset_low_ms = 100,
+    .reset_release_ms = 200,
+    .reset_passes = JD9365TX_TP_RESET_PASSES,
+    .commands = lcd_init_cmds,
+    .command_count = sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]),
+};
+
+static const jd9365tx_panel_config_t panel_11_6in = {
+    .name = "11.6 寸 GXTI116-I4024E30A-01",
+    // 厂家 60.456 MHz 按 ESP32-P4 的 240 MHz 时钟取 60 MHz。
+    .lane_rate_mbps = 720,
+    .dpi_clock_mhz = 60,
+    .color_format = LCD_COLOR_FMT_RGB888,
+    .timing = {
+        .h_size = JD9365TX_11_6IN_H_RES,
+        .v_size = JD9365TX_11_6IN_V_RES,
+        .hsync_pulse_width = 20,
+        .hsync_back_porch = 20,
+        .hsync_front_porch = 10,
+        .vsync_pulse_width = 2,
+        .vsync_back_porch = 28,
+        .vsync_front_porch = 250,
+    },
+    .reset_high_ms = 5,
+    .reset_low_ms = 10,
+    // 压缩厂家序列的首部连续等待，保留总延时。
+    .reset_release_ms = 120 + 71,
+    .reset_passes = 1,
+    .commands = lcd_init_cmds_11_6in,
+    .command_count = sizeof(lcd_init_cmds_11_6in) / sizeof(lcd_init_cmds_11_6in[0]),
+};
+
 // ------------------------------------------------------------------
 // 面板上电 + 初始化
 // ------------------------------------------------------------------
-static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
-                                          const lcd_touch_pins_t *touch_pins,
-                                          esp_lcd_panel_handle_t *out_panel,
-                                          esp_lcd_panel_handle_t *out_ctrl,
-                                          esp_lcd_panel_io_handle_t *out_io)
+static esp_err_t jd9365tx_lcd_init(const jd9365tx_panel_config_t *config,
+                                   gpio_num_t pin_rst, gpio_num_t pin_bl,
+                                   esp_lcd_panel_handle_t *out_panel,
+                                   esp_lcd_panel_handle_t *out_ctrl,
+                                   esp_lcd_panel_io_handle_t *out_io)
 {
-    (void)touch_pins;   // 触摸与 LCD 共用复位脚，由本函数完成唯一一次硬复位
     ESP_RETURN_ON_FALSE(out_panel, ESP_ERR_INVALID_ARG, TAG, "out_panel 为空");
 
     // 0. 背光先关，等面板初始化完再开，避免上电花屏
@@ -214,7 +358,7 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         // 0 = 让驱动按芯片版本选 PHY PLL 参考时钟：P4 v1.x 用 PLL_F20M，P4X(v3.x) 用 XTAL。
         // 旧宏 MIPI_DSI_PHY_CLK_SRC_DEFAULT 固定为 PLL_F20M，在 v3.x 上会在 esp_lcd_new_dsi_bus 里 abort()。
         .phy_clk_src = 0,
-        .lane_bit_rate_mbps = LCD_MIPI_DSI_LANE_RATE_MBPS,
+        .lane_bit_rate_mbps = config->lane_rate_mbps,
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &dsi_bus), TAG, "新建 DSI 总线失败");
 
@@ -227,43 +371,23 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_config, &io), TAG, "新建 DBI IO 失败");
 
-    // 4. DPI 视频时序（来自厂家配套 .dsw，42MHz 按 IDF 整数分频约束取 40MHz）
-    esp_lcd_dpi_panel_config_t dpi_config = {
+    // RGB 格式贯穿 DPI 帧缓冲和 DSI 视频流。IDF 6.1 可直接选非突发同步脉冲。
+    const esp_lcd_dpi_panel_config_t dpi_config = {
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
-        .dpi_clock_freq_mhz = DPI_CLK_FREQ_MHZ,
-        // ESP32-P4 v1.x 的 DSI bridge 输入/输出共用 raw_type，不能把 RGB565
-        // framebuffer 转成 RGB888 视频流，否则 framebuffer 会被错按 24 位解释。
-        // 本屏已实机验证 LVGL、framebuffer 与 DSI 全链路 RGB565 显示正常；
-        // 2 Lane、视频时序和厂家初始化序列保持不变。
-        .in_color_format = LCD_COLOR_FMT_RGB565,
-        .out_color_format = LCD_COLOR_FMT_RGB565,
-        // 整帧双缓冲防撕裂需要 2 个 DPI 帧缓冲（见 lcd_display.c）
+        .dpi_clock_freq_mhz = config->dpi_clock_mhz,
+        .in_color_format = config->color_format,
+        .out_color_format = config->color_format,
         .num_fbs = 2,
-        .video_timing = {
-            .h_size = JD9365TX_5_08IN_H_RES,
-            .v_size = JD9365TX_5_08IN_V_RES,
-            .hsync_pulse_width = 20,
-            .hsync_back_porch = 40,
-            .hsync_front_porch = 20,   // htotal = 800
-            .vsync_pulse_width = 2,
-            .vsync_back_porch = 19,
-            .vsync_front_porch = 120,  // vtotal = 861
-        },
-        .flags.disable_lp = true,  // 对齐厂家 SSD_MODE(0,1) 的连续 HS 视频模式
+        .video_burst_type = MIPI_DSI_VIDEO_NON_BURST_WITH_SYNC_PULSES,
+        .video_timing = config->timing,
+        .flags.disable_lp = true,
     };
     esp_lcd_panel_handle_t panel = NULL;
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_dpi(dsi_bus, &dpi_config, &panel), TAG, "新建 DPI 面板失败");
+    ESP_LOGI(TAG, "DSI 已配置为 %d Lane，每 Lane %u Mbps，非突发同步脉冲模式",
+             LCD_MIPI_DSI_LANE_NUM, config->lane_rate_mbps);
 
-    // 厂家 SSD_MODE(0,1) 明确要求非突发 + 同步脉冲；IDF v5.5.4 的 DPI 驱动在
-    // esp_lcd_new_panel_dpi() 中固定选择突发模式，v6.1 新增的 video_burst_type 默认值 0
-    // 仍为突发模式，因此在启动视频流前修正寄存器（v6.1 已核对，5.5.x 与 6.1 写法通用）。
-    // 此处依赖 ESP32-P4 私有寄存器定义，升级 ESP-IDF 后必须复核字段与调用时序。
-    REG_SET_FIELD(DSI_HOST_VID_MODE_CFG_REG, DSI_HOST_VID_MODE_TYPE, 0);
-    ESP_LOGI(TAG, "📡 DSI 已配置为 %d Lane @ %dMbps，非突发同步脉冲模式",
-             LCD_MIPI_DSI_LANE_NUM, LCD_MIPI_DSI_LANE_RATE_MBPS);
-
-    // 5. 硬复位（低 10ms → 高 200ms，厂家时序为 RESET 低 100ms 后拉高再等 200ms）
     const gpio_config_t rst_cfg = {
         .pin_bit_mask = 1ULL << pin_rst,
         .mode = GPIO_MODE_OUTPUT,
@@ -273,11 +397,11 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&rst_cfg), TAG, "复位脚配置失败");
     gpio_set_level(pin_rst, 1);
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(config->reset_high_ms));
     gpio_set_level(pin_rst, 0);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(config->reset_low_ms));
     gpio_set_level(pin_rst, 1);
-    vTaskDelay(pdMS_TO_TICKS(200));
+    vTaskDelay(pdMS_TO_TICKS(config->reset_release_ms));
 
 #if JD9365TX_ENABLE_DSI_READBACK
     // 5.5 读面板 ID：验证 DSI LP 链路双向可通（期望 93 65 xx）
@@ -294,35 +418,35 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
 #endif
 
     // 6. 下发厂家 2 Lane 初始化序列（LP 模式，视频流尚未启动）
-    for (int pass = 0; pass < JD9365TX_TP_RESET_PASSES; pass++) {
-    if (pass == 1) {
-        // 🖐️ 厂家要求「LCD 先点亮 → 再复位 TP」；本板复位脚共用 IO26，
-        //    故首轮显示序列下发后补一次复位，再重下序列恢复画面。
-        ESP_LOGW(TAG, "🖐️ 显示序列已下发，按厂家要求补一次 TP 复位后重下序列");
-        gpio_set_level(pin_rst, 1);
-        vTaskDelay(pdMS_TO_TICKS(5));
-        gpio_set_level(pin_rst, 0);
-        vTaskDelay(pdMS_TO_TICKS(20));
-        gpio_set_level(pin_rst, 1);
-        vTaskDelay(pdMS_TO_TICKS(200));
-    }
-    for (size_t i = 0; i < sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]); i++) {
-        if (lcd_init_cmds[i].data_bytes) {
-            ESP_RETURN_ON_ERROR(jd9365tx_generic_long_write(dsi_bus, lcd_init_cmds[i].cmd,
-                                                            lcd_init_cmds[i].data,
-                                                            lcd_init_cmds[i].data_bytes),
-                                TAG, "Generic Long Write 命令 0x%02X 失败", lcd_init_cmds[i].cmd);
-        } else {
-            jd9365tx_generic_short_write_command(dsi_bus, lcd_init_cmds[i].cmd);
+    for (unsigned pass = 0; pass < config->reset_passes; pass++) {
+        if (pass == 1) {
+            // 🖐️ 厂家要求「LCD 先点亮 → 再复位 TP」；本板复位脚共用 IO26，
+            //    故首轮显示序列下发后补一次复位，再重下序列恢复画面。
+            ESP_LOGW(TAG, "🖐️ 显示序列已下发，按厂家要求补一次 TP 复位后重下序列");
+            gpio_set_level(pin_rst, 1);
+            vTaskDelay(pdMS_TO_TICKS(5));
+            gpio_set_level(pin_rst, 0);
+            vTaskDelay(pdMS_TO_TICKS(20));
+            gpio_set_level(pin_rst, 1);
+            vTaskDelay(pdMS_TO_TICKS(200));
         }
-        if (lcd_init_cmds[i].delay_ms) {
-            vTaskDelay(pdMS_TO_TICKS(lcd_init_cmds[i].delay_ms));
+        for (size_t i = 0; i < config->command_count; i++) {
+            if (config->commands[i].data_bytes) {
+                ESP_RETURN_ON_ERROR(jd9365tx_generic_long_write(dsi_bus, config->commands[i].cmd,
+                                                                config->commands[i].data,
+                                                                config->commands[i].data_bytes),
+                                    TAG, "Generic Long Write 命令 0x%02X 失败", config->commands[i].cmd);
+            } else {
+                jd9365tx_generic_short_write_command(dsi_bus, config->commands[i].cmd);
+            }
+            if (config->commands[i].delay_ms) {
+                vTaskDelay(pdMS_TO_TICKS(config->commands[i].delay_ms));
+            }
         }
-    }
     }
     ESP_LOGI(TAG, "📡 厂家 2 Lane 面板参数已生效（Page 0 / CC=0x31）");
     ESP_LOGI(TAG, "📜 厂家 Generic Write 初始化序列下发完成（%u 条）",
-             (unsigned)(sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0])));
+             (unsigned)config->command_count);
 
 #if JD9365TX_ENABLE_DSI_READBACK
     // 初始化后再读一次电源/显示状态，确认序列是否真的被执行
@@ -357,9 +481,32 @@ static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
     if (out_io) {
         *out_io = io;
     }
-    ESP_LOGI(TAG, "✅ JD9365TX(5.08in IVO G050PH) MIPI LCD 初始化完成（%dx%d, LVGL/DSI 全链路 RGB565）",
-             JD9365TX_5_08IN_H_RES, JD9365TX_5_08IN_V_RES);
+    ESP_LOGI(TAG, "JD9365TX %s 初始化完成（%ux%u，%s）",
+             config->name, (unsigned)config->timing.h_size, (unsigned)config->timing.v_size,
+             config->color_format == LCD_COLOR_FMT_RGB888 ? "RGB888" : "RGB565");
     return ESP_OK;
+}
+
+
+static esp_err_t jd9365tx_5_08in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
+                                          const lcd_touch_pins_t *touch_pins,
+                                          esp_lcd_panel_handle_t *out_panel,
+                                          esp_lcd_panel_handle_t *out_ctrl,
+                                          esp_lcd_panel_io_handle_t *out_io)
+{
+    (void)touch_pins;
+    return jd9365tx_lcd_init(&panel_5_08in, pin_rst, pin_bl, out_panel, out_ctrl, out_io);
+}
+
+
+static esp_err_t jd9365tx_11_6in_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
+                                          const lcd_touch_pins_t *touch_pins,
+                                          esp_lcd_panel_handle_t *out_panel,
+                                          esp_lcd_panel_handle_t *out_ctrl,
+                                          esp_lcd_panel_io_handle_t *out_io)
+{
+    (void)touch_pins;
+    return jd9365tx_lcd_init(&panel_11_6in, pin_rst, pin_bl, out_panel, out_ctrl, out_io);
 }
 
 // ------------------------------------------------------------------
@@ -737,6 +884,8 @@ static void jd9365tx_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pi
 {
     s_tp_display_x = (uint16_t)h_res;
     s_tp_display_y = (uint16_t)v_res;
+    s_tp_native_x = s_tp_display_x;
+    s_tp_native_y = s_tp_display_y;
 
     const i2c_master_bus_config_t bus_cfg = {
         .i2c_port = TP_I2C_PORT,
@@ -910,5 +1059,16 @@ const lcd_panel_desc_t lcd_panel_jd9365tx_5_08in = {
     .init_rotation = LV_DISPLAY_ROTATION_0,
     .task_stack = 16384,
     .lcd_init = jd9365tx_5_08in_lcd_init,
+    .touch_attach = jd9365tx_touch_attach,
+};
+
+const lcd_panel_desc_t lcd_panel_jd9365tx_11_6in = {
+    .name = "JD9365TX GXTI116-I4024E30A-01 11.6in",
+    .h_res = JD9365TX_11_6IN_H_RES,
+    .v_res = JD9365TX_11_6IN_V_RES,
+    .color_format = LV_COLOR_FORMAT_RGB888,
+    .init_rotation = LV_DISPLAY_ROTATION_90,
+    .task_stack = 16384,
+    .lcd_init = jd9365tx_11_6in_lcd_init,
     .touch_attach = jd9365tx_touch_attach,
 };

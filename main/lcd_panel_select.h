@@ -13,6 +13,7 @@
 //     - lcd_panel_st7703_4in_round 4  寸圆屏 720x720 RGB565 无触摸（8685 模组，厂家专用初始化序列）
 //     - lcd_panel_jd9365_5in     5    寸 720x1280 RGB565 无触摸（8862A 模组，厂家专用初始化序列）
 //     - lcd_panel_jd9365tx_5_08in 5.08 寸 720x720 RGB565 Jadard In-Cell 触摸（IVO G050PH + JD9365TX）
+//     - lcd_panel_jd9365tx_11_6in 11.6 寸 408x1920 RGB888 In-Cell 触摸（GXTI116-I4024E30A-01）
 //     - lcd_panel_fl7707n_9_2in  9.2  寸 462x1920 RGB565 无触摸（AV092K5U-N10 + FL7707N，反扫）
 //     - lcd_panel_jd9365da_3_4in 3.4  寸 800x800  RGB565 触摸 GT911（BOE QV034LDQ-N80 + JD9365DA-H3）
 //     - lcd_panel_jd9365da_4in   4    寸 720x720  RGB565 触摸 GT911（BOE QV040LDQ-N80 + JD9365DA-H3）
@@ -44,6 +45,7 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in_round
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365_5in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_5_08in
+#define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_11_6in
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7707n_9_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_3_4in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_4in
@@ -54,5 +56,5 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7707_6_9in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701s_4_58in
 // #define LCD_PANEL_ACTIVE   lcd_panel_gc9503_6_36in
-#define LCD_PANEL_ACTIVE   lcd_panel_hx8279_7_6in
+// #define LCD_PANEL_ACTIVE   lcd_panel_hx8279_7_6in
 // #define LCD_PANEL_ACTIVE   lcd_panel_ili9881c_7_6in

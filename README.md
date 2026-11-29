@@ -2,17 +2,25 @@
 
 ESP32-P4 AIbox 多屏适配工程，编译期选择一块 MIPI-DSI 屏幕，支持触摸、LVGL 界面和 SD 卡 MJPEG 视频播放。
 
-本次打包选中 **GX076F-30MB-A1（HX8279-D01）7.6 寸，1200×1200、RGB888、2 Lane、GT911 触摸**，面向 ESP32-P4 v3.x。按用户提供的 `1200x1200 otp(1).txt`（93 条 `0x15` DCS Short Write）与 `Page 0` 的 `0xB8=0x02` 配置，并在复位释放 10ms 后（50ms GOA 窗口内）写入参数，采用 80MHz DPI 时钟、1000Mbps/Lane Burst 同步脉冲视频模式与消隐期保持 HS（`disable_lp=true`），已由用户实机确认显示正常，并挂载 GT911 触摸（1200×1200）。保留 SD 卡视频优先、无匹配视频回退 LVGL。
+当前选择 **GXTI116-I4024E30A-01（JD9365TX）11.6 寸**，物理分辨率 408×1920，默认横屏 1920×408，支持 In-Cell 触摸。目标芯片为 ESP32-P4 v3.x。
 
 ## 选择屏幕
 
 修改 [main/lcd_panel_select.h](main/lcd_panel_select.h)，只保留一个生效的选项，然后重新构建：
 
 ```c
-#define LCD_PANEL_ACTIVE   lcd_panel_hx8279_7_6in
+#define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_11_6in
 ```
 
 全部屏幕选项见该文件。保留 SD 卡视频优先播放；无匹配视频时，所有屏幕统一启动 LVGL widgets。LVGL 模式下按 BOOT 键（GPIO35）切换横竖屏。
+
+### 11.6 寸 JD9365TX 接线与时序
+
+- 显示参数取自厂家 `11.6_JD9365TX_20261109(5) - 2lane.txt`。初始化寄存器页 0 的 `CC=0x31` 对应 2 Lane。主机采用 RGB888、60 MHz DPI、720 Mbps/Lane、非突发同步脉冲模式，按 HSA/HBP/HFP 20/20/10、VSA/VBP/VFP 2/28/250 得到约 59.6 Hz。
+- 厂家《11.6寸MIPI总成》指定 LCD 排线 24 脚为 RESET，20～23 脚依次为 TP_INT、TP_SDA、TP_SCL、TP_RESET，38/39 脚为 3.3 V VCI。也可通过独立 6 Pin 触摸排线接入。转接板需按实际端口引脚核对。
+- 背光为 8 串 3 并，规格书典型值 24.8 V、210 mA。转接板背光电源按此模组配置。
+- 触摸复用 JD9365TX 的 0x68 I²C 协议与事件式读取，识别芯片后再读取触摸分辨率。
+- 固件 `e3ef6d4b` 已在 ESP32-P4 v3.2 上烧录校验。用户确认 11.6 寸屏显示与触摸正常，串口记录到触摸坐标变化和抬手报点。
 
 ## 目录结构
 

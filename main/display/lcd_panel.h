@@ -95,6 +95,7 @@ extern const lcd_panel_desc_t lcd_panel_fl7703_4in;     // 4    寸 720x720  RGB
 extern const lcd_panel_desc_t lcd_panel_st7703_4in_round; // 4  寸圆屏 720x720 RGB565 无触摸(8685 模组)
 extern const lcd_panel_desc_t lcd_panel_jd9365_5in;     // 5    寸 720x1280 RGB565 无触摸(8862A 模组)
 extern const lcd_panel_desc_t lcd_panel_jd9365tx_5_08in; // 5.08 寸 720x720 RGB565 In-Cell 触摸(IVO G050PH, JD9365TX)
+extern const lcd_panel_desc_t lcd_panel_jd9365tx_11_6in; // 11.6 寸 408x1920 RGB888 In-Cell 触摸
 extern const lcd_panel_desc_t lcd_panel_fl7707n_9_2in;  // 9.2  寸 462x1920 RGB565 无触摸(AV092K5U-N10, FL7707N 反扫)
 extern const lcd_panel_desc_t lcd_panel_jd9365da_3_4in; // 3.4  寸 800x800  RGB565 GT911(BOE QV034LDQ-N80, JD9365DA-H3)
 extern const lcd_panel_desc_t lcd_panel_jd9365da_4in;   // 4    寸 720x720  RGB565 GT911(BOE QV040LDQ-N80, JD9365DA-H3)
