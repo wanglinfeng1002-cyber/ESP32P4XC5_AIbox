@@ -61,6 +61,7 @@ typedef struct {
 static esp_lcd_panel_handle_t s_dpi_panel;
 static uint8_t *s_fb[LCD_DISPLAY_FB_COUNT];
 static size_t s_fb_bytes;
+static size_t s_ppa_fb_bytes;
 static uint32_t s_h_res;
 static uint32_t s_v_res;
 static uint32_t s_fb_w;       // DPI 帧缓冲每行像素数（窄屏可大于 s_h_res）
@@ -264,7 +265,7 @@ static esp_err_t lcd_display_copy_area(lv_display_t *disp, const uint8_t *px_map
         },
         .out = {
             .buffer = fb,
-            .buffer_size = s_fb_bytes,
+            .buffer_size = s_ppa_fb_bytes,
             .pic_w = s_fb_w,
             .pic_h = s_v_res,
             .block_offset_x = s_fb_x_off + ox,
@@ -418,15 +419,17 @@ lv_display_t *lcd_display_create(esp_lcd_panel_handle_t dpi_panel, uint32_t h_re
     // DPI 帧缓冲按扫描宽度；LVGL 缓冲只需可见区大小
     s_fb_bytes = (size_t)s_fb_w * v_res * s_bytes_per_pixel;
     const size_t lv_buf_bytes = (size_t)h_res * v_res * s_bytes_per_pixel;
-    ESP_RETURN_ON_FALSE(s_fb_bytes % LCD_DISPLAY_ALIGN == 0, NULL, TAG,
-                        "帧缓冲大小 %u 字节未按 %d 字节对齐，PPA 无法直写", (unsigned)s_fb_bytes,
-                        LCD_DISPLAY_ALIGN);
-
     void *fb0 = NULL;
     void *fb1 = NULL;
     ESP_RETURN_ON_FALSE(esp_lcd_dpi_panel_get_frame_buffer(dpi_panel, LCD_DISPLAY_FB_COUNT,
                                                            &fb0, &fb1) == ESP_OK,
                         NULL, TAG, "获取 DPI 双帧缓冲失败：确认面板 DPI num_fbs = 2 且句柄为 DPI 面板");
+    // IDF 6.1 的 DPI 分配会给不足一行 Cache 的帧尾留填充。PPA 需对齐长度，
+    // 先验证实际容量，DPI 扫描与 LVGL 坐标仍按原始像素尺寸。
+    s_ppa_fb_bytes = (s_fb_bytes + LCD_DISPLAY_ALIGN - 1) & ~(size_t)(LCD_DISPLAY_ALIGN - 1);
+    ESP_RETURN_ON_FALSE(heap_caps_get_allocated_size(fb0) >= s_ppa_fb_bytes &&
+                        heap_caps_get_allocated_size(fb1) >= s_ppa_fb_bytes, NULL, TAG,
+                        "DPI 帧缓冲未留足 PPA 对齐空间，需要 %u 字节", (unsigned)s_ppa_fb_bytes);
     s_fb[0] = fb0;
     s_fb[1] = fb1;
 

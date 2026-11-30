@@ -9,6 +9,7 @@ idf_component_register(
         "display/panels/jd9365da_common.c"
         "display/panels/axs15260_6_2in_lcd.c"
         "display/panels/fl51277_10_2in_lcd.c"
+        "display/panels/fl5893_7in_lcd.c"
         "display/panels/fl7703_4in_lcd.c"
         "display/panels/fl7707_6_9in_lcd.c"
         "display/panels/fl7707n_9_2in_lcd.c"

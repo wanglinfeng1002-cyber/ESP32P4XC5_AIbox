@@ -23,7 +23,7 @@ static const char *TAG = "gt911_attach";
 #define GT911_REG_INFO_START   0x8140
 #define GT911_REG_STATUS       0x814E
 #define GT911_REG_POINT0       0x814F
-#define GT911_MAX_POINTS       5
+#define GT911_MAX_POINTS       10 // GT9271 可报告 10 点；LVGL 指针仍取首个触点。
 
 typedef struct {
     i2c_master_bus_handle_t bus;
@@ -32,6 +32,8 @@ typedef struct {
     uint32_t v_res;
     uint32_t tp_x;
     uint32_t tp_y;
+    bool mirror_x;
+    bool mirror_y;
     int32_t last_x;
     int32_t last_y;
     bool pressed;
@@ -132,8 +134,17 @@ static void gt911_poll_once(gt911_ctx_t *ctx)
 
     const uint16_t raw_x = (uint16_t)pt[1] | ((uint16_t)pt[2] << 8);
     const uint16_t raw_y = (uint16_t)pt[3] | ((uint16_t)pt[4] << 8);
-    ctx->last_x = gt911_scale_coord(raw_x, ctx->tp_x, ctx->h_res);
-    ctx->last_y = gt911_scale_coord(raw_y, ctx->tp_y, ctx->v_res);
+    // 先在面板物理坐标中镜像，再交由 LVGL 按显示方向旋转。
+    int32_t x = gt911_scale_coord(raw_x, ctx->tp_x, ctx->h_res);
+    int32_t y = gt911_scale_coord(raw_y, ctx->tp_y, ctx->v_res);
+    if (ctx->mirror_x && ctx->h_res > 0) {
+        x = (int32_t)(ctx->h_res - 1) - x;
+    }
+    if (ctx->mirror_y && ctx->v_res > 0) {
+        y = (int32_t)(ctx->v_res - 1) - y;
+    }
+    ctx->last_x = x;
+    ctx->last_y = y;
     ctx->pressed = true;
     ctx->err_count = 0;
     lcd_touch_recovery_mark_valid(&ctx->recovery);
@@ -154,6 +165,12 @@ static void gt911_indev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 
 void lcd_touch_gt911_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
                             uint32_t h_res, uint32_t v_res)
+{
+    lcd_touch_gt911_attach_ex(disp, pins, h_res, v_res, false, false);
+}
+
+void lcd_touch_gt911_attach_ex(lv_display_t *disp, const lcd_touch_pins_t *pins,
+                               uint32_t h_res, uint32_t v_res, bool mirror_x, bool mirror_y)
 {
     if (!disp || !pins || h_res == 0 || v_res == 0) {
         ESP_LOGW(TAG, "⚠️ GT911 挂载参数无效");
@@ -218,12 +235,12 @@ void lcd_touch_gt911_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
     const uint16_t info_y = (uint16_t)info_buf[8] | ((uint16_t)info_buf[9] << 8);
     const uint32_t tp_x = info_x ? info_x : (cfg_x ? cfg_x : h_res);
     const uint32_t tp_y = info_y ? info_y : (cfg_y ? cfg_y : v_res);
-    ESP_LOGI(TAG, "🔍 GT911@0x%02X 原生参数：ID=%c%c%c，CFG=%ux%u（SW1=0x%02X, Ver=%u），INFO=%ux%u",
-             dev_addr,
-             (info_buf[0] >= 0x20 && info_buf[0] <= 0x7E) ? (char)info_buf[0] : '?',
-             (info_buf[1] >= 0x20 && info_buf[1] <= 0x7E) ? (char)info_buf[1] : '?',
-             (info_buf[2] >= 0x20 && info_buf[2] <= 0x7E) ? (char)info_buf[2] : '?',
-             cfg_x, cfg_y, cfg_buf[6], cfg_buf[0], info_x, info_y);
+    char product_id[5] = {0};
+    for (size_t i = 0; i < sizeof(product_id) - 1 && info_buf[i] != 0; ++i) {
+        product_id[i] = info_buf[i] >= 0x20 && info_buf[i] <= 0x7E ? (char)info_buf[i] : '?';
+    }
+    ESP_LOGI(TAG, "🔍 GT9xx@0x%02X 原生参数：ID=%s，CFG=%ux%u（SW1=0x%02X, Ver=%u），INFO=%ux%u",
+             dev_addr, product_id, cfg_x, cfg_y, cfg_buf[6], cfg_buf[0], info_x, info_y);
 
     (void)gt911_reg_write_u8(dev, GT911_REG_STATUS, 0);
 
@@ -234,6 +251,8 @@ void lcd_touch_gt911_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
         .v_res = v_res,
         .tp_x = tp_x,
         .tp_y = tp_y,
+        .mirror_x = mirror_x,
+        .mirror_y = mirror_y,
     };
 
     lv_indev_t *indev = NULL;
@@ -253,8 +272,9 @@ void lcd_touch_gt911_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
         goto fail;
     }
 
-    ESP_LOGI(TAG, "✅ GT911 已连接到 LVGL（轮询容错模式，地址=0x%02X，超时=%dms），分辨率=%lux%lu",
-             dev_addr, GT911_I2C_TIMEOUT_MS, (unsigned long)h_res, (unsigned long)v_res);
+    ESP_LOGI(TAG, "✅ GT9xx 已连接到 LVGL（ID=%s，轮询容错模式，地址=0x%02X，I2C=%u kHz，超时=%dms，镜像=X:%d/Y:%d），分辨率=%lux%lu",
+             product_id, dev_addr, GT911_I2C_HZ / 1000U, GT911_I2C_TIMEOUT_MS,
+             mirror_x, mirror_y, (unsigned long)h_res, (unsigned long)v_res);
     return;
 
 fail:

@@ -2,17 +2,27 @@
 
 ESP32-P4 AIbox 多屏适配工程，编译期选择一块 MIPI-DSI 屏幕，支持触摸、LVGL 界面和 SD 卡 MJPEG 视频播放。
 
-当前选择 **GXTI116-I4024E30A-01（JD9365TX）11.6 寸**，物理分辨率 408×1920，默认横屏 1920×408，支持 In-Cell 触摸。目标芯片为 ESP32-P4 v3.x。
+[MIPI 面板清单](docs/branches/mipi_lcd.md)列出本分支的 26 个可选配置。
+
+当前选择 **GX070R-40MT-A1（FL5893DC）7 寸圆屏**，物理分辨率 1080×1080，RGB888、双通道 MIPI DSI，搭配 GT9271 触摸，目标芯片为 ESP32-P4 v3.x。
 
 ## 选择屏幕
 
 修改 [main/lcd_panel_select.h](main/lcd_panel_select.h)，只保留一个生效的选项，然后重新构建：
 
 ```c
-#define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_11_6in
+#define LCD_PANEL_ACTIVE   lcd_panel_fl5893_7in
 ```
 
 全部屏幕选项见该文件。保留 SD 卡视频优先播放；无匹配视频时，所有屏幕统一启动 LVGL widgets。LVGL 模式下按 BOOT 键（GPIO35）切换横竖屏。
+
+### 7 寸 FL5893 圆屏接线与时序
+
+- 厂家 2025-07-29 初始化表虽标注双通道，页 8 的 `0x20=0x13` 实际为四通道。P4 在退睡前覆盖为 `0x33`（双通道、EoTp 开），并跳过同页 `0x2B=0xA0`，保留复位值 `0x21`。启动 DPI 前用 LP 抽检关键页的寄存器，再切回页 0 回读面板状态；`--` 表示未取得响应。
+- 当前配置使用 1080×1080 RGB888、DPI 60 MHz、720 Mbps/Lane、非突发同步脉冲。HSA/HBP/HFP 为 6/18/24，VSA/VBP/VFP 为 4/16/255，标称约 39.3 Hz。上一版 48 MHz 突发模式已在 P4 显示 LVGL，但画面黑白且偏模糊；用户确认当前配置可正常使用。
+- 模组规格书第 11 页的 FPC 5 脚为 RESET，8/9 脚为 D0N/P，11/12 脚为 D1N/P，14/15 脚为 CLKN/P。背光 LEDK 在 31/32 脚，LEDA 在 39/40 脚。规格书给出的背光测试条件为 240 mA，典型正向电压 21 V。
+- 触摸为 GT9271（7 位 I²C 地址 `0x5D`，原生 1080×1080）。GPIO26 与 LCD 共用复位，GPIO27 为 INT，GPIO28/29 分别为 SDA/SCL。触摸 X/Y 双轴镜像后，将首个触点作为 LVGL 指针输入；落点待实测确认。
+- 1080×1080 RGB888 的有效帧大小为 3,499,200 字节。PPA 使用 ESP-IDF 6.1 分配到的帧尾对齐空间，显示按原始分辨率扫描。
 
 ### 11.6 寸 JD9365TX 接线与时序
 
@@ -95,10 +105,10 @@ MIPI-DSI 使用芯片专用 PHY 引脚；DSI PHY 使用 LDO3，SD 卡使用 LDO4
 ## SD 卡视频
 
 - 素材直接放在 SD 卡 `videos/` 目录，分辨率必须与面板物理分辨率一致。
-- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_1200x1200_30fps.avi`。
+- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_1080x1080_30fps.avi`。
 - 格式为普通 RIFF AVI、单路 MJPEG 视频、YUVJ420P、无音轨；不支持 OpenDML。上限为 512 MiB、120000 帧、单帧 JPEG 2 MiB。
 - 视频正常播放时循环播放，不启动 LVGL 或触摸；无匹配素材或播放失败时回退 LVGL，不格式化 SD 卡。
-- 素材工具共用 `tools/panel-videos.psd1`，覆盖全部 15 种物理分辨率；旧的 10/14 项素材报告须重新生成后再批量复制。
+- 素材工具共用 `tools/panel-videos.psd1`，目前预设 15 种物理分辨率。新增的 408×1920 和 1080×1080 可另行准备同分辨率素材。
 - 测试素材生成工具：`tools/generate-panel-test-videos.ps1`；现有素材准备与复制工具：`tools/prepare-ysjf-videos.ps1`、`tools/copy-ysjf-to-sd.ps1`。路径、盘符和 FFmpeg 参数按实际环境设置。
 - 板上 SD 卡的 USB 上传与自动部署见 [存储桥说明](tools/usb_sd_bridge/README.md)。
 

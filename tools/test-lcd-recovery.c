@@ -65,6 +65,14 @@ static int mock_scan, mock_requested, mock_fail, mock_writes, mock_flush_ready, 
 static int mock_dma_delay;
 static int mock_clients, mock_buffers, mock_displays, mock_timers;
 static _Alignas(128) uint8_t mock_fb[3][16384];
+static size_t mock_fb_capacity = sizeof(mock_fb[0]);
+
+static size_t heap_caps_get_allocated_size(void *ptr)
+{
+    assert(ptr == mock_fb[0] || ptr == mock_fb[1]);
+    return mock_fb_capacity;
+}
+
 static esp_lcd_panel_handle_t mock_panel = (void *)(uintptr_t)1;
 
 static int xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks)
@@ -298,6 +306,15 @@ int main(void)
         assert(mock_writes==1 && s_frame_done_count>=2 && mock_flush_ready==1);
         destroy_display(display);
     }
+    reset_mock();
+    mock_fb_capacity = 1728;
+    assert(!lcd_display_create(mock_panel, 48, 12, 0, 0, LV_COLOR_FORMAT_RGB888));
+    mock_fb_capacity = 1792;
+    lv_display_t *padded = lcd_display_create(mock_panel, 48, 12, 0, 0, LV_COLOR_FORMAT_RGB888);
+    assert(padded && s_fb_bytes == 1728 && s_ppa_fb_bytes == 1792);
+    destroy_display(padded);
+    mock_fb_capacity = sizeof(mock_fb[0]);
+
     for (int stage=1; stage<=6; ++stage) {
         reset_mock(); mock_fail=stage;
         assert(!lcd_display_create(mock_panel,64,32,0,0,LV_COLOR_FORMAT_RGB565));
