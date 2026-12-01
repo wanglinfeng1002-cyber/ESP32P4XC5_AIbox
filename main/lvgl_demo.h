@@ -7,18 +7,20 @@
 #include "esp_lcd_types.h"
 
 #include "lcd_panel.h"
+#include "gx610_dock.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 // 用面板描述 + 已建好的面板句柄启动 LVGL（含触摸，触摸失败不影响显示），
-// 并加载 lv_demo_widgets。LVGL 刷新由 esp_lvgl_port 后台任务负责。
+// 通用面板加载 widgets，提供背光回调时加载 GX610 Dock。
 esp_err_t lvgl_start(const lcd_panel_desc_t *panel_desc,
                      esp_lcd_panel_handle_t panel,
                      esp_lcd_panel_handle_t control_panel,
                      esp_lcd_panel_io_handle_t io,
-                     const lcd_touch_pins_t *tp_pins);
+                     const lcd_touch_pins_t *tp_pins,
+                     gx610_backlight_cb_t set_dock_backlight);
 
 #ifdef __cplusplus
 }

@@ -8,16 +8,19 @@
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
 #include "demos/lv_demos.h"
+#include "gx610_dock.h"
 #include "lcd_display.h"
 #include "rotate_key.h"
 
 static const char *TAG = "lvgl";
+extern const uint8_t gx610_dock_icons[] asm("_binary_gx610_dock_icons_rgb565_start");
 
 esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
                      esp_lcd_panel_handle_t panel,
                      esp_lcd_panel_handle_t control_panel,
                      esp_lcd_panel_io_handle_t io,
-                     const lcd_touch_pins_t *tp_pins)
+                     const lcd_touch_pins_t *tp_pins,
+                     gx610_backlight_cb_t set_dock_backlight)
 {
     ESP_RETURN_ON_FALSE(pd, ESP_ERR_INVALID_ARG, TAG, "panel_desc 为空");
     ESP_LOGI(TAG, "🔧 初始化 LVGL（%s %lux%lu）", pd->name,
@@ -68,6 +71,13 @@ esp_err_t lvgl_start(const lcd_panel_desc_t *pd,
 
     // 加载界面（LVGL API 调用需加锁）
     if (lvgl_port_lock(0)) {
+        if (set_dock_backlight) {
+            gx610_dock_show(disp, gx610_dock_icons, set_dock_backlight);
+            lvgl_port_unlock();
+            // 条形 Dock 固定为横屏，保持触控区域和物理安装方向一致。
+            ESP_LOGI(TAG, "GX610 触摸 Dock 已加载");
+            return ESP_OK;
+        }
         // ⚠️ lv_demo_widgets 按 LV_HOR_RES 选布局（lv_demo_widgets_components.c）：
         //      <=320 SMALL / <720 MEDIUM / 否则 LARGE
         //    720 宽正好落进 LARGE，而 LARGE 是给宽屏设计的——tab bar 直接

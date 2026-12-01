@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "main.c"
         "lvgl_demo.c"
+        "gx610_dock.c"
         "rotate_key.c"
         "sd_video_player.c"
         "display/lcd_display.c"
@@ -31,9 +32,10 @@ idf_component_register(
         "display/panels/st7703_4in_lcd.c"
         "display/panels/st7703_4in_round_lcd.c"
     INCLUDE_DIRS "." "display"
+    EMBED_FILES "gx610_dock_icons.rgb565"
     PRIV_REQUIRES esp_mm esp_lcd esp_lcd_st7703 esp_lcd_axs15260 esp_lcd_st7701 esp_lcd_gx610 esp_lcd_jd9366 esp_lcd_jd9365 esp_lcd_fl7703 esp_hw_support esp_psram esp_driver_gpio hal
                   lvgl esp_lvgl_port esp_lcd_touch esp_lcd_touch_gt911 esp_lcd_touch_cst826
                   esp_lcd_touch_jd9366 esp_lcd_touch_ft6336u esp_driver_i2c
-                  esp_driver_ppa esp_timer
+                  esp_driver_ppa esp_driver_ledc esp_timer
                   esp_driver_jpeg fatfs sdmmc esp_driver_sdmmc
 )

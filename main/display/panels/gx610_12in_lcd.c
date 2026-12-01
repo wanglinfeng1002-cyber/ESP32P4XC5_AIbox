@@ -38,7 +38,7 @@ static const char *TAG = "gx610_lcd";
 // 若实机发现某个轴方向相反：长边（LVGL 的 X）改 GX610_TP_MIRROR_Y，
 // 短边（LVGL 的 Y）改 GX610_TP_MIRROR_X。
 #define GX610_TP_SWAP_XY   1
-#define GX610_TP_MIRROR_X  0
+#define GX610_TP_MIRROR_X  1 // 默认横屏下翻转触摸的上下方向
 #define GX610_TP_MIRROR_Y  0
 
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
