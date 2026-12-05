@@ -2,9 +2,9 @@
 
 ESP32-P4 AIbox 多屏适配工程，编译期选择一块 MIPI-DSI 屏幕，支持触摸、LVGL 界面和 SD 卡 MJPEG 视频播放。
 
-[MIPI 面板清单](docs/branches/mipi_lcd.md)列出本分支的 26 个可选配置。
+[MIPI 面板清单](docs/branches/mipi_lcd.md)列出本分支的 29 个可选配置。
 
-当前选择 **GX610 12 寸长条屏**，物理分辨率 140×1920，RGB565、双通道 MIPI DSI，默认横向显示为 1920×140。启用内置 TW3118 触摸，默认横屏下按实机反馈镜像触摸的上下方向，不改变画面和触摸的左右方向。目标芯片为 ESP32-P4 v3.x。
+当前选择 **GH7002-01 4.5 寸屏（海量视界 HL045SG001-M / ZH043IA-02A）**，物理分辨率 1024×768，RGB888、双通道 MIPI DSI（`0x20=0x80` 自动 Lane 适配），无触摸。目标芯片为 ESP32-P4 v3.x。
 
 ## GX610 触摸款演示
 
@@ -17,10 +17,16 @@ GX610 无触摸款和其他面板沿用原有 SD 卡视频与 LVGL widgets 流�
 修改 [main/lcd_panel_select.h](main/lcd_panel_select.h)，只保留一个生效的选项，然后重新构建：
 
 ```c
-#define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in
+#define LCD_PANEL_ACTIVE   lcd_panel_gh7002_4_5in
 ```
 
 全部屏幕选项见该文件。通用面板模式优先播放 SD 卡视频，无匹配视频时启动 LVGL widgets，可按 BOOT 键（GPIO35）切换横竖屏。
+
+### 6.9 寸华迪创显 HD69005C30-V1 接线与时序
+
+- 实机 ID 回读为 `38 21 1F`，扩展命令使用 FL7707N 同族的 `0xB9 = F1 12 87`；厂家表中的旧 ST7703 解锁码无效，已移除其 `0xB1` 并将 `0xB2` 改为 `64 05 78`（600×1424 扫描）。ESP32-P4 使用双通道 MIPI DSI，每通道 750 Mbps，DPI 60 MHz，约 56.4 Hz；退睡后补写 `0xBA`，实机回读首字节 `0x31`。与海量视界 6.9 寸无触摸款不可混用初始化表。
+- LCD 30 Pin FPC：4 脚 VCI（2.8 V）、5 脚 IOVCC（1.8 V）、6 脚 RESET、8 脚 PWM。按模组规格和实际转接板核对供电、电平与排线方向。背光典型值 12 V / 40 mA，需用背光驱动供电，不能直接接 GPIO。
+- GT9110 接 AIbox 的 GPIO28/29（SDA/SCL）、GPIO27（INT）和 GPIO26（与 LCD 共用 RESET）。程序在复位释放时拉低 INT，选择 7 位地址 `0x5D`，也兼容探测 `0x14`。触摸未配置镜像，落点和显示裁切须实机确认。
 
 ### 7 寸 FL5893 圆屏接线与时序
 
@@ -111,7 +117,7 @@ MIPI-DSI 使用芯片专用 PHY 引脚；DSI PHY 使用 LDO3，SD 卡使用 LDO4
 ## SD 卡视频
 
 - 素材直接放在 SD 卡 `videos/` 目录，分辨率必须与面板物理分辨率一致。
-- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_1080x1080_30fps.avi`。
+- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_1024x768_30fps.avi`。
 - 格式为普通 RIFF AVI、单路 MJPEG 视频、YUVJ420P、无音轨；不支持 OpenDML。上限为 512 MiB、120000 帧、单帧 JPEG 2 MiB。
 - 视频正常播放时循环播放，不启动 LVGL 或触摸；无匹配素材或播放失败时回退 LVGL，不格式化 SD 卡。
 - 素材工具共用 `tools/panel-videos.psd1`，目前预设 15 种物理分辨率。新增的 408×1920 和 1080×1080 可另行准备同分辨率素材。

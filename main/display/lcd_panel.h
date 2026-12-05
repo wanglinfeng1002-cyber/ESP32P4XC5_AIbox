@@ -106,10 +106,13 @@ extern const lcd_panel_desc_t lcd_panel_jd9366tc_12_3in;  // 12.3  寸 720x1920 
 extern const lcd_panel_desc_t lcd_panel_fl51277_10_2in; // 10.2 寸 440x1920 RGB888 TDDI 触摸 Sitronix(GX1011S20217, IVO G102CH)
 extern const lcd_panel_desc_t lcd_panel_st7701s_4_58in; // 4.58 寸 320x960 RGB565 无触摸(海量视界 HL046AQV8844ANT, ST7701S)
 extern const lcd_panel_desc_t lcd_panel_fl7707_6_9in;   // 6.9  寸 280x1424 RGB565 无触摸(海量视界 HL070BFW8639ANT, FL7707-G5)
+extern const lcd_panel_desc_t lcd_panel_hd69005_6_9in;  // 6.9  寸 280x1424 RGB565 GT9110(华迪创显 HD69005C30-V1)
 extern const lcd_panel_desc_t lcd_panel_gc9503_6_36in;  // 6.36 寸 360x960 RGB565 无触摸(JBS636VAN01-P2, GC9503)
 
 extern const lcd_panel_desc_t lcd_panel_hx8279_7_6in;   // 7.6 寸 1200x1200 RGB888 触摸 GT911(GX076F-30MB-A1 + HX8279)
 extern const lcd_panel_desc_t lcd_panel_ili9881c_7_6in; // 7.6 寸 800x800 RGB888 无触摸(GX076-30MB-A1 + ILI9881C)
+extern const lcd_panel_desc_t lcd_panel_jd9365da_3_49in; // 3.49 寸 640x480 RGB565 无触摸(海量视界 HL035BVG8899ANT, JD9365DA-H3 最小初始化)
+extern const lcd_panel_desc_t lcd_panel_gh7002_4_5in;    // 4.5  寸 1024x768 RGB888 无触摸(海量视界 HL045SG001-M / ZH043IA-02A, GH7002-01)
 
 #ifdef __cplusplus
 }
