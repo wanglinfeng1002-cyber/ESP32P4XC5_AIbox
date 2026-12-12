@@ -85,6 +85,7 @@ typedef struct {
 // 各屏在自己的 .c 里定义并导出
 extern const lcd_panel_desc_t lcd_panel_st7703_4in;     // 4    寸 720x720  RGB565 GT911
 extern const lcd_panel_desc_t lcd_panel_axs15260_6_2in; // 6.2  寸 452x1280 RGB888 内置触摸
+extern const lcd_panel_desc_t lcd_panel_st7701s_2_8in;  // 2.8 寸 480x480 RGB888 HL028BWV8541DCT4，CST836U
 extern const lcd_panel_desc_t lcd_panel_st7701_2_76in;  // 2.76 寸 480x480  RGB565 CST826
 extern const lcd_panel_desc_t lcd_panel_st7701_2_1in;   // 2.1  寸 480x480  RGB565 无触摸
 extern const lcd_panel_desc_t lcd_panel_gx610_12in;     // 12 寸 140x1920 RGB565 内置触摸（横屏旋转90°）
@@ -99,6 +100,8 @@ extern const lcd_panel_desc_t lcd_panel_fl5893_7in;     // 7 寸 1080x1080 RGB88
 extern const lcd_panel_desc_t lcd_panel_jd9365tx_11_6in; // 11.6 寸 408x1920 RGB888 In-Cell 触摸
 extern const lcd_panel_desc_t lcd_panel_fl7707n_9_2in;  // 9.2  寸 462x1920 RGB565 无触摸(AV092K5U-N10, FL7707N 反扫)
 extern const lcd_panel_desc_t lcd_panel_jd9365da_3_4in; // 3.4  寸 800x800  RGB565 GT911(BOE QV034LDQ-N80, JD9365DA-H3)
+extern const lcd_panel_desc_t lcd_panel_hl034bhd8893ant; // 3.4 寸圆屏 800x800 RGB888 JD9365DA-H3，无触摸
+extern const lcd_panel_desc_t lcd_panel_hl040bhd8904act; // 4 寸方屏 720x720 RGB888 JD9365DA-H3，FT6336U
 extern const lcd_panel_desc_t lcd_panel_jd9365da_4in;   // 4    寸 720x720  RGB565 GT911(BOE QV040LDQ-N80, JD9365DA-H3)
 extern const lcd_panel_desc_t lcd_panel_jd9365tn_9_3in; // 9.3  寸 600x1600 RGB565 In-Cell 触摸(天马 TM093XYKS01-00, JD9365TN)
 extern const lcd_panel_desc_t lcd_panel_jd9366tc_10_25in; // 10.25 寸 720x1920 RGB888 In-Cell 触摸(INX A325, JD9366TC)

@@ -3,6 +3,7 @@
 //   各屏共用同一 MIPI-DSI 接口（RST=26/BL=30/TP=28·29·27，见 main.c）：
 //     - lcd_panel_st7703_4in     4    寸 720x720  RGB565 触摸 GT911
 //     - lcd_panel_axs15260_6_2in 6.2  寸 452x1280 RGB888 触摸 AXS15260(内置)
+//     - lcd_panel_st7701s_2_8in  2.8  寸 480x480  RGB888 海量视界 HL028BWV8541DCT4，CST836U
 //     - lcd_panel_st7701_2_76in  2.76 寸 480x480  RGB565 触摸 CST826
 //     - lcd_panel_st7701_2_1in   2.1  寸 480x480  RGB565 无触摸（球形显示）
 //     - lcd_panel_gx610_12in     12 寸 140x1920 RGB565 内置触摸（条形，横屏旋转 90°）
@@ -17,8 +18,10 @@
 //     - lcd_panel_fl5893_7in    7    寸 1080x1080 RGB888 圆屏，GT9271 触摸（GX070R-40MT-A1）
 //     - lcd_panel_fl7707n_9_2in  9.2  寸 462x1920 RGB565 无触摸（AV092K5U-N10 + FL7707N，反扫）
 //     - lcd_panel_jd9365da_3_4in 3.4  寸 800x800  RGB565 触摸 GT911（BOE QV034LDQ-N80 + JD9365DA-H3）
+//     - lcd_panel_hl034bhd8893ant 3.4 寸圆屏 800x800 RGB888 海量视界 HL034BHD8893ANT 无触摸
 //     - lcd_panel_jd9365da_3_49in 3.49 寸 640x480 RGB565 无触摸（海量视界 HL035BVG8899ANT + JD9365DA-H3 最小初始化）
 //     - lcd_panel_gh7002_4_5in   4.5  寸 1024x768 RGB888 无触摸（海量视界 HL045SG001-M / ZH043IA-02A + GH7002-01）
+//     - lcd_panel_hl040bhd8904act 4 寸 720x720 RGB888 海量视界 JD9365DA-H3 触摸 FT6336U
 //     - lcd_panel_jd9365da_4in   4    寸 720x720  RGB565 触摸 GT911（BOE QV040LDQ-N80 + JD9365DA-H3）
 //     - lcd_panel_jd9365tn_9_3in 9.3  寸 600x1600 RGB565 In-Cell 触摸 0x68（天马 TM093XYKS01-00 / 高信 GX093-I4018E30A-05 + JD9365TN，长条）
 //     - lcd_panel_jd9366tc_10_25in 10.25 寸 720x1920 RGB888 In-Cell 触摸 0x68（INX A325 + JD9366TC，长条）
@@ -43,6 +46,7 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in
 // #define LCD_PANEL_ACTIVE   lcd_panel_gx610_12in_notouch
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_1in
+// #define LCD_PANEL_ACTIVE   lcd_panel_st7701s_2_8in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701_2_76in
 // #define LCD_PANEL_ACTIVE   lcd_panel_axs15260_6_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7703_4in
@@ -53,8 +57,10 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl5893_7in
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7707n_9_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_3_4in
+#define LCD_PANEL_ACTIVE   lcd_panel_hl034bhd8893ant
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_3_49in
-#define LCD_PANEL_ACTIVE   lcd_panel_gh7002_4_5in
+// #define LCD_PANEL_ACTIVE   lcd_panel_gh7002_4_5in
+// #define LCD_PANEL_ACTIVE   lcd_panel_hl040bhd8904act
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_4in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365tn_9_3in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9366tc_10_25in
