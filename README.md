@@ -1,26 +1,44 @@
 # ESP32-P4 MIPI-DSI 屏幕 + LVGL
 
-ESP32-P4 AIbox 多屏适配工程，编译期选择一块 MIPI-DSI 屏幕，支持触摸、LVGL 界面和 SD 卡 MJPEG 视频播放。
+本仓库的 `mipi_lcd` 分支用于 ESP32-P4X AIbox 多屏适配，支持 LVGL、触摸和 SD 卡 MJPEG 视频。编译时选择一块屏幕，默认使用 **3.4 寸 HL034BHD8893ANT 无触摸圆屏**（800×800，JD9365DA-H3，RGB888）。目标芯片为 ESP32-P4 v3.x。
 
-[MIPI 面板清单](docs/branches/mipi_lcd.md)列出本分支的 33 个可选配置。
+**33 个可选配置**覆盖 19 种有效分辨率，其中 20 项带触摸、13 项无触摸。按模组完整料号和触摸芯片选屏，同尺寸屏幕可能使用不同的初始化表。
 
-当前选择 **海量视界 HL034BHD8893ANT，3.4 寸圆屏**，800×800，JD9365DA-H3，RGB888，无触摸。目标芯片为 ESP32-P4 v3.x。
+[完整选屏清单与验证记录](docs/branches/mipi_lcd.md) · [选屏头文件](main/lcd_panel_select.h) · [变更记录](CHANGELOG.md)
 
-## GX610 触摸款演示
+## 近期新增与更新
+
+相对 Gitee 旧版 `56d4b6a0`，本次同步新增以下 9 个可选配置。原有 24 项全部保留。
+
+| 尺寸与模组 | 有效分辨率 | 触摸 | `LCD_PANEL_ACTIVE` 的值 |
+| --- | --- | --- | --- |
+| 2.8 寸 HL028BWV8541DCT4 | 480×480 | CST836U | `lcd_panel_st7701s_2_8in` |
+| 3.4 寸 HL034BHD8893ANT | 800×800 | 无 | `lcd_panel_hl034bhd8893ant` |
+| 3.49 寸 HL035BVG8899ANT | 640×480 | 无 | `lcd_panel_jd9365da_3_49in` |
+| 4 寸 HL040BHD8904ACT | 720×720 | FT6336U | `lcd_panel_hl040bhd8904act` |
+| 4.5 寸 HL045SG001-M | 1024×768 | 无 | `lcd_panel_gh7002_4_5in` |
+| 6.9 寸 HD69005C30-V1 | 280×1424 | GT9110 | `lcd_panel_hd69005_6_9in` |
+| 7 寸 GX070R-40MT-A1 | 1080×1080 | GT9271 | `lcd_panel_fl5893_7in` |
+| 7.6 寸 GX076-30MB-A1 触摸款 | 800×800 | GT911 | `lcd_panel_ili9881c_7_6in_gt911` |
+| 11.6 寸 JD9365TX · GXTI116-I4024E30A-01 | 408×1920 | In-Cell | `lcd_panel_jd9365tx_11_6in` |
+
+6.2 寸 AXS15260D 沿用 `lcd_panel_axs15260_6_2in`，更新为 61 MHz，优先探测 CST826。该配置和 7.6 寸 GX076 触摸款已编译，实机显示和触摸待验证。
+
+## 选择屏幕
+
+在 [main/lcd_panel_select.h](main/lcd_panel_select.h) 中注释掉原来的 `#define LCD_PANEL_ACTIVE`，再取消目标型号所在行的注释。以 11.6 寸 JD9365TX 为例，修改后仅保留以下一行生效。
+
+```c
+#define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_11_6in
+```
+
+重新构建并烧录后，核对启动日志中的模组名称。通用面板优先播放 SD 卡视频，测试触摸时请先取出 SD 卡或移走匹配的视频，启动后进入 LVGL widgets。按 BOOT 键（GPIO35）可切换横竖屏。
+
+### 12 寸 GX610 触摸款演示
 
 选择 `lcd_panel_gx610_12in` 后直接进入 1920×140 横屏 Dock。Word、Excel、PowerPoint、Outlook、Photoshop、Illustrator、Premiere Pro 和 Acrobat 图标用于演示触摸，按下时亮起玻璃高光，松手后渐暗。右侧扬声器和太阳按钮打开对应滑条，左侧返回图标可回到 Dock 首页。扬声器滑条用于演示触摸调节。太阳滑条通过 GPIO30 的 LEDC PWM 调节板载背光，范围为 20%～100%。
 
 GX610 无触摸款和其他面板沿用原有 SD 卡视频与 LVGL widgets 流程。
-
-## 选择屏幕
-
-修改 [main/lcd_panel_select.h](main/lcd_panel_select.h)，只保留一个生效的选项，然后重新构建：
-
-```c
-#define LCD_PANEL_ACTIVE   lcd_panel_hl034bhd8893ant
-```
-
-全部屏幕选项见该文件。通用面板模式优先播放 SD 卡视频，无匹配视频时启动 LVGL widgets，可按 BOOT 键（GPIO35）切换横竖屏。
 
 ### 7.6 寸 GX076-30MB-A1
 
@@ -70,6 +88,8 @@ GX610 无触摸款和其他面板沿用原有 SD 卡视频与 LVGL widgets 流�
 
 ### 11.6 寸 JD9365TX 接线与时序
 
+- GXTI116-I4024E30A-01 原生分辨率为 408×1920，LVGL 默认旋转 90° 至 1920×408。该型号和 5.08 寸屏共用[驱动文件](main/display/panels/jd9365tx_5_08in_lcd.c)，各有独立的选屏项和初始化表。
+- **请按主板选择固件。** 本分支的 P4X 使用 GPIO26 复位、GPIO30 背光。POE 的 `maxbright_r1` 使用 GPIO23 复位、GPIO26 背光。即使连接同款屏幕，两块主板的 BIN 也不能混用。
 - 显示参数取自厂家 `11.6_JD9365TX_20261109(5) - 2lane.txt`。初始化寄存器页 0 的 `CC=0x31` 对应 2 Lane。主机采用 RGB888、60 MHz DPI、720 Mbps/Lane、非突发同步脉冲模式，按 HSA/HBP/HFP 20/20/10、VSA/VBP/VFP 2/28/250 得到约 59.6 Hz。
 - 厂家《11.6寸MIPI总成》指定 LCD 排线 24 脚为 RESET，20～23 脚依次为 TP_INT、TP_SDA、TP_SCL、TP_RESET，38/39 脚为 3.3 V VCI。也可通过独立 6 Pin 触摸排线接入。转接板需按实际端口引脚核对。
 - 背光为 8 串 3 并，规格书典型值 24.8 V、210 mA。转接板背光电源按此模组配置。
@@ -97,15 +117,24 @@ tools/                       # 视频素材与部署工具
 
 ## 构建与烧录
 
-使用项目 `.vscode/settings.json` 指定的 ESP-IDF 环境，当前为 **6.1**。以下命令在仓库根目录的 PowerShell 中执行：
+本分支使用 **ESP-IDF 6.1**。在仓库根目录的 PowerShell 中执行以下命令。脚本优先读取本机 VS Code 的 `idf.currentSetup`。新克隆的仓库不含 `.vscode/settings.json`，请先打开已激活 ESP-IDF 6.1 的终端，脚本会使用其中的 `IDF_PATH`。
 
 ```powershell
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$settings = Get-Content -Encoding UTF8 .vscode/settings.json | ConvertFrom-Json
-$idfPath = $settings.'idf.currentSetup'.TrimEnd('/', '\')
+$idfPath = $env:IDF_PATH
+if (Test-Path -LiteralPath .vscode/settings.json) {
+    $settings = Get-Content -Raw -Encoding UTF8 .vscode/settings.json | ConvertFrom-Json
+    if ($settings.'idf.currentSetup') { $idfPath = $settings.'idf.currentSetup' }
+}
+if (-not $idfPath -or -not (Test-Path -LiteralPath "$idfPath\export.bat")) {
+    throw '请先激活 ESP-IDF 6.1 或设置 idf.currentSetup'
+}
+$idfPath = $idfPath.TrimEnd('/', '\')
 cmd /c "`"$idfPath\export.bat`" && idf.py build"
 ```
+
+看到 `Project build complete` 后再烧录。分支自带的 `sdkconfig` 已启用 `CONFIG_LV_FONT_MONTSERRAT_26=y`。若使用独立配置文件，也要启用该字体，因为 GX610 Dock 会随工程一起编译。
 
 ### 芯片版本
 
@@ -152,7 +181,7 @@ MIPI-DSI 使用芯片专用 PHY 引脚；DSI PHY 使用 LDO3，SD 卡使用 LDO4
 - 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_800x800_30fps.avi`。
 - 格式为普通 RIFF AVI、单路 MJPEG 视频、YUVJ420P、无音轨；不支持 OpenDML。上限为 512 MiB、120000 帧、单帧 JPEG 2 MiB。
 - 视频正常播放时循环播放，不启动 LVGL 或触摸；无匹配素材或播放失败时回退 LVGL，不格式化 SD 卡。
-- 素材工具共用 `tools/panel-videos.psd1`，目前预设 15 种物理分辨率。新增的 408×1920 和 1080×1080 可另行准备同分辨率素材。
+- [素材工具配置](tools/panel-videos.psd1)预设 15 种分辨率。640×480、1024×768、1080×1080 和 408×1920 需另行准备素材。11.6 寸横屏演示仍使用 `videos/ysjf_408x1920_30fps.avi`。
 - 测试素材生成工具：`tools/generate-panel-test-videos.ps1`；现有素材准备与复制工具：`tools/prepare-ysjf-videos.ps1`、`tools/copy-ysjf-to-sd.ps1`。路径、盘符和 FFmpeg 参数按实际环境设置。
 - 板上 SD 卡的 USB 上传与自动部署见 [存储桥说明](tools/usb_sd_bridge/README.md)。
 
