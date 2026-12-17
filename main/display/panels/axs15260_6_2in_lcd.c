@@ -1,19 +1,25 @@
 // -*- coding: utf-8 -*-
-// AXS15260 452x1280 MIPI-DSI 屏（6.2 寸）+ 内置触摸，自包含为一份 lcd_panel_desc_t。
+// AXS15260D 6.2 寸屏，优先使用 CST826，兼容旧批次内置触摸。
 // 面板时序/初始化命令由组件 esp_lcd_axs15260 提供；引脚由 main.c 传入。
 
 #include "axs15260_6_2in_lcd.h"
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "driver/ledc.h"
 #include "esp_check.h"
+#include "esp_clk_tree.h"
+#include "esp_private/esp_clk_tree_common.h"
 #include "esp_lcd_axs15260.h"
 #include "esp_lcd_mipi_dsi.h"
+#include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch_axs15260.h"
+#include "esp_lcd_touch_cst826.h"
 #include "esp_ldo_regulator.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lvgl.h"
@@ -32,6 +38,84 @@ static const char *TAG = "axs15260_lcd";
 
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
 static axs15260_touch_handle_t s_axs_touch = NULL;
+
+// ESP-IDF 6.1 的 DPI 使用整数分频，默认 240 MHz 无法得到 61 MHz。
+// 驱动先查询频率再获取时钟引用，须预先使能 APLL。升级时复核私有接口和引用计数。
+static esp_err_t axs_create_panel(esp_lcd_panel_io_handle_t io,
+                                  const esp_lcd_panel_dev_config_t *cfg,
+                                  esp_lcd_panel_handle_t *panel)
+{
+    const uint32_t target = AXS15260_DCLK_MHZ * 1000000U;
+    uint32_t actual = 0;
+    ESP_RETURN_ON_ERROR(esp_clk_tree_enable_src(SOC_MOD_CLK_APLL, true), TAG, "启用 APLL 失败");
+    esp_err_t ret = esp_clk_tree_src_set_freq_hz(SOC_MOD_CLK_APLL, target, &actual);
+    if (ret == ESP_OK && actual >= target - 1000 && actual <= target + 1000) {
+        ESP_LOGI(TAG, "面板 APLL 时钟 %lu Hz", (unsigned long)actual);
+        ret = esp_lcd_new_panel_axs15260(io, cfg, panel);
+    } else {
+        ESP_LOGE(TAG, "面板 APLL 设频失败，实际 %lu Hz，返回 %s",
+                 (unsigned long)actual, esp_err_to_name(ret));
+        if (ret == ESP_OK) ret = ESP_ERR_INVALID_STATE;
+    }
+    esp_clk_tree_enable_src(SOC_MOD_CLK_APLL, false);
+    return ret;
+}
+
+static esp_err_t axs_start_backlight(gpio_num_t pin)
+{
+    // Gamma 2.0，10 位周期含 1024 个计数，85% 映射到 740 个高电平计数。
+    const uint32_t percent = 85;
+    const uint32_t duty = (percent * percent * 1024U + 5000U) / 10000U;
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE, .timer_num = LEDC_TIMER_0,
+        .duty_resolution = LEDC_TIMER_10_BIT, .freq_hz = 10000, .clk_cfg = LEDC_AUTO_CLK,
+    };
+    const ledc_channel_config_t channel = {
+        .gpio_num = pin, .speed_mode = timer.speed_mode, .timer_sel = timer.timer_num,
+        .channel = LEDC_CHANNEL_0, .duty = duty,
+    };
+    ESP_RETURN_ON_ERROR(ledc_timer_config(&timer), TAG, "配置背光定时器失败");
+    ESP_RETURN_ON_ERROR(gpio_reset_pin(pin), TAG, "释放背光引脚失败");
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&channel), TAG, "配置背光通道失败");
+    vTaskDelay(pdMS_TO_TICKS(10));
+    uint32_t hz = ledc_get_freq(timer.speed_mode, timer.timer_num);
+    uint32_t level = ledc_get_duty(timer.speed_mode, channel.channel);
+    ESP_LOGI(TAG, "背光 GPIO%d，%lu Hz，10 位，亮度 %lu%%，Gamma 2.0，占空计数 %lu/1024",
+             pin, (unsigned long)hz, (unsigned long)percent, (unsigned long)level);
+    ESP_RETURN_ON_FALSE(hz == timer.freq_hz && level == duty, ESP_ERR_INVALID_STATE, TAG,
+                        "背光 PWM 回读与配置不符");
+    return ESP_OK;
+}
+
+static volatile uint32_t s_frames, s_first_us, s_last_us;
+
+static bool IRAM_ATTR axs_frame_done(esp_lcd_panel_handle_t panel,
+                                     esp_lcd_dpi_panel_event_data_t *event, void *ctx)
+{
+    const uint32_t now = (uint32_t)esp_timer_get_time();
+    if (!s_frames) s_first_us = now;
+    s_last_us = now;
+    ++s_frames;
+    return false;
+}
+
+static esp_err_t axs_check_refresh(esp_lcd_panel_handle_t dpi)
+{
+    // 启动时临时测帧，退出后交给视频或 LVGL 接管回调。
+    esp_lcd_dpi_panel_event_callbacks_t callbacks = {.on_frame_buf_complete = axs_frame_done};
+    s_frames = 0;
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_register_event_callbacks(dpi, &callbacks, NULL),
+                        TAG, "注册帧计数失败");
+    vTaskDelay(pdMS_TO_TICKS(220));
+    callbacks.on_frame_buf_complete = NULL;
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_register_event_callbacks(dpi, &callbacks, NULL),
+                        TAG, "释放帧计数失败");
+    const uint32_t elapsed = s_last_us - s_first_us;
+    ESP_RETURN_ON_FALSE(s_frames >= 2 && elapsed, ESP_ERR_TIMEOUT, TAG, "未收到足够的 DPI 帧");
+    ESP_LOGI(TAG, "DPI 完成 %lu 帧，间隔合计 %lu 微秒，刷新率 %.2f Hz",
+             (unsigned long)s_frames, (unsigned long)elapsed, (s_frames - 1) * 1e6 / elapsed);
+    return ESP_OK;
+}
 
 // ------------------------------------------------------------------
 // 面板上电 + 初始化
@@ -112,17 +196,16 @@ static esp_err_t axs15260_lcd_init(gpio_num_t pin_rst, gpio_num_t pin_bl,
         .vendor_config = (void *)&vendor_config,
     };
     esp_lcd_panel_handle_t panel = NULL;
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_axs15260(io, &lcd_dev_config, &panel), TAG, "新建 AXS15260 面板失败");
+    ESP_RETURN_ON_ERROR(axs_create_panel(io, &lcd_dev_config, &panel), TAG, "新建 AXS15260 面板失败");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "面板初始化失败");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "开显示失败");
 
-    // 7. 开背光
-    gpio_set_level(pin_bl, 1);
-
-    // 8. 对外返回底层 DPI 面板句柄：防撕裂显示要从真正的 DPI 面板取帧缓冲（lcd_display.c）
-    //    来注册色彩传输完成回调；若返回 vendor 包装句柄会解引用空指针崩溃。
+    // 必须使用底层 DPI 句柄统计帧完成事件，并交给公共显示层。
     esp_lcd_panel_handle_t dpi_panel = esp_lcd_axs15260_get_dpi_panel(panel);
-    *out_panel = dpi_panel ? dpi_panel : panel;
+    ESP_RETURN_ON_FALSE(dpi_panel, ESP_ERR_INVALID_STATE, TAG, "缺少底层 DPI 面板");
+    ESP_RETURN_ON_ERROR(axs_check_refresh(dpi_panel), TAG, "检查面板扫描失败");
+    ESP_RETURN_ON_ERROR(axs_start_backlight(pin_bl), TAG, "启动背光失败");
+    *out_panel = dpi_panel;
     if (out_ctrl) {
         *out_ctrl = panel;   // 控制面板用 vendor 包装（swap/mirror 等命令走它）
     }
@@ -211,8 +294,8 @@ static void axs_touch_task(void *arg)
     }
 }
 
-static void axs15260_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
-                                  uint32_t h_res, uint32_t v_res)
+static void axs_builtin_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
+                                     uint32_t h_res, uint32_t v_res)
 {
     axs15260_touch_config_t cfg = {
         .i2c_sda = pins->sda,
@@ -276,11 +359,88 @@ fail:
     s_axs_touch = NULL;
 }
 
+// 触摸读失败时释放按下状态，避免总线瞬时异常中断显示。
+static void axs_cst826_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    esp_lcd_touch_handle_t touch = lv_indev_get_user_data(indev);
+    esp_lcd_touch_point_data_t point = {0};
+    uint8_t count = 0;
+    data->state = LV_INDEV_STATE_RELEASED;
+    if (esp_lcd_touch_read_data(touch) == ESP_OK &&
+        esp_lcd_touch_get_data(touch, &point, &count, 1) == ESP_OK && count) {
+        data->point.x = point.x;
+        data->point.y = point.y;
+        data->state = LV_INDEV_STATE_PRESSED;
+    }
+}
+
+static void axs15260_touch_attach(lv_display_t *disp, const lcd_touch_pins_t *pins,
+                                  uint32_t h_res, uint32_t v_res)
+{
+    const i2c_master_bus_config_t bus_cfg = {
+        .i2c_port = TP_I2C_PORT, .sda_io_num = pins->sda, .scl_io_num = pins->scl,
+        .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    i2c_master_bus_handle_t bus = NULL;
+    esp_lcd_panel_io_handle_t io = NULL;
+    esp_lcd_touch_handle_t touch = NULL;
+    esp_lcd_panel_io_i2c_config_t io_cfg = ESP_LCD_TOUCH_IO_I2C_CST826_CONFIG();
+    io_cfg.scl_speed_hz = 400000;
+    const esp_lcd_touch_config_t cfg = {
+        .x_max = h_res, .y_max = v_res,
+        // LCD 已复位，共用的 GPIO26 不能再次拉低。LVGL 按原生坐标做旋转。
+        .rst_gpio_num = GPIO_NUM_NC, .int_gpio_num = GPIO_NUM_NC,
+    };
+    esp_err_t ret = i2c_new_master_bus(&bus_cfg, &bus);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "创建触摸总线失败，原因 %s", esp_err_to_name(ret));
+        return;
+    }
+    ret = i2c_master_probe(bus, io_cfg.dev_addr, 50);
+    if (ret == ESP_ERR_NOT_FOUND) {
+        // 旧批次使用 0x3B 内置触摸，必须先释放 I2C0，再交给内置驱动创建。
+        if (i2c_del_master_bus(bus) != ESP_OK) {
+            ESP_LOGW(TAG, "释放触摸总线失败，跳过内置触摸");
+            return;
+        }
+        ESP_LOGW(TAG, "CST826 在 0x15 无应答，尝试旧款 AXS15260 内置触摸 0x3B");
+        axs_builtin_touch_attach(disp, pins, h_res, v_res);
+        return;
+    }
+    if (ret == ESP_OK) ret = esp_lcd_new_panel_io_i2c(bus, &io_cfg, &io);
+    if (ret == ESP_OK) ret = esp_lcd_touch_new_i2c_cst826(io, &cfg, &touch);
+    if (ret == ESP_OK) {
+        lv_indev_t *indev = NULL;
+        if (lvgl_port_lock(0)) {
+            indev = lv_indev_create();
+            if (indev) {
+                lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+                lv_indev_set_display(indev, disp);
+                lv_indev_set_user_data(indev, touch);
+                lv_indev_set_read_cb(indev, axs_cst826_read);
+            }
+            lvgl_port_unlock();
+        }
+        if (indev) {
+            ESP_LOGI(TAG, "CST826 已接入 LVGL，地址 0x%02X，%lu Hz，原生坐标 %lu×%lu",
+                     io_cfg.dev_addr, (unsigned long)io_cfg.scl_speed_hz,
+                     (unsigned long)h_res, (unsigned long)v_res);
+            return;
+        }
+        ret = ESP_FAIL;
+    }
+    ESP_LOGW(TAG, "CST826 初始化失败，继续显示，原因 %s", esp_err_to_name(ret));
+    if (touch) esp_lcd_touch_del(touch);
+    if (io) esp_lcd_panel_io_del(io);
+    i2c_del_master_bus(bus);
+}
+
 // ------------------------------------------------------------------
 // 面板描述
 // ------------------------------------------------------------------
 const lcd_panel_desc_t lcd_panel_axs15260_6_2in = {
-    .name = "AXS15260 6.2in",
+    .name = "AXS15260D 6.2in",
     .h_res = AXS15260_LCD_HOR_RES,
     .v_res = AXS15260_LCD_VER_RES,
     .color_format = LV_COLOR_FORMAT_RGB888,

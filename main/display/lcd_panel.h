@@ -84,7 +84,7 @@ typedef struct {
 
 // 各屏在自己的 .c 里定义并导出
 extern const lcd_panel_desc_t lcd_panel_st7703_4in;     // 4    寸 720x720  RGB565 GT911
-extern const lcd_panel_desc_t lcd_panel_axs15260_6_2in; // 6.2  寸 452x1280 RGB888 内置触摸
+extern const lcd_panel_desc_t lcd_panel_axs15260_6_2in; // 6.2  寸 452x1280 RGB888 CST826，兼容内置触摸
 extern const lcd_panel_desc_t lcd_panel_st7701s_2_8in;  // 2.8 寸 480x480 RGB888 HL028BWV8541DCT4，CST836U
 extern const lcd_panel_desc_t lcd_panel_st7701_2_76in;  // 2.76 寸 480x480  RGB565 CST826
 extern const lcd_panel_desc_t lcd_panel_st7701_2_1in;   // 2.1  寸 480x480  RGB565 无触摸
@@ -114,6 +114,7 @@ extern const lcd_panel_desc_t lcd_panel_gc9503_6_36in;  // 6.36 寸 360x960 RGB5
 
 extern const lcd_panel_desc_t lcd_panel_hx8279_7_6in;   // 7.6 寸 1200x1200 RGB888 触摸 GT911(GX076F-30MB-A1 + HX8279)
 extern const lcd_panel_desc_t lcd_panel_ili9881c_7_6in; // 7.6 寸 800x800 RGB888 无触摸(GX076-30MB-A1 + ILI9881C)
+extern const lcd_panel_desc_t lcd_panel_ili9881c_7_6in_gt911; // 7.6 寸 800x800 RGB888 GT911 触摸
 extern const lcd_panel_desc_t lcd_panel_jd9365da_3_49in; // 3.49 寸 640x480 RGB565 无触摸(海量视界 HL035BVG8899ANT, JD9365DA-H3 最小初始化)
 extern const lcd_panel_desc_t lcd_panel_gh7002_4_5in;    // 4.5  寸 1024x768 RGB888 无触摸(海量视界 HL045SG001-M / ZH043IA-02A, GH7002-01)
 

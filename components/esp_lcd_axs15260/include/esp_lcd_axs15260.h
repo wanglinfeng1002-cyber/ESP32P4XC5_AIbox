@@ -41,7 +41,7 @@ extern "C" {
 // 📡 MIPI DSI 配置
 // ============================================================================
 #define AXS15260_MIPI_LANES     2       // 🔧 MIPI 数据通道数
-#define AXS15260_DCLK_MHZ       48      // 🔧 像素时钟 (DPI Clock) MHz
+#define AXS15260_DCLK_MHZ       61      // 642 × 1590 总时序，约 59.76 Hz
 #define AXS15260_HSCLK_MBPS     1000    // 🔧 高速时钟 (HS Clock) Mbps
 
 // ============================================================================
@@ -72,12 +72,12 @@ extern "C" {
     }
 
 /**
- * @brief 🔧 AXS15260 452x1280 60Hz DPI 面板配置
+ * @brief AXS15260 452×1280 约 60 Hz，板级须在创建 DPI 前将 APLL 设为 61 MHz
  * @param px_format 像素格式 (如 LCD_COLOR_FMT_RGB888)
  */
 #define AXS15260_452_1280_PANEL_60HZ_DPI_CONFIG(px_format)  \
     {                                                       \
-        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,        \
+        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_APLL,           \
         .dpi_clock_freq_mhz = AXS15260_DCLK_MHZ,            \
         .virtual_channel = 0,                               \
         .in_color_format = px_format,                       \

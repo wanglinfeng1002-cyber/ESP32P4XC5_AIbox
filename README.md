@@ -2,7 +2,7 @@
 
 ESP32-P4 AIbox 多屏适配工程，编译期选择一块 MIPI-DSI 屏幕，支持触摸、LVGL 界面和 SD 卡 MJPEG 视频播放。
 
-[MIPI 面板清单](docs/branches/mipi_lcd.md)列出本分支的 32 个可选配置。
+[MIPI 面板清单](docs/branches/mipi_lcd.md)列出本分支的 33 个可选配置。
 
 当前选择 **海量视界 HL034BHD8893ANT，3.4 寸圆屏**，800×800，JD9365DA-H3，RGB888，无触摸。目标芯片为 ESP32-P4 v3.x。
 
@@ -21,6 +21,17 @@ GX610 无触摸款和其他面板沿用原有 SD 卡视频与 LVGL widgets 流�
 ```
 
 全部屏幕选项见该文件。通用面板模式优先播放 SD 卡视频，无匹配视频时启动 LVGL widgets，可按 BOOT 键（GPIO35）切换横竖屏。
+
+### 7.6 寸 GX076-30MB-A1
+
+800×800 ILI9881C 无触摸款沿用 `lcd_panel_ili9881c_7_6in`，GT911 触摸款选择 `lcd_panel_ili9881c_7_6in_gt911`。两者共用显示时序，默认旋转 180°。1200×1200 的 GX076F 使用独立的 HX8279 驱动，选型见 [GX076 接入说明](docs/ili9881c_7_6in.md)。
+
+### 6.2 寸触摸屏 AXS15260D
+
+- 原生 452×1280，LVGL 默认旋转 90° 至 1280×452。RGB888 双通道各 1000 Mbps，无额外遮边。内部 LDO3 为 DSI PHY 提供 2500 mV。
+- APLL 61 MHz，HBP/HSW/HFP 为 90/10/90，VBP/VSW/VFP 为 10/50/250，理论刷新率约 59.76 Hz。启动日志记录 APLL 频率、DPI 帧数和帧间隔。
+- 复位 GPIO26，背光 GPIO30 使用 10 kHz、10 位 PWM，亮度 85% 经 Gamma 2.0 映射到 740/1024。VCOM 目标为 0xC8（−2.00 V），寄存器位置待厂家确认，保留原厂初始化数据。
+- LVGL 优先探测 CST826（0x15，400 kHz），无应答时尝试原有内置触摸（0x3B，100 kHz）。接线及复位顺序见 [AXS15260 组件说明](components/esp_lcd_axs15260/README.md)。
 
 ### 3.4 寸无触摸圆屏 HL034BHD8893ANT
 

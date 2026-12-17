@@ -2,7 +2,7 @@
 // 🖥️ 屏幕多选一开关：把 LCD_PANEL_ACTIVE 指向下面任一屏描述，重新编译即可。
 //   各屏共用同一 MIPI-DSI 接口（RST=26/BL=30/TP=28·29·27，见 main.c）：
 //     - lcd_panel_st7703_4in     4    寸 720x720  RGB565 触摸 GT911
-//     - lcd_panel_axs15260_6_2in 6.2  寸 452x1280 RGB888 触摸 AXS15260(内置)
+//     - lcd_panel_axs15260_6_2in 6.2  寸 452x1280 RGB888 触摸 CST826（兼容 AXS15260 内置触摸）
 //     - lcd_panel_st7701s_2_8in  2.8  寸 480x480  RGB888 海量视界 HL028BWV8541DCT4，CST836U
 //     - lcd_panel_st7701_2_76in  2.76 寸 480x480  RGB565 触摸 CST826
 //     - lcd_panel_st7701_2_1in   2.1  寸 480x480  RGB565 无触摸（球形显示）
@@ -35,6 +35,7 @@
 //   新增屏：在 display/panels/ 添加适配，在 display/lcd_panel.h 加 extern，在 main/CMakeLists.txt 登记源码，再改这里。
 //   GX076F-30MB-A1：lcd_panel_hx8279_7_6in，7.6 寸 1200x1200 RGB888，触摸 GT911，约 32.18Hz 配置。
 //   GX076-30MB-A1：lcd_panel_ili9881c_7_6in，7.6 寸 800x800 RGB888，无触摸。
+//   GX076-30MB-A1：lcd_panel_ili9881c_7_6in_gt911，7.6 寸 800x800 RGB888，GT911 触摸。
 #pragma once
 
 #include "display/lcd_panel.h"
@@ -72,3 +73,4 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_gc9503_6_36in
 // #define LCD_PANEL_ACTIVE   lcd_panel_hx8279_7_6in
 // #define LCD_PANEL_ACTIVE   lcd_panel_ili9881c_7_6in
+// #define LCD_PANEL_ACTIVE   lcd_panel_ili9881c_7_6in_gt911

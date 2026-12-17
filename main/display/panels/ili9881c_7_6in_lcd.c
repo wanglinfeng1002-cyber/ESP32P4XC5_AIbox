@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "hal/mipi_dsi_hal.h"
 #include "lcd_panel.h"
+#include "lcd_touch_gt911.h"
 
 static const char *TAG = "ili9881c_7_6in";
 static esp_ldo_channel_handle_t s_phy_ldo;
@@ -285,7 +286,8 @@ static esp_err_t ili9881c_lcd_init(gpio_num_t rst, gpio_num_t bl,
                                 esp_lcd_panel_handle_t *out_ctrl,
                                 esp_lcd_panel_io_handle_t *out_io)
 {
-    (void)touch_pins;
+    ESP_RETURN_ON_FALSE(!touch_pins || GPIO_IS_VALID_OUTPUT_GPIO(touch_pins->irq),
+                        ESP_ERR_INVALID_ARG, TAG, "GT911 INT 引脚无效");
     ESP_RETURN_ON_FALSE(out_panel, ESP_ERR_INVALID_ARG, TAG, "面板输出参数为空");
     ESP_RETURN_ON_FALSE(!s_phy_ldo, ESP_ERR_INVALID_STATE, TAG, "ILI9881C 已初始化");
     *out_panel = NULL;
@@ -305,6 +307,11 @@ static esp_err_t ili9881c_lcd_init(gpio_num_t rst, gpio_num_t bl,
     ESP_RETURN_ON_ERROR(gpio_config(&gpio_cfg), TAG, "配置 ILI9881C 复位与背光失败");
     ESP_GOTO_ON_ERROR(gpio_set_level(bl, 0), fail, TAG, "关闭 ILI9881C 背光失败");
     ESP_GOTO_ON_ERROR(gpio_set_level(rst, 0), fail, TAG, "拉低 ILI9881C 复位失败");
+    if (touch_pins) {
+        // P4X 的 GX076 触摸款共用 GPIO26 复位。复位上升沿保持 INT 低，选择 0x5D。
+        ESP_GOTO_ON_ERROR(gpio_set_level(touch_pins->irq, 0), fail, TAG, "GT911 INT 拉低失败");
+        ESP_GOTO_ON_ERROR(gpio_set_direction(touch_pins->irq, GPIO_MODE_OUTPUT), fail, TAG, "GT911 地址选择失败");
+    }
     const esp_ldo_channel_config_t ldo_cfg = {.chan_id = 3, .voltage_mv = 2500};
     ESP_GOTO_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &s_phy_ldo), fail, TAG,
                       "申请 DSI PHY 电源失败");
@@ -322,6 +329,9 @@ static esp_err_t ili9881c_lcd_init(gpio_num_t rst, gpio_num_t bl,
     vTaskDelay(pdMS_TO_TICKS(20));
     ESP_GOTO_ON_ERROR(gpio_set_level(rst, 1), fail, TAG, "释放 ILI9881C 复位失败");
     vTaskDelay(pdMS_TO_TICKS(120));
+    if (touch_pins) {
+        ESP_GOTO_ON_ERROR(gpio_set_direction(touch_pins->irq, GPIO_MODE_INPUT), fail, TAG, "GT911 INT 释放失败");
+    }
     ESP_GOTO_ON_ERROR(ili9881c_send_init(io), fail, TAG, "ILI9881C 初始化命令失败");
     const esp_lcd_dpi_panel_config_t dpi_cfg = {
         .virtual_channel = 0,
@@ -349,14 +359,15 @@ static esp_err_t ili9881c_lcd_init(gpio_num_t rst, gpio_num_t bl,
     // DPI 句柄用于帧缓冲接口；供应商控制命令经 out_io 发送。
     if (out_ctrl) *out_ctrl = panel;
     if (out_io) *out_io = io;
-    ESP_LOGI(TAG, "GX076-30MB-A1 就绪：800x800 RGB888，2 Lane/%dMbps，DPI=%dMHz≈%.2fHz，无触摸",
-             ILI9881C_LANE_MBPS, ILI9881C_DPI_CLK_MHZ,
+    ESP_LOGI(TAG, "GX076-30MB-A1 就绪：800x800 RGB888，%s，2 Lane/%dMbps，DPI=%dMHz≈%.2fHz",
+             touch_pins ? "触摸 GT911" : "无触摸", ILI9881C_LANE_MBPS, ILI9881C_DPI_CLK_MHZ,
              ILI9881C_DPI_CLK_MHZ * 1000000.0 /
                  ((ILI9881C_7_6IN_H_RES + ILI9881C_HSA + ILI9881C_HBP + ILI9881C_HFP) *
                   (ILI9881C_7_6IN_V_RES + ILI9881C_VSA + ILI9881C_VBP + ILI9881C_VFP)));
     return ESP_OK;
 
 fail:
+    if (touch_pins) gpio_set_direction(touch_pins->irq, GPIO_MODE_INPUT);
     gpio_set_level(bl, 0);
     gpio_set_level(rst, 0);
     if (panel) esp_lcd_panel_del(panel);
@@ -370,6 +381,16 @@ fail:
     return ret;
 }
 
+static esp_err_t ili9881c_no_touch_init(gpio_num_t rst, gpio_num_t bl,
+                                        const lcd_touch_pins_t *unused,
+                                        esp_lcd_panel_handle_t *out_panel,
+                                        esp_lcd_panel_handle_t *out_ctrl,
+                                        esp_lcd_panel_io_handle_t *out_io)
+{
+    (void)unused;
+    return ili9881c_lcd_init(rst, bl, NULL, out_panel, out_ctrl, out_io);
+}
+
 const lcd_panel_desc_t lcd_panel_ili9881c_7_6in = {
     .name = "ILI9881C 7.6in GX076-30MB-A1",
     .video_id = "ili9881c_7_6in",
@@ -379,6 +400,18 @@ const lcd_panel_desc_t lcd_panel_ili9881c_7_6in = {
     // 本模组反转扫描寄存器后实机显示异常，保留原厂扫描设置，由 P4 PPA 完成方向修正。
     .init_rotation = LV_DISPLAY_ROTATION_180,
     .task_stack = 16384,
-    .lcd_init = ili9881c_lcd_init,
+    .lcd_init = ili9881c_no_touch_init,
     .touch_attach = NULL,
+};
+
+const lcd_panel_desc_t lcd_panel_ili9881c_7_6in_gt911 = {
+    .name = "ILI9881C 7.6in GX076-30MB-A1 GT911",
+    .video_id = "ili9881c_7_6in",
+    .h_res = ILI9881C_7_6IN_H_RES,
+    .v_res = ILI9881C_7_6IN_V_RES,
+    .color_format = LV_COLOR_FORMAT_RGB888,
+    .init_rotation = LV_DISPLAY_ROTATION_180,
+    .task_stack = 16384,
+    .lcd_init = ili9881c_lcd_init,
+    .touch_attach = lcd_touch_gt911_attach,
 };
