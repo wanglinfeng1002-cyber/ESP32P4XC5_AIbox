@@ -58,7 +58,7 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl5893_7in
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7707n_9_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_3_4in
-#define LCD_PANEL_ACTIVE   lcd_panel_hl034bhd8893ant
+// #define LCD_PANEL_ACTIVE   lcd_panel_hl034bhd8893ant
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365da_3_49in
 // #define LCD_PANEL_ACTIVE   lcd_panel_gh7002_4_5in
 // #define LCD_PANEL_ACTIVE   lcd_panel_hl040bhd8904act
@@ -66,7 +66,7 @@
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9365tn_9_3in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9366tc_10_25in
 // #define LCD_PANEL_ACTIVE   lcd_panel_jd9366tc_12_3in
-// #define LCD_PANEL_ACTIVE   lcd_panel_fl51277_10_2in
+#define LCD_PANEL_ACTIVE   lcd_panel_fl51277_10_2in
 // #define LCD_PANEL_ACTIVE   lcd_panel_fl7707_6_9in
 // #define LCD_PANEL_ACTIVE   lcd_panel_hd69005_6_9in
 // #define LCD_PANEL_ACTIVE   lcd_panel_st7701s_4_58in

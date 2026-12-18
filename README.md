@@ -1,6 +1,6 @@
 # ESP32-P4 MIPI-DSI 屏幕 + LVGL
 
-本仓库的 `mipi_lcd` 分支用于 ESP32-P4X AIbox 多屏适配，支持 LVGL、触摸和 SD 卡 MJPEG 视频。编译时选择一块屏幕，默认使用 **3.4 寸 HL034BHD8893ANT 无触摸圆屏**（800×800，JD9365DA-H3，RGB888）。目标芯片为 ESP32-P4 v3.x。
+本仓库的 `mipi_lcd` 分支用于 ESP32-P4X AIbox 多屏适配，支持 LVGL、触摸和 SD 卡 MJPEG 视频。编译时选择一块屏幕，默认使用 **10.2 寸 FL51277 长条屏**（440×1920，RGB888，Sitronix TDDI 触摸）。目标芯片为 ESP32-P4 v3.x。
 
 **33 个可选配置**覆盖 19 种有效分辨率，其中 20 项带触摸、13 项无触摸。按模组完整料号和触摸芯片选屏，同尺寸屏幕可能使用不同的初始化表。
 
@@ -26,10 +26,10 @@
 
 ## 选择屏幕
 
-在 [main/lcd_panel_select.h](main/lcd_panel_select.h) 中注释掉原来的 `#define LCD_PANEL_ACTIVE`，再取消目标型号所在行的注释。以 11.6 寸 JD9365TX 为例，修改后仅保留以下一行生效。
+在 [main/lcd_panel_select.h](main/lcd_panel_select.h) 中只启用一行 `#define LCD_PANEL_ACTIVE`。当前配置如下。
 
 ```c
-#define LCD_PANEL_ACTIVE   lcd_panel_jd9365tx_11_6in
+#define LCD_PANEL_ACTIVE   lcd_panel_fl51277_10_2in
 ```
 
 重新构建并烧录后，核对启动日志中的模组名称。通用面板优先播放 SD 卡视频，测试触摸时请先取出 SD 卡或移走匹配的视频，启动后进入 LVGL widgets。按 BOOT 键（GPIO35）可切换横竖屏。
@@ -85,6 +85,10 @@ GX610 无触摸款和其他面板沿用原有 SD 卡视频与 LVGL widgets 流�
 - 模组规格书第 11 页的 FPC 5 脚为 RESET，8/9 脚为 D0N/P，11/12 脚为 D1N/P，14/15 脚为 CLKN/P。背光 LEDK 在 31/32 脚，LEDA 在 39/40 脚。规格书给出的背光测试条件为 240 mA，典型正向电压 21 V。
 - 触摸为 GT9271（7 位 I²C 地址 `0x5D`，原生 1080×1080）。GPIO26 与 LCD 共用复位，GPIO27 为 INT，GPIO28/29 分别为 SDA/SCL。触摸 X/Y 双轴镜像后，将首个触点作为 LVGL 指针输入；落点待实测确认。
 - 1080×1080 RGB888 的有效帧大小为 3,499,200 字节。PPA 使用 ESP-IDF 6.1 分配到的帧尾对齐空间，显示按原始分辨率扫描。
+
+### 10.2 寸 FL51277 长条屏
+
+高信 GX1011S20217-TDDI 使用 IVO G102CH 玻璃。按[厂家初始化表及已有实测](main/display/panels/fl51277_10_2in_lcd.c)，P4X 通过寄存器 `0xA4` 将原厂 4 Lane 改为 2 Lane，每通道 1000 Mbps。使用 APLL 71.57 MHz 和 540×2209 总时序，约 60 Hz。LVGL 默认竖屏，触摸地址为 `0x55`。同分辨率的其他模组需核对控制器和双通道支持。
 
 ### 11.6 寸 JD9365TX 接线与时序
 
@@ -178,7 +182,7 @@ MIPI-DSI 使用芯片专用 PHY 引脚；DSI PHY 使用 LDO3，SD 卡使用 LDO4
 ## SD 卡视频
 
 - 素材直接放在 SD 卡 `videos/` 目录，分辨率必须与面板物理分辨率一致。
-- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_800x800_30fps.avi`。
+- 优先匹配 `ysjf_<宽>x<高>_30fps.avi`，随后尝试 `anime_`、`testsrc2_` 和其他匹配的 AVI。当前屏幕优先文件名为 `videos/ysjf_440x1920_30fps.avi`。
 - 格式为普通 RIFF AVI、单路 MJPEG 视频、YUVJ420P、无音轨；不支持 OpenDML。上限为 512 MiB、120000 帧、单帧 JPEG 2 MiB。
 - 视频正常播放时循环播放，不启动 LVGL 或触摸；无匹配素材或播放失败时回退 LVGL，不格式化 SD 卡。
 - [素材工具配置](tools/panel-videos.psd1)预设 15 种分辨率。640×480、1024×768、1080×1080 和 408×1920 需另行准备素材。11.6 寸横屏演示仍使用 `videos/ysjf_408x1920_30fps.avi`。
