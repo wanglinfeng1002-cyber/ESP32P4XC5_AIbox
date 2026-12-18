@@ -1,6 +1,6 @@
 ![ESP32-P4X AIBox 主板与 Windows USB 圆屏示意](docs/readme-banner.png)
 
-**[屏幕配置](main/panel_select.h) · [USB 副屏](main/usb_screen/README.md) · [Windows 验收工具](tools/P4X_OneClick_Flasher/README.md)**
+**简体中文** | [English](README_EN.md) · [屏幕配置](main/panel_select.h) · [USB 副屏](main/usb_screen/README.md) · [Windows 验收工具](tools/P4X_OneClick_Flasher/README.md)
 
 # ESP32-P4X + ESP32-C5 AIBox
 
