@@ -1,3 +1,5 @@
+**简体中文** | [English](README_EN.md)
+
 # ESP32-P4 MIPI-DSI 屏幕 + LVGL
 
 本仓库的 `mipi_lcd` 分支用于 ESP32-P4X AIbox 多屏适配，支持 LVGL、触摸和 SD 卡 MJPEG 视频。编译时选择一块屏幕，默认使用 **10.2 寸 FL51277 长条屏**（440×1920，RGB888，Sitronix TDDI 触摸）。目标芯片为 ESP32-P4 v3.x。
