@@ -1,3 +1,5 @@
+**简体中文** | [English](README_EN.md)
+
 # ESP32-P4X + ESP32-C5 AIbox · 小智圆屏（`xiaozhi-p4c5`）
 
 本分支基于 `xiaozhi-esp32`（`2.2.6`）移植到 **ESP32-P4X（v3.x）+ ESP32-C5** AIbox 主板，通过 ESP-Hosted 1-bit SDIO 提供 Wi-Fi，支持语音对话、设备端 AEC、AXP2101 电源管理与 SD 卡 MJPEG 表情动画。
