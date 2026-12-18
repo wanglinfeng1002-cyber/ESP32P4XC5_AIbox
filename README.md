@@ -105,6 +105,9 @@ C5 和 SD 卡共用 P4 的一个 SDMMC Host。启动时先完成 C5 首刷，再
 
 ## 联系作者
 
-微信扫码添加 **SILA**，交流主板适配和使用问题。
+交流主板适配和使用问题，可通过以下方式联系 **SILA**：
+
+- 邮箱：[wanglinfeng1002@gmail.com](mailto:wanglinfeng1002@gmail.com)
+- 微信：扫码添加下方二维码
 
 <img src="docs/sila-wechat.jpg" alt="SILA 的微信联系二维码" width="240">
