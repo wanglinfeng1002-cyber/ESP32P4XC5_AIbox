@@ -1,3 +1,5 @@
+**简体中文** | [English](README_EN.md)
+
 # ESP32-P4/C5 AIbox
 
 当前分支 `6.2in-desk-setup` 已升级至小智 **2.6.0** 并迁移至 **ESP-IDF v6.1**，目标板为 `sila-p4c5-6.2in`：
