@@ -1,3 +1,5 @@
+**简体中文** | [English](README_EN.md)
+
 # ESP32-P4 双屏双摄视频直显 Demo
 
 Sila P4+C5 AIbox 的 MIPI-DSI 屏 + MIPI-CSI 摄像头视频直显工程。**两块屏、两颗摄像头，四种组合都支持**：屏幕由 menuconfig 编译期选择，摄像头由 SCCB 地址运行期自动认板，连供电电压也跟着摄像头型号自动切换。
