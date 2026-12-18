@@ -18,9 +18,13 @@
 在已激活 ESP-IDF 6.1 的终端中运行。首次构建需要联网获取 [组件依赖](main/idf_component.yml)。
 
 ```sh
-git clone -b main --single-branch https://gitee.com/Ergou-/esp32-p4xc5-aibox.git
-cd esp32-p4xc5-aibox
+# GitHub
+git clone -b main --single-branch https://github.com/wanglinfeng1002-cyber/ESP32P4XC5_AIbox.git
+cd ESP32P4XC5_AIbox
 idf.py build
+
+# Gitee 镜像
+# git clone -b main --single-branch https://gitee.com/Ergou-/esp32-p4xc5-aibox.git
 ```
 
 使用默认 2.1 英寸屏时可以直接构建。换用其他面板，请先按下表选屏，再重新构建。
@@ -86,18 +90,18 @@ C5 和 SD 卡共用 P4 的一个 SDMMC Host。启动时先完成 C5 首刷，再
 
 这些分支各自维护板型和配置。切换前请核对屏幕、芯片版本和所用的 ESP-IDF。
 
-| 项目 | 默认硬件与用途 |
-| --- | --- |
-| [多屏适配](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/mipi_lcd) | 7.6 英寸 ILI9881C，可切换多款面板，支持 SD 卡 MJPEG 和 LVGL |
-| [摄像头直显](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/dual-panel-dual-camera) | 4 英寸 ST7703，自动探测 OV2710 或 SC2336，也可选 2.76 英寸圆屏 |
-| [触摸副屏](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/codex%2Fusb-screen-reliability) | 5.08 英寸 JD9365TX 或 6.2 英寸 AXS15260D，侧重 USB 恢复与触摸 |
-| [小智圆屏](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/xiaozhi-p4c5) | 2.8 英寸 ST7701，语音对话和 SD 卡表情动画 |
-| [桌面助手](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/6.2in-desk-setup) | 6.2 英寸 AXS15260D，语音、翻页时钟、闹钟、倒计时与小游戏 |
-| [Codex Pet](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/codex-pet-usb) | 6.2 英寸 AXS15260D，经 USB 显示电脑端会话消息、额度及桌宠形象 |
+| 项目 | 分支 | 默认硬件与用途 | 浏览 |
+| --- | --- | --- | --- |
+| 多屏适配 | `mipi_lcd` | 10.2 英寸 FL51277 长条屏（33 款可选面板），支持 SD 卡 MJPEG 和 LVGL | [GitHub](https://github.com/wanglinfeng1002-cyber/ESP32P4XC5_AIbox/tree/mipi_lcd) · [Gitee](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/mipi_lcd) |
+| 摄像头直显 | `dual-panel-dual-camera` | 4 英寸 ST7703，自动探测 OV2710 或 SC2336，也可选 2.76 英寸圆屏 | [GitHub](https://github.com/wanglinfeng1002-cyber/ESP32P4XC5_AIbox/tree/dual-panel-dual-camera) · [Gitee](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/dual-panel-dual-camera) |
+| 触摸副屏 | `codex/usb-screen-reliability` | 5.08 英寸 JD9365TX 或 6.2 英寸 AXS15260D，侧重 USB 恢复与触摸 | [GitHub](https://github.com/wanglinfeng1002-cyber/ESP32P4XC5_AIbox/tree/codex/usb-screen-reliability) · [Gitee](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/codex%2Fusb-screen-reliability) |
+| 小智圆屏 | `xiaozhi-p4c5` | 2.8 英寸 ST7701，语音对话和 SD 卡表情动画 | [GitHub](https://github.com/wanglinfeng1002-cyber/ESP32P4XC5_AIbox/tree/xiaozhi-p4c5) · [Gitee](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/xiaozhi-p4c5) |
+| 桌面助手 | `6.2in-desk-setup` | 6.2 英寸 AXS15260D，语音、翻页时钟、闹钟、倒计时与小游戏 | [GitHub](https://github.com/wanglinfeng1002-cyber/ESP32P4XC5_AIbox/tree/6.2in-desk-setup) · [Gitee](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/6.2in-desk-setup) |
+| Codex Pet | `codex-pet-usb` | 6.2 英寸 AXS15260D，经 USB 显示电脑端会话消息、额度及桌宠形象 | [GitHub](https://github.com/wanglinfeng1002-cyber/ESP32P4XC5_AIbox/tree/codex-pet-usb) · [Gitee](https://gitee.com/Ergou-/esp32-p4xc5-aibox/tree/codex-pet-usb) |
 
 ## 许可
 
-Gitee 公开主线的许可证为 [GNU LGPL v3](https://gitee.com/Ergou-/esp32-p4xc5-aibox/blob/main/LICENSE)。第三方组件以各自文件中的许可声明为准，例如 [AXS15260 驱动](components/esp_lcd_axs15260/idf_component.yml)、[XPowersLib 的 AXP2101 驱动](components/XPowersLib/src/XPowersAXP2101.tpp)和 [protobuf-c](c5_hosted_slave/main/common/protobuf-c/LICENSE)。Windows 驱动安装包的再分发须遵循其权利方授权。
+本仓库公开主线的许可证为 [GNU LGPL v3](LICENSE)。第三方组件以各自文件中的许可声明为准，例如 [AXS15260 驱动](components/esp_lcd_axs15260/idf_component.yml)、[XPowersLib 的 AXP2101 驱动](components/XPowersLib/src/XPowersAXP2101.tpp)和 [protobuf-c](c5_hosted_slave/main/common/protobuf-c/LICENSE)。Windows 驱动安装包的再分发须遵循其权利方授权。
 
 ## 联系作者
 
