@@ -1,3 +1,5 @@
+**简体中文** | [English](README_EN.md)
+
 # Sila P4+C5 Codex Pet USB 终端
 
 本分支把参考工程 `E:\ESP32P4\esp32p4_6.2in_axs15260d` 的 Codex Pet USB 应用移植到 Sila P4+C5 AIbox。参考基线为 `codex-pet-usb` 分支提交 `e576444`；显示、触摸、电源和音频按当前 AIbox 硬件重新适配，没有直接沿用参考板 GPIO。
